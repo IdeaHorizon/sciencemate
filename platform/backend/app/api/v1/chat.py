@@ -130,6 +130,9 @@ def freeze_deadline(budget: DurationBudget | AbsoluteBudget, received: datetime,
 class ChatRequest(BaseModel):
     answer: Answer
     input_id: str | None = Field(None, min_length=1, max_length=80)
+    # Omitted for legacy clients, [] for a submission with no new files.
+    upload_ids: list[str] | None = Field(None, max_length=32)
+    retry_of: str | None = Field(None, min_length=1, max_length=80)
     target: turn_inputs.InputTarget | None = None
     time_budget: DurationBudget | AbsoluteBudget | None = None
     history: list[ChatMessageIn] = []
@@ -623,6 +626,7 @@ async def project_chat_stream(
                     # 各自演化的截断会让"这标题是不是机器起的"变成不可判的问题，自动
                     # 命名也就无从判断该不该覆盖。
                     title=mechanical_session_title(data.answer.text) or "New research Session",
+                    automatic_workspace=True,
                     summary=None,
                     model_backend_id=None,
                 )
@@ -632,6 +636,8 @@ async def project_chat_stream(
         case _:  # pragma: no cover - 穷举由类型检查保证
             assert_never(data.answer)
     answers_pause = paused is not None and data.target is None
+    if answers_pause and (data.upload_ids or data.retry_of):
+        raise HTTPException(409, "Answer the pending question before sending attachments")
     abandoned_pause: str | None = None
     worker = (str(project.id), str(conversation.session_id))
     if answers_pause or (data.target is None and not _hsm.is_occupied(*worker)):
@@ -666,6 +672,8 @@ async def project_chat_stream(
             user,
             data.answer.text,
             input_id=data.input_id,
+            upload_ids=(data.upload_ids or []) if "upload_ids" in data.model_fields_set else None,
+            retry_of=data.retry_of,
             target=data.target,
             deadline=deadline,
         )

@@ -37,7 +37,7 @@ test("the last root event hides stale live status until the run resumes", () => 
   assert.equal(banner()?.kind, "running");
 });
 
-test("surfaces active child node goal, live tool, and progress count while running", () => {
+test("running banner shows the current action and count without a child monologue", () => {
   const childRun = "run_root::_orchestrator->analysis@d1";
   const events: ExecutionEvent[] = [
     ev(1, "run.started", { runId: "run_root", payload: { nodeType: "project_chat", owningRun: true } }),
@@ -50,8 +50,8 @@ test("surfaces active child node goal, live tool, and progress count while runni
   assert.equal(banner?.kind, "running");
   if (banner?.kind === "running") {
     assert.equal(banner.nodeLabel, "分析");
-    assert.equal(banner.headline, "正在独立复算原始实验数据并核对主表差异。");
-    assert.match(banner.progressMeta ?? "", /上次说明在第 3 步 · 1 个操作/);
+    assert.equal(banner.headline, "正在计算");
+    assert.equal(banner.progressMeta, "1 个操作");
     assert.equal(banner.targetNode?.nodeType, "analysis");
   }
 });
@@ -99,8 +99,8 @@ test("only the active run's confirmed events inform an in-flight progress answer
   ];
   const answer = progressAnswer(events, "s", "run_root", "zh");
   assert.match(answer, /最近记录于/);
-  assert.match(answer, /第二批计算/);
-  assert.doesNotMatch(answer, /其他|内部记录/);
+  assert.match(answer, /实验.*正在准备下一步/);
+  assert.doesNotMatch(answer, /第二批计算|其他|内部记录/);
   assert.match(progressAnswer(events, "s", "next", "zh"), /还没有可确认/);
 });
 
@@ -112,4 +112,50 @@ test("progress uses spoken summary updates, including their original timestamp",
   ];
   assert.match(progressAnswer(events, "s", "run_root", "zh"), /最近记录于.*首批仿真/);
   assert.match(progressAnswer(events.slice(0, 1), "s", "run_root", "zh"), /还没有可确认/);
+});
+
+test("progress never quotes a nested or historical dispatch and keeps coordinator updates separate from the active child", () => {
+  const child = { runId: "root::_orchestrator->analysis@d1", parentRunId: "root" };
+  const events = [
+    ev(1, "run.started", { runId: "root", payload: { owningRun: true } }),
+    ev(2, "run.started", { ...child, payload: { nodeType: "analysis" } }),
+    ev(3, "step.started", { ...child, payload: { stepId: "analysis" } }),
+  ];
+  const answer = (event: ExecutionEvent) => progressAnswer([...events, event], "s", "root", "zh");
+  for (const run of [{ runId: "root" }, child]) {
+    const dispatch = ev(4, "orchestrator.said", {
+      ...run, source: { rawEvent: "node_dispatch_announced" },
+      payload: { aboutNodeType: "literature", text: "INTERNAL" },
+    });
+    assert.doesNotMatch(answer(dispatch), /INTERNAL/);
+  }
+  const update = ev(5, "agent.message", {
+    runId: "root", source: { rawEvent: "coordinator_update" }, payload: { text: "第二组没有启动。" },
+  });
+  assert.match(answer(update), /最近记录于.*第二组没有启动/);
+  assert.doesNotMatch(answer(update), /分析/);
+});
+
+test("progress respects child termination and notes from legacy steps sharing the root run ID", () => {
+  const root = { runId: "root" };
+  const substep = {
+    ...root, source: { rawEvent: "subagent_call_start" },
+    payload: { stepId: "shared", title: "analysis" },
+  };
+  const events = [
+    ev(1, "run.started", root),
+    ev(2, "step.started", substep),
+    ev(3, "agent.message", { ...root, payload: { stepId: "shared", text: "PRIVATE" } }),
+  ];
+  assert.doesNotMatch(progressAnswer(events, "s", "root", "zh"), /PRIVATE/);
+  const child = { runId: "root::_orchestrator->analysis@d1", parentRunId: "root" };
+  const current = [
+    ev(1, "run.started", root),
+    ev(2, "run.started", { ...child, payload: { nodeType: "analysis" } }),
+    ev(3, "step.started", { ...child, payload: { stepId: "analysis" } }),
+    ev(4, "tool.started", { ...child, payload: { stepId: "analysis", toolName: "execute_python",
+      toolCallId: "t1" } }),
+  ];
+  assert.match(progressAnswer(current, "s", "root", "zh"), /正在计算/);
+  assert.doesNotMatch(progressAnswer([...current, ev(5, "run.failed", child)], "s", "root", "zh"), /正在计算/);
 });

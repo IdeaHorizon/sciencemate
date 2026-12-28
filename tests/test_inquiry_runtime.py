@@ -101,6 +101,12 @@ async def test_race_rejected_wrong_owner_and_read_only(lab):
     readonly = copy(st)
     declare_read_only(readonly, said_by="user", quote="Read only")
     await science(readonly, "discover", spec=SPEC, denied=True)
+    # Both handles point to the same run. A persisted read-only promise
+    # also applies to a handle that was opened before the declaration.
+    assert (await science(st, "discover", spec=SPEC, denied=True))["reason"] == "read_only"
+
+    st = reopen(st)
+    runtime.bind(st, **BASE)
     await science(st, "discover", spec=SPEC)
 
     def confirm(p):

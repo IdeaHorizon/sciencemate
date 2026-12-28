@@ -1,3 +1,4 @@
+import { activityForSnapshot } from "../../execution/lib/run-activity-detail.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
 import { belongsToRun } from "../../execution/lib/run-scope.ts";
 import { cleanNarrationSnippet } from "../../execution/lib/child-step-summary.ts";
@@ -24,11 +25,12 @@ export function progressAnswer(
   const visible = events.filter(event =>
     event.sessionId === sessionId && belongsToRun(event, runId)
     && (event.visibility === "summary" || event.visibility === "standard"));
-  const progress = /^(?:agent\.message|orchestrator\.said|step\.|tool\.|task\.|artifact\.|research\.checkpoint|node\.dispatched|run\.(?:parked|blocked|status_unknown))/;
+  const progress = /^(?:agent\.message|orchestrator\.said|step\.|tool\.|task\.|artifact\.|research\.checkpoint|node\.dispatched|run\.(?:parked|blocked|status_unknown|resumed|completed|failed|incomplete|cancelled|retrying|recovering))/;
   const index = visible.findLastIndex(event => progress.test(event.kind));
   const last = visible[index];
+  const snapshot = visible.slice(0, index + 1);
   const banner = projectSessionLiveBanner({
-    turnRunning: true, waitingPause: null, events: visible.slice(0, index + 1), lang,
+    turnRunning: true, waitingPause: null, events: snapshot, lang,
   });
   if (!last || banner?.kind !== "running") {
     return say({
@@ -39,8 +41,14 @@ export function progressAnswer(
   const time = new Date(last.at);
   const at = Number.isNaN(time.valueOf()) ? null : time.toLocaleString(lang === "zh" ? "zh-CN" : "en-US");
   const label = at ? say({ zh: "最近记录于 {time}", en: "Last recorded {time}" }, lang, { time: at }) : null;
-  const statement = last.kind === "orchestrator.said" && typeof last.payload.text === "string"
-    ? cleanNarrationSnippet(last.payload.text) : undefined;
-  return [label, banner.nodeLabel, statement ?? banner.headline, banner.liveAction, banner.progressMeta]
+  // Child events contribute status, never statements. A legacy dispatch can
+  // have text and the same event kind as a genuine interrupt reply.
+  const activity = activityForSnapshot(snapshot, false, lang);
+  const utterance = last.kind === "agent.message"
+    ? activity.narration.findLast(item => item.id === last.id && !item.detailOnly)
+    : activity.said.findLast(item => item.id === last.id && !item.dispatch && !item.receipt);
+  const statement = utterance && cleanNarrationSnippet(utterance.text);
+  if (statement) return [label, statement].filter(Boolean).join(" · ");
+  return [label, banner.nodeLabel, banner.headline, banner.progressMeta]
     .filter(Boolean).join(" · ");
 }

@@ -439,8 +439,8 @@ class JsonlEmitter:
       · append-only：字节偏移单调，后端按 offset 断点续读，重连不丢不重；
       · 同一把锁、同一份已脱敏的正文：文件与管道逐字节相同，两边不会分叉。
 
-    文件不轮转（与 transcript.jsonl 同一取舍：一个会话的完整证据链就该是
-    一个文件）。sink 未绑定时行为与从前完全一致 —— 一次性执行路径、CLI、
+    只在新请求开始前归档大文件，保留同一 RPC 的完整证据。
+    sink 未绑定时行为与从前完全一致 —— 一次性执行路径、CLI、
     以及 init 之前的那几条事件都走这条老路。
     """
 
@@ -466,6 +466,42 @@ class JsonlEmitter:
         with self._lock:
             self._stream = stream if stream is not None else _DiscardTextIO()
             self._stream_broken = False
+
+    ARCHIVE_BYTES = 64 * 1024 * 1024
+
+    def archive_between_requests(self) -> None:
+        """Keep the current RPC in one journal. Never discard prior evidence."""
+        with self._lock:
+            sink = self._sink
+            if sink is None or sink.closed:
+                return
+            path = Path(sink.name)
+            try:
+                sink.flush()
+                if os.fstat(sink.fileno()).st_size < self.ARCHIVE_BYTES:
+                    return
+                # Retain a link to the old inode before swapping the active
+                # path. If the filesystem cannot link, keep appending.
+                archive = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.archive.jsonl")
+                temporary = archive.with_suffix(".tmp")
+                os.link(path, archive)
+                try:
+                    replacement = temporary.open("x", encoding="utf-8", buffering=1)
+                    try:
+                        os.chmod(temporary, 0o600)
+                        os.replace(temporary, path)
+                    except OSError:
+                        replacement.close()
+                        temporary.unlink(missing_ok=True)
+                        raise
+                except OSError:
+                    archive.unlink(missing_ok=True)
+                    raise
+                self._sink = replacement
+                sink.close()
+            except OSError:
+                # A rotation failure must not prevent the next request.
+                return
 
     def attach_durable_sink(self, path: Path) -> None:
         """把事件同时落到 `path`（append）。会话拿到 state_root 之后调用。
@@ -623,6 +659,12 @@ def validate_session_config(
     }
     if raw.get("state_dir") is not None:
         config["state_dir"] = _absolute_path(raw.get("state_dir"), "state_dir")
+    platform_context = raw.get("platform_context")
+    if isinstance(platform_context, dict) and platform_context.get("automaticWorkspace"):
+        research = platform_context.get("researchWorkspace") or {}
+        if not raw.get("workspace_dir") or not research.get("id"):
+            raise RequestError("invalid_request", "Automatic research requires a resolved workspace")
+        config["research_workspace_id"] = research["id"]
     if raw.get("workspace_dir") is not None:
         config["workspace_dir"] = _absolute_path(
             raw.get("workspace_dir"), "workspace_dir"
@@ -1416,6 +1458,7 @@ def _project_lock(state_root: Path) -> Iterator[None]:
                 "protocol_version": PROTOCOL_VERSION,
                 "model_binding_scope": "request",
                 "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
+                "supports_mount_identity": True,
                 "supports_review_pending": True,
                 "supports_continuous_research": True,
                 "supports_science_goal": True,
@@ -3887,6 +3930,7 @@ class PlatformSession:
                     else None
                 ),
                 sandbox_protocol_version=SANDBOX_PROTOCOL_VERSION,
+                supports_mount_identity=True,
                 model_binding_scope="request",
                 # 每项持久化前提成立与否 + 每项降级的事实。**没有**的键读作「未报告」。
                 capabilities=dict(self._report.capabilities),
@@ -4072,13 +4116,27 @@ class PlatformSession:
     def _state_step(self) -> Any:
         import chat
 
-        return chat._make_or_load_orchestrator_state(
+        scope = self.config.get("research_workspace_id")
+        if scope:
+            # Recovery can write files. Authenticate the checkout before constructing State.
+            root = self.config["workspace_dir"]
+            descriptor = root / ".research/workspace.json"
+            if not descriptor.is_file() or descriptor.resolve() != descriptor:
+                raise RequestError("invalid_request", "Missing research workspace identity")
+            identity = json.loads(descriptor.read_text())
+            if (identity.get("version") != 1 or identity.get("project_id") != self.project_id
+                    or identity.get("workspace_id") != scope):
+                raise RequestError("invalid_request", "Research workspace identity mismatch")
+        state = chat._make_or_load_orchestrator_state(
             self.project_id,
             self.base_dir,
             tenant_id=self.tenant_id,
             session_id=self.session_id,
             project_worktree=self.config["workspace_dir"],
         )
+        if scope:
+            state.hook_state["_conversation_workspace"] = scope
+        return state
 
     def _state_fallback(self, exc: BaseException) -> Any:
         """state 目录建得出但里面的东西读不回来 / 写不进：换私有临时目录从空状态起。
@@ -4224,6 +4282,10 @@ class PlatformSession:
         # A paused execution keeps its original cancellation identity. An answer
         # and its inner follow-ups share that execution but have a new RPC id.
         follow_up = self._suppress_terminal_result and self.request_id == request_id
+        if request_id != self.request_id:
+            archive = getattr(self._event_sink, "archive_between_requests", None)
+            if callable(archive):
+                archive()
         begin(self.state, request_id, resume=operation == "answer" or follow_up)
         self.request_id = request_id
         before_artifacts = _artifact_snapshot(self.base_dir)
@@ -4288,6 +4350,18 @@ class PlatformSession:
         # turn and answer share this exit, including automatic pause recovery.
         from core.session_driver import present_reply
         final_text = present_reply(self.state, status, final_text)
+        # Only the outward result can certify the assignment. Internal
+        # observations and ongoing research have their own continuation rules.
+        from core import continuous_research
+        if (status == "completed" and not dialogue_only and not self.state.execution.signal
+                and self.state.hook_state.get("_conversation_workspace")
+                and not (self._suppress_terminal_result and continuous_research.enabled(self.state))):
+            from core.research_alignment import settle
+            from core.research_deadline import ResearchTimeExpired, finish_session
+            try:
+                status, final_text = await settle(self.state, self.client, status, final_text)
+            except ResearchTimeExpired:
+                status, final_text = "incomplete", await finish_session(self.state, self.messages)
         chat._save_conversation(self.state, self.messages)
         # ── 无界等待之前必须先落盘（RFC D12 硬不变量）───────────────────────
         #
@@ -5554,6 +5628,12 @@ async def serve_jsonl(
             # forget a previous opt-in if a subsequent request omits it.
             if op in {"turn", "run_unattended"}:
                 session.state.background_curation = raw.get("background_curation") is True
+                session.state.hook_state.pop("_research_context", None)
+                session.state._turn_research_sources = tuple(
+                    (binding.get("research_context") or {}).get("sources", ())
+                )
+                if binding.get("research_context"):
+                    session.state.hook_state["_research_context"] = binding["research_context"]
             # Queue admission cannot update the deadline of the turn still running.
             if op in {"turn", "run_unattended"} or (op == "answer" and binding):
                 session.state.research_deadline = binding.get("research_deadline")
@@ -5660,6 +5740,9 @@ async def serve_jsonl(
             try:
                 await _run_conversation(*job)
             finally:
+                if session is not None and getattr(session, "state", None) is not None:
+                    session.state._turn_research_sources = ()
+                    session.state.hook_state.pop("_research_context", None)
                 conversation_in_flight = False
 
     async def _drain_conversations(*, reopen: bool = False) -> None:
@@ -5870,6 +5953,7 @@ async def serve_jsonl(
                         "protocol_version": PROTOCOL_VERSION,
                         "model_binding_scope": "request",
                         "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
+                        "supports_mount_identity": True,
                         "supports_review_pending": True,
                         "supports_continuous_research": True,
                         "supports_science_goal": True,
@@ -6377,6 +6461,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif isinstance(raw, dict) and raw.get("op") == "kb_resolve_proposal":
                     emit("kb_resolve_proposal_result", request_id=request_id,
                          **run_async(run_kb_resolve_proposal(raw)))
+                elif isinstance(raw, dict) and raw.get("op") == "route_research":
+                    from core.workspace_routing import route_research
+
+                    emit("research_route", request_id=request_id, **run_async(route_research(raw)))
                 elif isinstance(raw, dict) and raw.get("op") == "name_session":
                     # 一次模型调用，不建 run 目录、不进项目状态 —— 呈现层的润色。
                     emit("name_session_result", request_id=request_id,

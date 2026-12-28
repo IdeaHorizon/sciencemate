@@ -9,7 +9,7 @@ DNS 解析正常但 TCP 443 `Permission denied`。它据此判定**这台机器�
 合法能力一直都在（`fetch_resource` 在一次性边界里开网、核验 hash 后原子导入），
 只是没有任何一条规则说这件事该路由给谁，工具文案还写着它"适合 git"。
 
-三处一起改：文案（说清永远没有外网）、返回值（结构化的下一步）、路由规则（落盘取
+三处一起改：文案（区分外网授权与实际连通性）、返回值（结构化的下一步）、路由规则（落盘取
 东西交给 experiment）。
 """
 from __future__ import annotations
@@ -60,7 +60,8 @@ def test_the_tool_description_no_longer_says_it_suits_git() -> None:
 
     bootstrap()
     desc = get_tool("run_bash").description
-    assert "永远没有外网" in desc
+    assert "未获外网授权" in desc and "shell_boundary.net_scope" in desc
+    assert "宿主有网" not in desc and "DNS 解析得开" not in desc
     assert "fetch_resource" in desc and "web_fetch" in desc
     assert "本地 git" in desc, "笼统的「适合 git」要限定：本地可以，远端不可以"
 

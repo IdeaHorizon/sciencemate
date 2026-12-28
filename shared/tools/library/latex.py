@@ -639,15 +639,41 @@ async def _run_process(
     from core.sandbox import SandboxLimits
     from shared.lib.cancellable_subprocess import spawn_and_wait
 
+    writable = [cwd]
+    options = {}
+    environment = {"PATH": target_path} if target_path is not None else {}
+    if home == "own" and execution_target.current().kind == "local":
+        # A networked probe has a disposable HOME. Pass only its public
+        # bundle cache across the boundary, never the shared application
+        # cache or manuscript output. Formats and helper state stay private.
+        from core.isolation._native import cache_root
+        from shared.lib.private_files import mkdir_private
+
+        cache = cache_root().resolve() / "sciencemate-tectonic"
+        if cache.is_symlink() or cache.resolve() != cache:
+            return "spawn_failed", None, b"", b"TeX package cache was redirected"
+        if network:
+            mkdir_private(cache)
+            writable.append(cache)
+            helper = shutil.which("biber", path=target_path)
+            if helper and Path(helper).is_absolute() and Path(helper).is_file():
+                options["sandbox_read_grants"] = [Path(helper).resolve()]
+        elif cache.is_dir():
+            options["readonly_roots"] = [cache]
+        if cache.is_dir():
+            environment["TECTONIC_CACHE_DIR"] = str(cache)
+        options["sandbox_private_cache"] = True
+
     status, returncode, stdout, stderr = await spawn_and_wait(
         *command,
         state=state,
         timeout=max(1.0, float(timeout)),
         cwd=str(cwd),
-        writable_roots=[cwd],
+        writable_roots=writable,
         sandbox_home=home,
         network_access=network,
-        sandbox_environment={"PATH": target_path} if target_path is not None else None,
+        sandbox_environment=environment or None,
+        **options,
         sandbox_limits=SandboxLimits(
             memory_bytes=4 * 1024**3,
             cpus=2,
@@ -882,11 +908,7 @@ async def run_tex(
                     returncode = 1
                     stderr_parts.append(b"Cross-reference files did not converge within five TeX passes")
     else:  # tectonic：自己按需取包 + 多轮 + BibTeX/Biber，单条命令即可。
-        # 它自成一体（宏包按需取、biber 随包），不需要用户的家里有任何东西 —— 所以住墙给的
-        # 家（home="own"）。它的包缓存、格式文件、字体缓存按本平台约定写进「用户缓存目录」
-        # （Windows ``%LOCALAPPDATA%``、macOS ``~/Library/Caches``、Linux XDG），墙给的家
-        # 把那一块链到持久缓存。曾经给它指 ``TECTONIC_CACHE_DIR``、让它照用用户的家：那只
-        # 盖住了包缓存、没盖住 formats，干净的 Windows 上每编一次 5 秒 os error 5。
+        # 包缓存单独传递。格式文件和字体缓存仍写入沙盒提供的私有家目录。
         # latexmk 走系统的 TeX Live，是用户的程序（home="host"：个人宏包在 TEXMFHOME 里）。
         # --keep-logs 让它落 <stem>.log，版式审计要读。engine（xelatex/pdflatex）对 tectonic
         # 无意义：它就是 XeTeX（xelatex 的超集）。
@@ -895,10 +917,25 @@ async def run_tex(
             # Defense in depth: no network lookup even on an OS backend whose
             # network boundary is only observed rather than enforceable.
             command.append("--only-cached")
-        command += ["--outdir", str(compile_dir), tex_name]
+
         async def compile_once():
+            from shared.lib import pdf_toolchain
+
+            # Resolve again on the offline retry after a cold-cache download.
+            args = command.copy()
+            if not network and target.kind == "local" and pdf_toolchain.needs_offline_bundle():
+                from shared.lib.tectonic_bundle import verified_bundle
+
+                try:
+                    bundle = verified_bundle()
+                except (OSError, ValueError) as exc:
+                    stderr_parts.append(str(exc).encode())
+                    return "spawn_failed", None, str(exc), []
+                if bundle is not None:
+                    args.extend(["--bundle", str(bundle)])
+            args.extend(["--outdir", str(compile_dir), tex_name])
             with _current_logs(compile_dir, tex_name) as logs:
-                status, code = await run(command, home="own")
+                status, code = await run(args, home="own")
                 if status in {"unknown", "cancelled"}:
                     return status, code, None, []
                 pieces = [p.read_text(encoding="utf-8", errors="replace") for p in logs
@@ -1093,6 +1130,19 @@ async def _compile_latex(
     # 是两个目录 —— 见 paths.latex_build_dir 的 docstring。
     workdir = paths.latex_scratch_dir(state, output_name=safe_output_name)
     outdir = paths.latex_build_dir(state, output_name=safe_output_name)
+    from core.side_effect_contract import promised_read_only
+    protected = promised_read_only(state) is not None
+    if protected:
+        from uuid import uuid4
+        from core.project_workspace import resolve_tool_path, run_scratch_directory
+
+        # Keep compiler writes private. A protected build gets a fresh
+        # publication directory and never resets an earlier project's files.
+        name = f"{safe_output_name}-{uuid4().hex}"
+        scratch = run_scratch_directory(state)
+        workdir = resolve_tool_path(state, str(scratch / name), write=True)
+        target = outdir.parent if state.project_worktree is not None else scratch / "outputs"
+        outdir = resolve_tool_path(state, str(target / name), write=True)
     source: Path | None = None
     safe_main_tex: Path | None = None
     skipped_project_paths: list[str] = []
@@ -1127,8 +1177,9 @@ async def _compile_latex(
 
     # 两个都先清空。产物目录也必须清 —— 否则一次失败的编译会把上一轮的 PDF
     # 留在原地冒充这一轮的交付物（下游只按路径取件，认不出它是旧的）。
-    _reset_workdir(workdir)
-    _reset_workdir(outdir)
+    if not protected:
+        _reset_workdir(workdir)
+        _reset_workdir(outdir)
 
     if has_project:
         assert source is not None
@@ -1337,6 +1388,8 @@ async def _compile_latex(
         # before await; later author or compiler writes cannot rewrite history.
         **source_fingerprint,
     }
+    if protected:
+        outdir.mkdir(parents=True, exist_ok=False)
     delivered_pdf, provenance_path = _promote(outdir, pdf_path, build_record)
     build_receipt_id: str | None = None
     if state.node_type == "writing":

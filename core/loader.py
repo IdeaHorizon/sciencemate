@@ -100,7 +100,9 @@ def _with_always_on_tools(declared: list, node_type: str, skills: list | None = 
     # 没接上的路径。
     if (skills or "list_skills" in tools) and "load_skill" not in tools:
         tools.append("load_skill")
-    if node_type.startswith("_"):
+    # The editor only handles an assigned copy. Generic workspace, memory
+    # and escalation tools would bypass the assignment boundary.
+    if node_type.startswith("_") or node_type == "editor":
         return tools
     # Project settings can assign a skill even when the shipped harness has no
     # skills of its own. Both discovery and the advertised body must be usable.

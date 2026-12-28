@@ -40,7 +40,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.config import settings
 from app.models.user import User
 from app.services.feed import bridge, collectors, curation, digest
-from app.services.feed import windows
+from app.services.feed import project_work, windows
 
 logger = logging.getLogger(__name__)
 project_asset_wakeup = asyncio.Event()
@@ -242,6 +242,8 @@ async def _targeted_search_lane(
     web_archived = 0
     web_cutoff = windows.web_cutoff(now)
     for query in (web_queries[:MAX_QUERIES_PER_USER] if lane == "web" else []):
+        if project_work.stopped():
+            break
         try:
             result = await _web_search(None, query=query, limit=WEB_RESULTS_PER_QUERY)
         except Exception as exc:
@@ -254,6 +256,8 @@ async def _targeted_search_lane(
             )
             continue
         for raw in result.get("results") or []:
+            if project_work.stopped():
+                break
             if not isinstance(raw, dict):
                 continue
             title = " ".join(str(raw.get("title") or "").split())
@@ -317,6 +321,8 @@ async def _targeted_search_lane(
         await project_literature_catalog(db, limit=max(400, web_archived * 3))
         await db.commit()
     for query in (queries[:MAX_QUERIES_PER_USER] if lane == "paper" else []):
+        if project_work.stopped():
+            break
         query_started = time.monotonic()
         window_key = f"project:{user.id}:{query.casefold()}"
         query_from, full_refresh = (manager.local_index.harvest_window(window_key, remote_from, now=now)
@@ -474,6 +480,8 @@ async def _curate_one_impl(
     # 订阅调度和用户修改偏好都得等整轮检索结束，超时还会丢掉画像进度。
     await db.commit()
     curation_seconds = time.monotonic() - curate_started
+    if project_work.stopped():
+        return {"domains": 0, "found": 0, "digests": 0}
     if result is None:
         state = curation.stored(user)
         # Reuse current queries for the daily harvest even when the project
@@ -490,7 +498,7 @@ async def _curate_one_impl(
                     found = await _targeted_search(
                         client, db, user=user, queries=queries, news_queries=news,
                     )
-                    _mark_project_searched(user)
+                    await _mark_project_searched(db, user)
                     await db.commit()
                     return {"domains": 0, "found": found, "digests": 0}
         # A transient model failure should not cancel today's acquisition when
@@ -508,15 +516,17 @@ async def _curate_one_impl(
         if can_reuse:
             preferences = dict(user.preferences or {})
             feed = dict(preferences.get("feed") or {})
+            previous = user.preferences
             feed["fallback_search_at"] = now.isoformat()
             preferences["feed"] = feed
             user.preferences = preferences
+            await project_work.save_progress(db, user, previous)
             await db.commit()
             found = await _targeted_search(
                 client, db, user=user, queries=previous_queries,
                 news_queries=previous_news,
             )
-            _mark_project_searched(user)
+            await _mark_project_searched(db, user)
             await db.commit()
             return {"domains": 0, "found": found, "digests": 0}
         return {"domains": 0, "found": 0, "digests": 0}
@@ -526,11 +536,11 @@ async def _curate_one_impl(
         client, db, user=user, queries=result["queries"],
         news_queries=result.get("news_queries"),
     )
-    _mark_project_searched(user)
+    await _mark_project_searched(db, user)
     await db.commit()
     search_seconds = time.monotonic() - search_started
     digest_started = time.monotonic()
-    digests = await _prebuild_digests(db, user=user)
+    digests = 0 if project_work.stopped() else await _prebuild_digests(db, user=user)
     logger.info(
         "Project round timing: user=%s curation=%.2fs search=%.2fs digests=%.2fs total=%.2fs found=%d",
         user.id, curation_seconds, search_seconds,
@@ -539,12 +549,14 @@ async def _curate_one_impl(
     return {"domains": len(result["domains"]), "found": found, "digests": digests}
 
 
-def _mark_project_searched(user: User) -> None:
+async def _mark_project_searched(db, user: User) -> None:
+    previous = user.preferences
     preferences = dict(user.preferences or {})
     feed = dict(preferences.get("feed") or {})
     feed["last_project_search_at"] = datetime.now(UTC).isoformat()
     preferences["feed"] = feed
     user.preferences = preferences
+    await project_work.save_progress(db, user, previous)
 
 
 _project_inflight: dict[str, int] = {}
@@ -554,8 +566,15 @@ async def curate_one(client, db, *, user, force=False, allow_disabled=False, sel
     key = str(user.id)
     _project_inflight[key] = _project_inflight.get(key, 0) + 1
     try:
-        return await _curate_one_impl(client, db, user=user, force=force,
-            allow_disabled=allow_disabled, selected_domains=selected_domains)
+        if allow_disabled:
+            return await _curate_one_impl(client, db, user=user, force=force,
+                                          allow_disabled=True, selected_domains=selected_domains)
+        with project_work.batch(user.id):
+            await db.refresh(user, attribute_names=["preferences", "is_active"])
+            if not user.is_active or not curation.is_enabled(user) or project_work.stopped():
+                return {"domains": 0, "found": 0, "digests": 0}
+            return await _curate_one_impl(client, db, user=user, force=force,
+                                          selected_domains=selected_domains)
     finally:
         _project_inflight[key] -= 1
         if not _project_inflight[key]:
@@ -1040,7 +1059,8 @@ def is_subscription_refreshing(user_id: object) -> bool:
 
 
 async def complete_subscription_assets_for_user(
-    user_id: object, *, batches: int = 3, journal_names: list[str] | None = None, project_only: bool = False, catalog_keys: list[str] | None = None
+    user_id: object, *, batches: int = 3, journal_names: list[str] | None = None,
+    project_only: bool = False, catalog_keys: list[str] | None = None, cancelled=None,
 ) -> dict[str, int]:
     """Complete subscribed indexes in small batches and publish each batch."""
     from app.database import get_session_factory
@@ -1056,6 +1076,8 @@ async def complete_subscription_assets_for_user(
     totals = {"candidates": 0, "completed": 0, "failed": 0, "abstract_found": 0, "abstract_attempted": 0}
     try:
         for batch_number in range(1, max(1, batches) + 1):
+            if cancelled and cancelled():
+                break
             completed_keys: list[str] = []
             batch_started = time.monotonic()
             abstracts = await backfill_subscription_abstracts(
@@ -1064,6 +1086,8 @@ async def complete_subscription_assets_for_user(
                 limit=settings.literature_asset_completion_max_per_round,
                 project_only=project_only, catalog_keys=catalog_keys, updated_keys=completed_keys,
             )
+            if cancelled and cancelled():
+                break
             abstract_finished = time.monotonic()
             totals["abstract_found"] += abstracts["found"]
             totals["abstract_attempted"] += abstracts["candidates"]
@@ -1076,6 +1100,7 @@ async def complete_subscription_assets_for_user(
                 journal_names=journal_names,
                 project_only=project_only, catalog_keys=catalog_keys, completed_keys=completed_keys,
                 concurrency=settings.literature_asset_completion_concurrency,
+                cancelled=cancelled,
             )
             images_finished = time.monotonic()
             for field in totals:
@@ -1125,6 +1150,7 @@ async def _subscription_asset_keys(db: AsyncSession, user: User) -> list[str]:
         ranking.publication_window_clause(datetime.now(UTC)),
     ).order_by(ranking.recent_order(), FeedItem.id))).scalars().all()
     lanes = [deque(), deque(), deque(), deque()]
+    subscriptions = set()
     pending = set()
     for item in rows:
         extra = item.extra or {}
@@ -1136,9 +1162,12 @@ async def _subscription_asset_keys(db: AsyncSession, user: User) -> list[str]:
                           and bool(ranking.acquisition_routes(item) & {"project_profile", "web"})
                           and (profile.active_project_queries is None
                                or str(extra.get("discovery_query") or "") in profile.active_project_queries))
-        membership = (bool(ranking._domain_hits(item, profile)),
-                      ranking.matches_subscribed_journal(item, profile),
-                      ranking.matches_subscribed_scholar(item, profile), project_member)
+        follows = (bool(ranking._domain_hits(item, profile)),
+                   ranking.matches_subscribed_journal(item, profile),
+                   ranking.matches_subscribed_scholar(item, profile))
+        if any(follows):
+            subscriptions.add(key)
+        membership = (*follows, project_member)
         for lane, hit in zip(lanes, membership):
             if hit:
                 lane.append(key)
@@ -1179,7 +1208,9 @@ async def _subscription_asset_keys(db: AsyncSession, user: User) -> list[str]:
                         needs_abstract = deadline <= now if deadline.tzinfo else deadline.replace(tzinfo=UTC) <= now
                     except ValueError:
                         pass
-                if needs_assets or needs_abstract:
+                # Project-only network work belongs to the revocable project queue.
+                # Repairing an existing local projection does not fetch anything.
+                if (needs_assets or needs_abstract) and key in subscriptions:
                     work.append(key)
                 owners = list(record.get("profile_user_ids") or [])
                 if str(user.id) not in owners:
@@ -1235,7 +1266,14 @@ async def run_project_asset_round() -> dict[str, int]:
         )).scalars().all())
     totals = {"users": 0, "attempted": 0, "found": 0}
     for user_id in user_ids:
-        result = await complete_subscription_assets_for_user(user_id, batches=1, project_only=True)
+        with project_work.batch(user_id) as stop:
+            async with factory() as db:
+                user = await db.get(User, user_id)
+                if not user or not user.is_active or not curation.is_enabled(user) or stop.is_set():
+                    continue
+            result = await complete_subscription_assets_for_user(
+                user_id, batches=1, project_only=True, cancelled=stop.is_set,
+            )
         attempts = result.get("candidates", 0) + result.get("abstract_attempted", 0)
         if not attempts:
             continue

@@ -71,6 +71,13 @@ async def run_ready(db, *, user, project, conversation, command_id, on_progress)
     await assert_conversation_runtime_available(
         db, project_id=project.id, conversation_id=conversation.session_id, user_id=user.id
     )
+    prompt = message.content
+    if (conversation.platform_context_snapshot or {}).get("automaticWorkspace"):
+        from app.services.research_routing import resolve
+        resolved = await resolve(db, user, project, conversation, command, message)
+        if resolved is None or isinstance(resolved, dict):
+            return resolved
+        prompt = resolved
     # The pending sequence orders the queue. Once claimed, place the input after
     # everything the preceding turn wrote while it waited, before the new events.
     # Keep its id and command stable for withdrawal, retries and observers.
@@ -83,7 +90,7 @@ async def run_ready(db, *, user, project, conversation, command_id, on_progress)
         user=user,
         project=project,
         conversation=conversation,
-        message=message.content,
+        message=prompt,
         on_progress=on_progress,
         admitted_command=command,
         research_deadline=command.payload.get("researchDeadline"),

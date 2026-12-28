@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 
 from core.artifact_capabilities import save_typed_artifact
 from core.artifact_provenance import is_imported, true_producer
@@ -238,7 +237,9 @@ def formal_binding(state, identity: dict | None = None, *, historical=False) -> 
         return None
     if not uuid or not digest or not state.project_root:
         raise ProposalPending("task_identity_incomplete", REDISPATCH)
-    log = TaskContractLog(Path(state.project_root) / "tasks")
+    from core.tasks import task_directory
+
+    log = TaskContractLog(task_directory(state))
     revision = log.get(uuid, digest)
     if (revision is None or compute_digest(revision.as_dict()) != digest
             or (number is not None and (type(number) is not int or number != revision.revision))):

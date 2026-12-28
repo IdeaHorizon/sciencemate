@@ -114,6 +114,7 @@ async def adopted_pause(short_root, monkeypatch):
             "tenant_id":"test-tenant","project_id":p,"session_id":s,
             "home_dir":str(short_root/"home"),"state_dir":str(run_root.parent),"workspace_dir":str(workspace)},
             terminal_types={"ready"},on_progress=_noop,on_protocol_event=_noop,timeout_seconds=20)
+        assert ready["supports_mount_identity"] is True
         binding = hs.AppRunBinding(owner,s,ready["run_id"],s)
         async with native.claim():
             result = await native.turn(binding=binding,message="Run the exact bounded fixture.",
@@ -123,6 +124,7 @@ async def adopted_pause(short_root, monkeypatch):
         await native.detach()  # A backend restart releases transport, never its worker.
         session = await hs.reattach_session(p,s,owner_user_id=owner)
         assert session and session.paused
+        assert session.supports_mount_identity
         assert session.offer_id == original_offer and proc.poll() is None
         manager = hs.HarnessSessionManager()
         manager._sessions[manager._key(p,s)] = session

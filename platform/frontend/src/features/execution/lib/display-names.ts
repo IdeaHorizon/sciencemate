@@ -29,6 +29,7 @@ export const NODE_DISPLAY_NAMES: Record<string, Phrase> = {
   // 目录名沿用 postprocess，职责是科学可视化（nodes/postprocess/README.md）。
   postprocess: { zh: "科学可视化", en: "Visualization" },
   writing: { zh: "写作", en: "Writing" },
+  editor: { zh: "学术编辑", en: "Editor" },
   _curator: { zh: "知识整理", en: "Knowledge curation" },
   _orchestrator: { zh: "助手", en: "Assistant" },
   _reviewer: { zh: "审稿", en: "Review" },

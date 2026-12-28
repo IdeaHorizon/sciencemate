@@ -13,7 +13,6 @@ Apple 把 sandbox-exec 标了 deprecated，但系统自己仍在用，Claude Cod
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -26,6 +25,7 @@ from ._native import (
     exec_shim_argv,
     payload_environment,
     private_scratch,
+    runtime_read_roots,
     run_ok,
     write_layers,
 )
@@ -52,6 +52,7 @@ def _rule(path: Path, verb: str, access: str = "file-write*") -> str:
 
 
 def seatbelt_profile(layers: WriteLayers, *, network: bool,
+                     reads: tuple[Path, ...] | None = None,
                      withheld_files: tuple[Path, ...] = ()) -> str:
     """规则后写的赢 —— 按 ``layers.ordered``（深度升序）发射，于是"最具体的声明赢"。
 
@@ -66,8 +67,16 @@ def seatbelt_profile(layers: WriteLayers, *, network: bool,
         '(allow file-write* (subpath "/dev"))',
         *(_rule(path, "allow" if mode == "rw" else "deny") for path, mode in layers.ordered),
         *(_rule(path, "deny") for path in layers.git),
-        *(_rule(path, "deny", "file-read-data") for path in withheld_files),
     ]
+    if reads is not None:
+        # dyld needs the literal filesystem root and stat on path components.
+        # This protects file contents, not the existence of a known filename.
+        rules.extend(["(deny file-read*)", '(allow file-read* (literal "/"))',
+                      "(allow file-read-metadata)"])
+        for path in dict.fromkeys(p.resolve() for p in (*reads, *layers.writable)):
+            rules.append(_rule(path, "allow", "file-read*"))
+    # Apply exclusions last, including for files inside a readable directory.
+    rules.extend(_rule(path, "deny", "file-read-data") for path in withheld_files)
     if not network:
         # ``network*`` 覆盖 ``network-outbound``，而 path-based 的 AF_UNIX connect 就是
         # network-outbound —— 所以宿主控制面 socket（docker.sock 之类）在 darwin 上随
@@ -126,6 +135,10 @@ class DarwinBackend:
         return self._caps
 
     @property
+    def restricted_read_mechanism(self) -> str:
+        return "seatbelt" if self.capabilities() else "none"
+
+    @property
     def unix_socket_reachable(self) -> bool:
         """seatbelt 的 ``(deny network*)`` 覆盖 ``network-outbound``，而 path-based 的
         AF_UNIX ``connect`` 就是 network-outbound —— 所以宿主控制面 socket 在 darwin 上
@@ -143,20 +156,22 @@ class DarwinBackend:
 
     def prepare(self, spec: CommandSpec, *, state: Any) -> NativeLaunch:
         del state
+        reads = runtime_read_roots(spec) if spec.restrict_reads else None
         # 私有 scratch：seatbelt 没有 namespace，共享 /tmp 只能靠"不 allow"挡住写 ——
         # 但那样命令就没地方写临时文件了。给它一个自己的，TMPDIR 指过去（#872）。
         scratch_dir = private_scratch()
         layers = write_layers(spec.writable_roots, spec.readonly_roots, scratch_dir=scratch_dir,
                               persistent_cache=spec.persistent_cache)
-        profile = seatbelt_profile(layers, network=spec.network_access, withheld_files=spec.withheld_files)
-        exe = shutil.which("sandbox-exec") or SANDBOX_EXEC
+        profile = seatbelt_profile(layers, network=spec.network_access, reads=reads,
+                                   withheld_files=spec.withheld_files)
         # 最内层是我们的垫片：sandbox-exec 自己 execvp 载荷失败只会
         # `sandbox-exec: execvp() of 'x' failed: …` + rc 71（本机实测），从咽喉看和"命令
         # 跑完返回 71"一模一样；垫片 exec 不成会按约定说一句，咽喉据此报 spawn_failed。
         return NativeLaunch(
-            argv=[exe, "-p", profile, *exec_shim_argv(), *spec.argv],
+            argv=[SANDBOX_EXEC, "-p", profile, *exec_shim_argv(), *spec.argv],
             cwd=spec.cwd,
             env=payload_environment(spec.environment, scratch_dir=scratch_dir, home=spec.home,
-                                    persistent_cache=spec.persistent_cache),
+                                    persistent_cache=spec.persistent_cache,
+                                    restricted=spec.restrict_reads),
             scratch_dir=scratch_dir,
         )

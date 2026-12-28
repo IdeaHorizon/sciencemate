@@ -414,7 +414,7 @@ export class ApiClient {
       `/remote-servers/${encodeURIComponent(id)}/version`, { signal, cache: "no-store" });
   }
 
-  updateRemoteRuntime(id: string, versions: { remote_version: string; desktop_version: string; automatic?: boolean }) {
+  updateRemoteRuntime(id: string, versions: { remote_version: string; desktop_version: string; automatic?: boolean; confirm_busy?: true }) {
     return this.onThisMachine<{ operation_id: string }>(
       `/remote-servers/${encodeURIComponent(id)}/update`,
       { method: "POST", body: JSON.stringify(versions) });
@@ -1214,8 +1214,8 @@ export class ApiClient {
   }
 
   /** 这台机器上命令可以在哪里跑。只在 Windows 上会多出 WSL 发行版。 */
-  async listExecutionTargets() {
-    return this.request<ExecutionTargetChoices>("/execution-targets");
+  async listExecutionTargets(projectId: string) {
+    return this.request<ExecutionTargetChoices>("/execution-targets", {}, { "X-Project": projectId });
   }
 
   lastModelSyncState(projectId?: string): string | null {
@@ -1422,6 +1422,31 @@ export class ApiClient {
       method: "PUT",
       body: JSON.stringify(data),
     });
+  }
+
+  async setBackgroundCuration(enabled: boolean) {
+    const path = "/settings/research";
+    const about = this.whoThisIsAbout();
+    try {
+      return await this.request<ResearchSettings>(path, {
+        method: "PATCH",
+        body: JSON.stringify({ background_curation: enabled }),
+      }, about);
+    } catch (error) {
+      // Older runtimes only accept PUT. Read their current fields from the
+      // same server, even if the user switches projects during the request.
+      if (!(error instanceof ApiError) || error.status !== 405) throw error;
+      const current = await this.request<ResearchSettings>(path, {}, about);
+      if (typeof current.background_curation !== "boolean") throw error;
+      const { response_language, citation_style, evidence_standard, memory_enabled, instructions } = current;
+      return this.request<ResearchSettings>(path, {
+        method: "PUT",
+        body: JSON.stringify({
+          response_language, citation_style, evidence_standard, memory_enabled, instructions,
+          background_curation: enabled,
+        }),
+      }, about);
+    }
   }
 
   async updateLLMSettings(data: { default_provider?: string; default_model?: string }) {
@@ -2999,7 +3024,7 @@ export interface ResearchSettings {
 
 export type SaveResearchSettingsRequest = Pick<
   ResearchSettings,
-  "response_language" | "citation_style" | "evidence_standard" | "memory_enabled" | "background_curation" | "instructions"
+  "response_language" | "citation_style" | "evidence_standard" | "memory_enabled" | "instructions"
 >;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

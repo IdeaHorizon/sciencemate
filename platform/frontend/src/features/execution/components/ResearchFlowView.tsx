@@ -1,8 +1,9 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
@@ -20,6 +21,8 @@ import { useLanguage, useT } from "@/shared/i18n";
 import { say } from "../../../shared/i18n/language";
 import { RichText } from "../../chat/components/RichText";
 import { nodeDisplayName } from "../lib/display-names";
+import { matchesMapTarget, type MapTarget } from "../lib/research-map";
+import { ResearchMap } from "./ResearchMap";
 import type {
   FlowDecisionItem,
   FlowStepItem,
@@ -27,7 +30,7 @@ import type {
   ResearchFlowModel,
 } from "../lib/research-flow";
 
-export type FlowFilterMode = "all" | "pivots" | "active";
+export type FlowFilterMode = "all" | "pivots" | "active" | MapTarget;
 
 function stepStatusLabel(status: FlowStepStatus, reviewingNow: boolean | undefined, lang: "zh" | "en"): string {
   if (reviewingNow) return say({ zh: "审稿中", en: "Reviewing" }, lang);
@@ -52,6 +55,8 @@ function stepStatusLabel(status: FlowStepStatus, reviewingNow: boolean | undefin
 function StepNodeCard({
   item,
   showRound,
+  caller,
+  onSelectService,
   trace,
   expanded,
   onToggleExpand,
@@ -60,6 +65,8 @@ function StepNodeCard({
 }: {
   item: FlowStepItem;
   showRound: boolean;
+  caller?: FlowStepItem;
+  onSelectService: (target: MapTarget) => void;
   trace: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
@@ -100,6 +107,17 @@ function StepNodeCard({
       </div>
 
       <div className="rf-body">
+        {caller && (
+          <button
+            type="button"
+            className="rf-caller-link"
+            onClick={() => onJumpToId?.(caller.stepId)}
+          >
+            <CornerDownRight size={12} />
+            {t({zh: "由{node}第 {n} 轮调用", en: "Called by {node}, round {n}"},
+              {node: nodeDisplayName(caller.nodeType, lang), n: caller.round})}
+          </button>
+        )}
         {item.reworkLabel && (
           <button
             type="button"
@@ -251,13 +269,17 @@ function StepNodeCard({
                   )
                 ))}
                 {item.services.map((svc) => (
-                  <span
+                  <button
+                    type="button"
+                    onClick={() => onSelectService({
+                      callerType: item.nodeType, callerStepId: item.stepId, nodeType: svc.nodeType,
+                    })}
                     key={svc.nodeType}
                     className={`rf-chip is-service ${svc.running ? "is-running" : ""}`}
                   >
-                    {nodeDisplayName(svc.nodeType, lang)}
+                    <span>{nodeDisplayName(svc.nodeType, lang)}</span>
                     {svc.count > 1 ? ` ×${svc.count}` : ""}
-                  </span>
+                  </button>
                 ))}
               </div>
 
@@ -371,6 +393,8 @@ function DecisionNodeCard({ item }: { item: FlowDecisionItem }) {
 
 export function ResearchFlowView({
   model,
+  filter,
+  onFilter,
   loading,
   trace,
   expandedStepIds,
@@ -379,6 +403,8 @@ export function ResearchFlowView({
   onJumpToId,
 }: {
   model: ResearchFlowModel;
+  filter: FlowFilterMode;
+  onFilter: (filter: FlowFilterMode) => void;
   loading: boolean;
   trace: boolean;
   expandedStepIds: ReadonlySet<string>;
@@ -387,35 +413,40 @@ export function ResearchFlowView({
   onJumpToId?: (id: string) => void;
 }) {
   const t = useT();
-  const [filter, setFilter] = useState<FlowFilterMode>("all");
+  const lang = useLanguage();
   const [hypOpen, setHypOpen] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const selected = typeof filter === "object" ? filter : null;
+  const setFilter = (next: FlowFilterMode) => {
+    onFilter(next);
+    scrollRef.current?.scrollTo({top: 0});
+  };
 
-  // 统计每种 nodeType 出现次数：只有出现 > 1 轮时才显示「第 N 轮」，单轮更干净。
+  const byId = useMemo(() => new Map(model.calls.map(c => [c.stepId, c])), [model.calls]);
+  const selectedCaller = selected?.callerStepId ? byId.get(selected.callerStepId) : undefined;
   const maxRoundByType = useMemo(() => {
     const map = new Map<string, number>();
-    for (const item of model.items) {
-      if (item.kind === "step") {
-        map.set(item.nodeType, Math.max(map.get(item.nodeType) ?? 0, item.round));
-      }
-    }
+    for (const item of model.calls) map.set(item.nodeType, item.round);
     return map;
-  }, [model.items]);
+  }, [model.calls]);
 
   const visibleItems = useMemo(() => {
+    if (typeof filter === "object") {
+      return model.calls.filter(item => matchesMapTarget(item, filter)).reverse();
+    }
     if (filter === "pivots") {
       return model.items.filter(
         (item) => (item.kind === "decision") || (item.kind === "step" && item.hasIssue),
       );
     }
     if (filter === "active") {
-      return model.items.filter(
-        (item) =>
-          (item.kind === "step" && (item.status === "running" || item.reviewingNow))
-          || (item.kind === "decision" && item.status === "pending"),
-      );
+      return [
+        ...model.calls.filter(item => item.status === "running" || item.reviewingNow),
+        ...model.items.filter(item => item.kind === "decision" && item.status === "pending"),
+      ].sort((a, b) => a.sequence - b.sequence);
     }
     return model.items;
-  }, [model.items, filter]);
+  }, [model.items, model.calls, filter]);
 
   const { liveFocus, stages, hypothesisSummary, counts } = model;
 
@@ -456,6 +487,8 @@ export function ResearchFlowView({
             </li>
           ))}
         </ol>
+
+        <ResearchMap model={model.map} selected={selected} onSelect={target => setFilter(target ?? "all")} />
 
         {/* 内联研究状态 / 假说总览条（有 research_state 时出现，免切 Tab） */}
         {hypothesisSummary && (
@@ -511,8 +544,24 @@ export function ResearchFlowView({
             )}
           </div>
         )}
-
-        {/* 极简过滤条 */}
+      </div>
+      {selected ? (
+        <div className="rf-map-filter">
+          <button type="button" onClick={() => setFilter("all")}>
+            <ArrowLeft size={13} />
+            {t({zh: "完整流程", en: "Full flow"})}
+          </button>
+          <strong>
+            {selected.callerType !== undefined && (
+              <>{selected.callerType === null ? t({zh: "来源未知", en: "Unknown caller"})
+                : nodeDisplayName(selected.callerType, lang)}
+                {selectedCaller && t({zh: " 第 {n} 轮", en: " round {n}"}, {n: selectedCaller.round})} → </>
+            )}
+            {nodeDisplayName(selected.nodeType, lang)}
+          </strong>
+          <span>×{visibleItems.length}</span>
+        </div>
+      ) : (
         <div className="rf-filters" role="tablist" aria-label={t({ zh: "流程视图筛选", en: "Flow filter" })}>
           <button
             type="button"
@@ -549,10 +598,10 @@ export function ResearchFlowView({
             </button>
           )}
         </div>
-      </div>
+      )}
 
       {/* ── 2. 主体画布：竖向因果研究流程图 ── */}
-      <div className="rf-scroll">
+      <div className="rf-scroll" ref={scrollRef}>
         {loading && model.items.length === 0 ? (
           <p className="rf-empty">{t({ zh: "正在加载研究脉络…", en: "Loading research flow…" })}</p>
         ) : visibleItems.length === 0 ? (
@@ -572,6 +621,8 @@ export function ResearchFlowView({
                 <StepNodeCard
                   key={item.id}
                   item={item}
+                  onSelectService={setFilter}
+                  caller={(selected || filter === "active") && item.callerStepId ? byId.get(item.callerStepId) : undefined}
                   showRound={(maxRoundByType.get(item.nodeType) ?? 1) > 1}
                   trace={trace}
                   expanded={expandedStepIds.has(item.stepId)}

@@ -148,8 +148,8 @@ def test_final_delivery_snapshot_preserves_unbound_failure_without_new_task_cond
     state, led = _state(tmp_path, with_check=True)
     _settled_experiment_action(led)
     real_evaluate = finish.evaluate
-    async def evaluate_then_failure(state, led, verification=None, deliverables=None):
-        result = await real_evaluate(state, led, verification, deliverables)
+    async def evaluate_then_failure(state, led, *args, **kwargs):
+        result = await real_evaluate(state, led, *args, **kwargs)
         led.append("action_started", action_id="later", tool="safe_run_bash", effect_class="experiment")
         led.append("action_settled", action_id="later", state="settled", exit_code=1)
         return result

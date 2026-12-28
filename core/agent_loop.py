@@ -21,6 +21,7 @@ import copy
 import json
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -369,6 +370,10 @@ def resolve_enabled_hook_names(harness) -> list[str]:
     always-on / 默认 hook，把它们 emit 的事件误报成"没有提供方"。
     """
     hook_names: list[str] = list(_ALWAYS_ON_HOOKS)
+    if harness.node_type == "editor":
+        # No organizational memory or changing project context during an
+        # isolated reading. Budget and policy checks still apply.
+        hook_names = ["turn_budget", "law_review_gate"]
     # v3.1（审计 高危#14 接线）："经验改变行为"不再依赖每个 owner 记得在 yaml
     # 里写。owner 明确不要某个默认 hook：harness.yaml 写
     # loop_hooks_disable: [<name>]（_ALWAYS_ON_HOOKS 不可关）。
@@ -813,7 +818,7 @@ async def _run_loop_body(
     )
     from core import supervision
     allowed_tools = set(harness.tools)
-    if supervision.enabled(state) and "consult_parent" not in allowed_tools:
+    if harness.node_type != "editor" and supervision.enabled(state) and "consult_parent" not in allowed_tools:
         consult = tool_registry.get_tool("consult_parent")
         if consult:
             tools_for_node = [*tools_for_node, consult]
@@ -891,6 +896,7 @@ async def _run_loop_body(
     #: 这个数的是"确认坏掉了几轮" —— 后者才是停机依据。
     _degenerate_truncations = 0
     memory_repair_attempted = False
+    answer_reviewed = None
     # 空轮（回滚重试）的 per-run 计数；任何有产出的一轮清零。
     # 陈旧标记先清：上一次 run_loop 的 _void_turn_final 不许污染本次 status。
     _void_retries = 0
@@ -1330,6 +1336,18 @@ async def _run_loop_body(
             "llm_request", turn=turn, n_messages=len(_request_messages),
             request_bytes=_req_bytes, request_digest=_req_digest,
             n_tools=len(request_tools or []), model_binding=model_binding)
+        # The transport may stream before the coordinator knows whether this
+        # is a tool call, an answer, or a draft. Only buffer this request's
+        # public preview. Neither the shared client nor its binding is changed.
+        preview = None
+        answer_check = False
+        if coordinator and not answer_reviewed and turn < _max_turns and not intervention:
+            from core import coordinator_answer
+            answer_check = coordinator_answer.can_read_back(state, _request_messages)
+            if answer_check and getattr(request_llm, "stream_display", None):
+                send_preview, preview = request_llm.stream_display, []
+                request_llm = copy.copy(request_llm)
+                request_llm.stream_display = preview.append
         try:
             response = await request_llm.chat(
                 _request_messages,
@@ -1384,6 +1402,10 @@ async def _run_loop_body(
             continue
         from core.continuity_memory import observe_model
 
+        read_back = coordinator_answer.read_back(response, _request_messages) if answer_check else ""
+        if preview and not read_back:
+            for delta in preview:
+                send_preview(delta)
         observe_model(state, response)
         # Provider IDs are opaque aliases. They cannot close a different,
         # still-unconfirmed call, including another call in this same response.
@@ -1401,6 +1423,7 @@ async def _run_loop_body(
             occupied_ids.add(call.get("id"))
         state.append_transcript(
             "llm_response", turn=turn, model_binding=getattr(response, "model_binding", None),
+            **({"answer_draft": True} if read_back else {}),
             finish_reason=response.finish_reason,
             # 模型这一轮写的话要**完整**记下来。它是用户唯一能看懂"它现在在干嘛、
             # 为什么突然换方向"的东西 —— UI 上那一串工具名回答不了这个问题。
@@ -1695,6 +1718,15 @@ async def _run_loop_body(
             reasoning_content=response.reasoning_content,
         ))
 
+        if read_back:
+            _inject_notice(state, messages, turn=turn, source="answer_readback", text=read_back)
+            answer_reviewed = messages[-1].content
+            state.append_transcript("turn_transition", turn=turn, reason="answer_readback")
+            continue
+
+        if answer_reviewed:
+            coordinator_answer.release_draft(state, messages, answer_reviewed, turn)
+
         if (editor.get("response_is_document") and not response.tool_calls and response.finish_reason == "stop"
                 and (response.content or "").strip()):
             # Publishing a document is a write, independent of the one-use
@@ -1774,13 +1806,13 @@ async def _run_loop_body(
                     break
 
             if coordinator and state.hook_state.get("_research_followup"):
-                from core.research_followup import before_finish
+                from core.research_followup import before_finish, outstanding_work
                 if notice := before_finish(state):
                     if notice == "incomplete" or turn >= _max_turns:
-                        detail = "关键研究问题或交付核验尚未完成，本次仅交付阶段结果。"
+                        detail = outstanding_work(state)
                         state.hook_state["_unattended_stop"] = detail
                         final_result = LoopResult(
-                            max_turns=_max_turns, final_text=detail + "\n\n" + final_text, turns=turn,
+                            max_turns=_max_turns, final_text=final_text or detail, turns=turn,
                             tool_calls=all_tool_calls, messages=messages, status="incomplete",
                             terminal_cause="research_unresolved")
                         break
@@ -1970,6 +2002,13 @@ async def _run_loop_body(
         # ── (4a) 安全前缀并行预执行（#736）——记账仍走下面的串行循环 ──────
         # Intent precedes effects. A crash before a result checkpoint is an
         # unknown outcome, never permission for the model to resubmit a call.
+        dispatch_note = (response.content or "").strip() if coordinator else ""
+        if dispatch_note and scheduled is None:
+            # A result may already have been explained before a read, well
+            # before the next dispatch. Keep this in the same checkpoint.
+            from core.coordinator_update import explain
+            await explain(state, messages, request_llm, turn,
+                          call=batch_calls[0], spoken=dispatch_note)
         _persist_messages_checkpoint(state, messages, turn=turn)
         workspace_before_tools = state.hook_state.get(FINGERPRINT_KEY)
         deferred = None
@@ -1979,7 +2018,6 @@ async def _run_loop_body(
         # On a recovery request do not pre-execute a disallowed polling call.
         _pre_executed = {} if intervention else await _pre_execute_safe_prefix(
             state, harness, batch_calls, turn=turn, tool_request=tool_request)
-        dispatch_introduced = scheduled is not None or len((response.content or "").strip()) >= 4
         for call in batch_calls:
             from core.naming import canonical_tool_name
 
@@ -2034,14 +2072,15 @@ async def _run_loop_body(
                         "error": f"工具 {tool_name!r} 不在本节点的白名单内。",
                     }
                 else:
+                    dispatch_update = nullcontext()
                     if coordinator and tool_name in {"run_node", "run_nodes_parallel"}:
-                        from core.coordinator_update import explain
+                        from core.coordinator_update import during_dispatch
 
                         # A second serial call now has a receipt the original
                         # reply could not see. Parallel jobs share a single call.
-                        if not dispatch_introduced:
-                            await explain(state, messages, request_llm, turn, call=call)
-                        dispatch_introduced = False
+                        if scheduled is None and not dispatch_note:
+                            dispatch_update = during_dispatch(state, messages, request_llm, turn, call=call)
+                        dispatch_note = ""
                     state.append_transcript("tool_call", turn=turn, name=tool_name, args=args)
                     _emit_progress(state, tool_name, args)   # P1-8：live 进度
                     # Archive visibility does not decide if a read already executed.
@@ -2086,7 +2125,8 @@ async def _run_loop_body(
                                 _persist_messages_checkpoint(state, messages, turn=turn)
                                 from core.conversation_store import UnconfirmedToolOutcome
                                 try:
-                                    result = await tool_request.execute(tool_name, state, args)
+                                    async with dispatch_update:
+                                        result = await tool_request.execute(tool_name, state, args)
                                 except UnconfirmedToolOutcome:
                                     if not research_isolation.active(state):
                                         raise
@@ -2116,6 +2156,7 @@ async def _run_loop_body(
             state.append_transcript(
                 "tool_result", turn=turn, name=tool_name, result_preview=_brief(result),
                 tool_call_id=call["id"], content=_tool_content,
+                **_execution_facts(tool_name, result),
             )
             record = {"name": tool_name, "args": args, "result": result,
                       "execution_id": f"{call['id']}:{getattr(state, '_tool_dispatches', {}).get(call['id'], '')}"}
@@ -2593,6 +2634,30 @@ async def _grace_wrapup(*, llm, messages: list[LLMMessage], state, turn: int) ->
 #: 读端有、写端零，于是界面永远退回按工具类型猜的兜底文案。编译失败那次的
 #: "Review the document source" 就是这么来的：稿子没问题，缺的是 latexmk。
 _ENVELOPE_KEYS = ("status", "error_code", "error", "recovery")
+
+
+def _execution_facts(tool_name: str, result: Any) -> dict:
+    """Preserve command and publication outcomes even when the preview is clipped."""
+    if tool_name not in {"run_bash", "execute_python"} or not isinstance(result, dict):
+        return {}
+    facts = {}
+    boundary = result.get("shell_boundary")
+    if isinstance(boundary, dict):
+        facts["shell_boundary"] = {key: boundary[key] for key in (
+            "target", "backend", "network_access", "net_scope", "write_boundary_scope",
+            "host_network_inferred", "restricted_read_mechanism", "run_local_packages",
+        ) if key in boundary}
+    if result.get("resource") in ("walltime", "memory", "pids", "storage", "output", "cpu"):
+        facts["resource"] = result["resource"]
+    if result.get("publication_status"):
+        receipt = {key: result[key] for key in (
+            "publication_status", "workspace_revision", "mode", "published", "unchanged",
+            "changed_inputs", "changed_outputs",
+        ) if key in result}
+        if isinstance(result.get("candidates"), dict):
+            receipt["candidates"] = list(result["candidates"])  # values are private host paths
+        facts["workspace_receipt"] = receipt
+    return facts
 
 
 def _brief(result: Any) -> Any:

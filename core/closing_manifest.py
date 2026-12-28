@@ -499,7 +499,7 @@ def _reply_observations(state, submission) -> tuple[list[dict], set[str]]:
 
 
 def _linked_manuscript_versions(workspace: Path, targets: set[str], *, review_notes=None,
-                                aliases=None) -> tuple[set[str], set[tuple[str, str]]]:
+                                aliases=None, pinned=None, pairs=None) -> tuple[set[str], set[tuple[str, str]]]:
     """Resolve explicitly linked PDF/source pairs to their manuscript lineage.
 
     Older registered snapshots remain reachable through history. The working PDF
@@ -527,6 +527,7 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str], *, review_no
             pair = (meta.get("pdf_path"), meta.get("source_bundle_path"))
             outputs = meta["delivery_snapshot"].get("working_outputs") or {}
             linked = set(targets)
+            verified = {}
             # A convenience copy can stand in for its snapshot only while the
             # two hashes still agree. Never identify versions by filename.
             for field in ("pdf", "source_bundle"):
@@ -540,6 +541,7 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str], *, review_no
                                                   "current": True}], workspace=workspace, run_root=None)
                 if checked and checked[0]["current"]:
                     linked.add(meta[key])
+                    verified[alias["path"]] = meta[key]
             if not any(isinstance(path, str) and path in linked for path in pair):
                 continue
             if submission_receipt_errors(meta, row["sha256"], row["produced_by_node_type"]):
@@ -550,6 +552,14 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str], *, review_no
                 {"kind": kind, "path": meta.get(field + "_path"), "sha256": meta.get(field + "_sha256"),
                  "current": True} for kind, field in (("pdf", "pdf"), ("source", "source_bundle"))
             ], workspace=workspace, run_root=None)
+            if pinned is not None:
+                snapshot = meta["delivery_snapshot"].get("root")
+                for alias, path in verified.items():
+                    if (isinstance(snapshot, str) and snapshot
+                            and not Path(path).is_absolute() and ".." not in Path(path).parts
+                            and Path(path).is_relative_to(snapshot)
+                            and any(item["current"] and item["path"] == path for item in pair_files)):
+                        pinned.setdefault(alias, path)
             if aliases is not None:
                 aliases.update(item["path"] for item in pair_files if item["current"] and item["path"] in linked)
             if (review_notes is not None and pair[0] in linked
@@ -559,8 +569,11 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str], *, review_no
                 observed = reviews.get((head.artifact_id, row["version"], row["sha256"]), [])
                 review = review_status_text(manuscript_review_status(meta, observed))
                 review_notes.append(f"{head.name or head.artifact_id} v{row['version']} · {review}")
-            if (not all(path in linked for path in pair) or len(pair_files) != 2
-                    or not all(item["current"] for item in pair_files)):
+            if len(pair_files) != 2 or not all(item["current"] for item in pair_files):
+                continue
+            if pairs is not None:
+                pairs.append((head.artifact_id, pair))
+            if not all(path in linked for path in pair):
                 continue
             selected.add(head.artifact_id)
             for old in submissions:
@@ -630,9 +643,32 @@ def _registered_reply(state, workspace, text, links, *, complete, producers):
 
     review_notes = []
     aliases = set()
+    pinned = {}
+    pairs = []
     selected, covered = _linked_manuscript_versions(
-        workspace, links, review_notes=review_notes, aliases=aliases)
-    if complete and not selected:
+        workspace, links, review_notes=review_notes, aliases=aliases, pinned=pinned, pairs=pairs)
+    if pinned:
+        # Only rewrite actual Markdown links, after verifying BOTH copies against
+        # the author's submission receipt. A working path alone is not a version.
+        text = re.sub(r"(!?\[[^\]]*\]\()([^)\s]+)\)",
+                      lambda match: match[1] + pinned.get(match[2], match[2]) + ")", text)
+        links = _markdown_targets(text)
+    # A single explicit link selects its own revision, even when a newer
+    # submission exists. Never join a working alias to a different revision.
+    for artifact_id, pair in pairs:
+        if not links.intersection(pair) or links.issuperset(pair):
+            continue
+        missing = [path for path in pair if path not in links]
+        lines = ["**主要文件**", *(f"- [{Path(p).name}]({p})" for p in missing)]
+        text = text.rstrip() + "\n\n" + "\n".join(lines)
+        links.update(missing)
+        state.append_transcript("closing_manifest_presented", artifact_ids=[artifact_id], paths=missing)
+        selected, covered = _linked_manuscript_versions(workspace, links, review_notes=review_notes)
+    # A damaged historical export cannot be repaired by appending a
+    # different revision from the head of the ledger.
+    historical = any(p.startswith("paper/deliveries/") and p.lower().endswith((".pdf", ".zip"))
+                     for p in links)
+    if complete and not selected and not pairs and not historical:
         task = state if getattr(state, "research_deadline", None) else None
         files = frozen_deliverables(workspace, task=task, for_reply=True,
                                     producers=None if task else producers)
@@ -676,7 +712,7 @@ def append_to_reply(state, text: str) -> str:
         known, producers = _reply_observations(state, submission)
         covered = set()
         links = _markdown_targets(text)
-        if getattr(state, "project_worktree", None) is not None and (complete or any(p.lower().endswith(".pdf") for p in links)):
+        if getattr(state, "project_worktree", None) is not None and (complete or any(p.lower().endswith((".pdf", ".zip")) for p in links)):
             try:
                 text, covered = _registered_reply(
                     state, Path(state.project_worktree), text, links, complete=complete,

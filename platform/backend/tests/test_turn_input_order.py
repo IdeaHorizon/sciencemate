@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
@@ -70,6 +71,57 @@ def done(response):
     return [
         json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
     ][-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["message", "continue", "queued"])
+async def test_reused_pid_cannot_strand_input_after_incomplete_turn(
+    runtime_client, monkeypatch, entry
+):
+    from app.services.harness_imports import harness_module
+    from app.services.harness_sessions import _session_lock_path
+
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    async with factory() as db:
+        raw = {"event": "run_end", "status": "incomplete", "at": datetime.now(UTC).isoformat()}
+        await ExecutionIngestService().ingest_raw_record(
+            db, context=ctx, file_identity="previous", byte_offset=0,
+            raw_line=json.dumps(raw).encode(), raw=raw, adapter_state={},
+        )
+        await db.commit()
+        assert (await db.get(Run, ctx.run_id)).status == "incomplete"
+
+    # The old worker exited. Its PID now belongs to a live, unrelated process.
+    lock = _session_lock_path(ctx.project_id, ctx.session_id)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    row = json.dumps({"pid": os.getpid(), "sandbox_protocol_version": 2,
+                      "control_socket": str(lock.with_suffix(".sock")), "protocol_version": 2})
+    lock.write_text(row, encoding="utf-8")
+    body = {"conversation_id": ctx.session_id, "input_id": "resume",
+            "answer": {"kind": "text", "text": "继续吧"}}
+    if entry == "continue":
+        body["target"] = {"mode": "continue", "run_id": ctx.run_id}
+    url = f"/api/v1/chat/projects/{ctx.project_id}/stream"
+    if entry == "queued":
+        # An unreachable owner still holding the lock must block delivery.
+        with harness_module("shared.lib.filelock").exclusive(lock):
+            receipt = done(await client.post(url, headers=headers, json=body))
+            assert receipt["status"] == "queued"
+            drainer = turn_dispatch._drainers[ctx.session_id]
+        await asyncio.wait_for(drainer.task, 10)
+    else:
+        monkeypatch.setattr(turn_dispatch, "schedule", lambda *_: None)
+        receipt = done(await client.post(url, headers=headers, json=body))
+        assert receipt["status"] == "completed"
+
+    async with factory() as db:
+        command = (await db.scalars(select(Command).where(Command.kind == "run.start"))).one()
+        if entry == "queued":
+            assert command.id == receipt["commandId"]
+        assert (await db.get(Run, command.run_id)).status == "completed"
+        assert set(await db.scalars(select(Run.id))) == {ctx.run_id, command.run_id}
+    assert lock.read_text(encoding="utf-8") == row
 
 
 @pytest.mark.asyncio

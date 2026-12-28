@@ -56,6 +56,7 @@ from app.services.model_role_catalog import (
 from app.services.research_settings import (
     effective_research_settings,
     replace_research_settings,
+    update_research_preferences,
 )
 
 router = APIRouter()
@@ -272,6 +273,21 @@ async def put_personal_research_settings(
 ) -> dict:
     """Atomically replace the authenticated user's editable personal layer."""
     await replace_research_settings(db, user=user, data=data)
+    return await effective_research_settings(db, user=user)
+
+
+class BackgroundCurationWrite(SettingsModel):
+    background_curation: bool = Field(strict=True)
+
+
+@router.patch("/research", response_model=ResearchSettingsOut)
+async def patch_background_curation(
+    data: BackgroundCurationWrite,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Change live curation without replacing or revising personal instructions."""
+    await update_research_preferences(db, user=user, background_curation=data.background_curation)
     return await effective_research_settings(db, user=user)
 
 

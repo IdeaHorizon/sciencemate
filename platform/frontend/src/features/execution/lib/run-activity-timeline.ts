@@ -7,7 +7,7 @@ import type {
   RunActivityWorkspaceChange,
 } from "./run-activity-detail";
 import { audienceOf } from "./event-audience.ts";
-import { belongsToRun } from "./run-scope.ts";
+import { belongsToRun, sameRun } from "./run-scope.ts";
 import { parseRunLineage } from "./research-map.ts";
 import { canonicalNodeType } from "../../../shared/node-type.ts";
 import { cleanAssistantDisplayText } from "../../chat/lib/chat-message-hygiene.ts";
@@ -136,32 +136,10 @@ export function buildRunTimeline(
       .map((step) => step.runId as string),
   );
   const items: RunTimelineItem[] = [];
-  // 派发前对用户说的那句话 —— **不分层级**，一律上主线。
-  //
-  // 这里原本写的是 `childRunIds.has(said.runId) → continue`，本意大概是
-  // "子节点的话进子节点组"。但 said 不是节点内部独白（那是 narration），
-  // 它是一个节点在派出下一个节点之前**对用户**说的话。而
-  // `buildChildTimeline` 根本不渲染 said —— 于是被 continue 掉的那句话
-  // 渲染在任何地方之外，直接消失。注释写着"永远上主线"，代码在删它。
-  //
-  // 实测（会话 2276bce7）：hypothesis 派 literature 之前说的
-  // 「先做文献调研：项目里还没有任何证据基础，我需要先摸清…」整句不见了。
-  // 用户看到的是 hypothesis 组下面凭空冒出一个 literature 组，于是问
-  // 「为啥这两个是并列的呀」—— 解释被删了，剩下的就只有并列。
-  //
-  // 越深层节点说的这句话越该上主线：它是"现在在干啥"的唯一来源，而子节点
-  // 组默认是收起的。
-  //
-  // 边界仍然是边界：这一轮已知的 run 就是根 run 和它派出去的那些，别人家的
-  // 话混进来说明上游过滤错了，照样挡掉（见 belongsToRun 的说明）。
+  // Nested dispatches still need cards. The activity projection has already
+  // routed their prose to the owning node and kept replies with their anchors.
   const knownRunIds = new Set(rootRunId ? [...childRunIds, rootRunId] : childRunIds);
-  // 连着说同一句话 → 收成一条带次数。
-  //
-  // 派发宣告曾经发在**所有闸门之前**，被挡下来的派发也留了宣告 —— 实测一个
-  // 会话里 writing 说了 17 遍、真跑了 1 次（根因已在 run_node 修：宣告移到
-  // 闸门之后）。存量会话里那些重复还在，而且**合法的重复也存在**（真失败真
-  // 重派）。所以这里不去重、不判真假，只把**连续相同**的收成一条 ×N ——
-  // 如实，且读得下去。中间隔了别的事再说同一句，那是两回事，不合并。
+  // Only old, unanchored dispatch lines may be folded by text.
   const saids = [...(activity.said ?? [])]
     .filter((said) => !said.runId || knownRunIds.size === 0 || knownRunIds.has(said.runId))
     .sort((a, b) => a.sequence - b.sequence);
@@ -170,6 +148,8 @@ export function buildRunTimeline(
     // 回执不按正文去重（正文恒空，两条不同插话的回执会被错并成 ×2）。
     if (previous?.kind === "said" && !said.dispatch && !previous.said.dispatch
       && !said.receipt && !previous.said.receipt
+      && isDispatchLine(said) && isDispatchLine(previous.said)
+      && sameRun(previous.said.runId, said.runId) && previous.said.aboutNodeType === said.aboutNodeType
       && previous.said.text === said.text) {
       previous.repeats = (previous.repeats ?? 1) + 1;
       continue;
@@ -177,8 +157,9 @@ export function buildRunTimeline(
     items.push({ kind: "said", sequence: said.sequence, said });
   }
   for (const narration of activity.narration) {
+    if (narration.detailOnly) continue;
     // 子节点的话进它自己的组；只有顶层 run 的话（或归属不明的旧记录）上主线。
-    if (narration.runId && childRunIds.has(narration.runId)) continue;
+    if (narration.detailOnly === undefined && narration.runId && childRunIds.has(narration.runId)) continue;
     if (narration.runId && rootRunId && !belongsToRun({ runId: narration.runId }, rootRunId)) continue;
     items.push({ kind: "narration", sequence: narration.sequence, narration });
   }
@@ -305,11 +286,14 @@ export function withoutReplyEcho(
   const reply = cleanAssistantDisplayText(replyText ?? "");
   if (!reply) return items;
   const { body } = replyPresentation(reply);
-  return items.filter((item) => {
-    if (item.kind !== "narration") return true;
+  // One delivered reply can replace at most one narration in this window.
+  // Earlier observations, including a repeated answer after a correction, survive.
+  const echo = items.findLastIndex((item) => {
+    if (item.kind !== "narration" || item.narration.previewOnly) return false;
     const text = cleanAssistantDisplayText(item.narration.text);
-    return text !== reply && text !== body;
+    return text === reply || text === body;
   });
+  return echo < 0 ? items : items.filter((_, index) => index !== echo);
 }
 
 /** 子节点组内部的时间线：它自己的叙述、工具与文件改动，同样按发生顺序交错。 */
@@ -380,8 +364,10 @@ export function saidsAnchoredTo(
 
 export function belongsToChildDispatch(
   step: RunActivityStep,
-  item: { runId?: string; sequence: number },
+  item: { runId?: string; sequence: number; detailOnly?: boolean },
 ): boolean {
+  // Legacy subagent steps sometimes shared their parent run ID.
+  if (item.detailOnly === false) return false;
   return Boolean(step.runId && belongsToRun({ runId: item.runId }, step.runId))
     && (step.dispatchStart === undefined || item.sequence >= step.dispatchStart)
     && (step.nextDispatchStart === undefined || item.sequence < step.nextDispatchStart);

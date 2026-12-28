@@ -5,26 +5,29 @@ from typing import Any
 
 def require_writable_output(state: Any, target: Path) -> Path:
     """Use Core's actual model scope before a host adapter writes business data."""
-    from core.project_workspace import ProjectWorkspaceError
+    from core.project_workspace import ProjectWorkspaceError, checked_output_path, working_directory
     from core.sandbox import SandboxContractError, model_path_is_writable
 
+    # Validate the path as declared, before following a link to a different
+    # (even otherwise writable) asset or directory in this same workspace.
+    root = working_directory(state, create=False).absolute()
+    path = Path(target).absolute()
+    if path.is_relative_to(root):
+        path = root.resolve() / path.relative_to(root)
     try:
-        writable = model_path_is_writable(state, target)
+        writable = model_path_is_writable(state, path)
     except SandboxContractError as exc:
         raise ProjectWorkspaceError(str(exc)) from exc
     if not writable:
         raise ProjectWorkspaceError(f"Data output is outside the model work scope: {target}")
-    return target
+    return checked_output_path(path)
 
 
 def work_root(state: Any) -> Path:
-    from core.project_workspace import ProjectWorkspaceError, working_directory
+    from core.project_workspace import mutable_node_path, working_directory
 
-    workspace = working_directory(state).resolve()
-    root = (workspace / ".data_node_work" / str(state.run_id)).resolve(strict=False)
-    if not root.is_relative_to(workspace):
-        raise ProjectWorkspaceError("Data work directory escapes its workspace")
-    return require_writable_output(state, root)
+    workspace = working_directory(state, create=False)
+    return mutable_node_path(state, workspace / ".data_node_work" / str(state.run_id))
 
 
 def generated_root(state: Any) -> Path:

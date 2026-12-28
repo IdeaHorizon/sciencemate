@@ -195,13 +195,14 @@ test("completion recovery carries a distinct non-tool action and keeps old serve
 
 test("observer repair and a pending scientific assessment do not create a human wait", () => {
   const observation = {
-    workerState: "working", observer: "recovering", heartbeatAt: "2026-12-15T09:00:00Z",
+    workerState: "working", recordingDelayed: true, observer: "recovering", heartbeatAt: "2026-12-15T09:00:00Z",
     lastProgressAt: "2026-12-15T08:54:00Z", disconnectCount: 185,
     firstDisconnectAt: "2026-12-15T08:58:00Z", lastDisconnectAt: "2026-12-15T08:59:45Z",
     pendingStudy: { dispatchId: "d", testId: "T3", count: 1, conformance: "failed", owedBy: "analysis" },
   };
   const active = view({ phase: "alive", observation, answer: { via: "composer" } });
   const execution = adaptExecutionView(active);
+  assert.equal(execution.observation?.recordingDelayed, true);
   assert.equal(execution.observation?.observer, "recovering");
   assert.equal(execution.observation?.pendingStudy?.testId, "T3");
   assert.equal(execution.observation?.disconnectCount, 185);
@@ -212,8 +213,9 @@ test("observer repair and a pending scientific assessment do not create a human 
   }
   const invalid = { ...observation, observer: ["connected"] };
   assert.equal(adaptExecutionView({ ...active, observation: invalid }).observation, undefined);
-  const malformed = { ...observation, pendingStudy: { owedBy: "analysis" }, heartbeatAt: "yesterday" };
+  const malformed = { ...observation, recordingDelayed: "false", pendingStudy: { owedBy: "analysis" }, heartbeatAt: "yesterday" };
   const checked = adaptExecutionView({ ...active, observation: malformed });
   assert.equal(checked.observation?.pendingStudy, undefined);
   assert.equal(checked.observation?.heartbeatAt, null);
+  assert.equal(checked.observation?.recordingDelayed, false);
 });

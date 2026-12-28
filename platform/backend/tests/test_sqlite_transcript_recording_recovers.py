@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import event as sql_event
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from app.config import settings
@@ -24,8 +24,9 @@ worker_output = replay_fixtures.worker_output
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("quiet", [True, False])
 async def test_worker_can_finish_before_the_recording_writer_becomes_available(
-    runtime_client, monkeypatch, tmp_path,
+    runtime_client, monkeypatch, tmp_path, quiet,
 ):
     client, factory = runtime_client
     monkeypatch.setattr(settings, "harness_bridge_enabled", True)
@@ -46,6 +47,7 @@ async def test_worker_can_finish_before_the_recording_writer_becomes_available(
     transcript.parent.mkdir()
     transcript.write_bytes(b"")
     finished = asyncio.Event()
+    release_worker = asyncio.Event()
     busy_statements: list[str] = []
     calls = 0
     original = local_execution.commit_transcript_wrapper
@@ -90,6 +92,8 @@ async def test_worker_can_finish_before_the_recording_writer_becomes_available(
                 "byte_start": start, "byte_end": transcript.stat().st_size, "event": raw,
             })
         finished.set()
+        if quiet:
+            await release_worker.wait()
         return {"status": "completed", "run_id": "recording-worker",
                 "final_text": "The original calculation finished.", "tokens_used_delta": 11,
                 "transcript_path": str(transcript), "artifact_paths": [], "pause_event": None,
@@ -106,6 +110,22 @@ async def test_worker_can_finish_before_the_recording_writer_becomes_available(
         assert finished.is_set(), "A database lock rejected the original worker's result"
         assert not request.done(), "The request settled before its source records were committed"
         await holder.rollback()
+        if quiet:
+            # No new worker event, including the terminal, can drive the retry.
+            async with asyncio.timeout(8):
+                while True:
+                    async with factory() as db:
+                        # The observer can race the recording commit's exclusive lock.
+                        # Only this read gets a normal wait. The checkout hook still
+                        # forces 5 ms on every writer, including its next retry.
+                        await db.execute(text("PRAGMA busy_timeout=1000"))
+                        if await db.scalar(select(ExecutionEvent.id).where(
+                            ExecutionEvent.session_id == session,
+                            ExecutionEvent.kind == "usage.updated",
+                        )):
+                            break
+                    await asyncio.sleep(0.05)
+            release_worker.set()
         response = await asyncio.wait_for(request, 15)
         assert '"type": "error"' not in response.text
         assert "The original calculation finished." in response.text
@@ -121,6 +141,7 @@ async def test_worker_can_finish_before_the_recording_writer_becomes_available(
             assert await db.scalar(select(func.count()).select_from(SessionMessage).where(
                 SessionMessage.session_id == session, SessionMessage.role == "assistant")) == 1
     finally:
+        release_worker.set()
         await holder.rollback()
         await holder.close()
         for task in (request, reached_terminal):

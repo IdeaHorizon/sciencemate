@@ -97,7 +97,7 @@ def closeout_text(state) -> str:
     contract = state.research_deadline
     if contract.get("language") == "en":
         return f"Work stopped at the task cutoff ({contract['deadline_at']})."
-    return f"本轮已到时收尾（截止时间 {contract['deadline_at']}）。"
+    return "这次研究没能在时限内全部完成。"
 
 
 def _issued_by_this_task(state, item) -> bool:
@@ -161,7 +161,14 @@ def _task_activity(state, english):
     verbs = {"subagent_call_start": ("已派发", "dispatched"), "subagent_call_end": ("已返回", "returned"),
              "subagent_call_paused": ("已暂停", "paused")}
     status = verbs[kind][int(english)]
-    brief = f" Last recorded step: {node} ({status})." if english else f" 最后记录的步骤是 {node}（{status}）。"
+    if english:
+        brief = f" Last recorded step: {node} ({status})."
+    else:
+        stage = {"writing": "写稿", "_reviewer": "审稿", "analysis": "研究设计",
+                 "experiment": "实验", "literature": "查阅文献", "derivation": "推导"}.get(node)
+        brief = f"最后处理的是{stage}。" if stage else ""
+        if stage and kind == "subagent_call_paused":
+            brief = f"{stage}已经暂停。"
     return brief, list(changed)
 
 
@@ -186,19 +193,26 @@ def observed_closeout(state) -> str:
     from pathlib import Path
     from core.catalog import build
 
+    from core.coordinator_update import public_finding
+
+    # Use only what the coordinator has already said for this task. The time
+    # reserved for returning files must never start a new model call.
     reply = closeout_text(state)
+    if getattr(state, "node_type", None) == "_orchestrator":
+        finding = public_finding(state)
+        if finding:
+            reply = finding + "\n\n" + reply
     workspace = getattr(state, "project_worktree", None)
     english = state.research_deadline.get("language") == "en"
     activity, changed = _task_activity(state, english)
-    reply += activity
     unavailable = " The output record could not be verified." if english else " 当前无法核实交付记录。"
     if not workspace or not Path(workspace).is_dir():
-        return reply + unavailable
+        return reply + activity + unavailable
     try:
         candidates = build(Path(workspace))
     except (OSError, ValueError, TypeError) as exc:
         state.append_transcript("research_deadline_catalog_unavailable", error=str(exc)[:300])
-        return reply + unavailable
+        return reply + activity + unavailable
     lines = []
     jobs = []
     unknown_owner = False
@@ -230,8 +244,10 @@ def observed_closeout(state) -> str:
             if (Path(workspace) / path).is_file():
                 lines.append(f"- [{Path(path).name}]({path}) · v{item.version}"
                              + (f" · {detail}" if detail and index == 0 else ""))
+    if not lines or english:
+        reply += activity
     if lines:
-        title = "Registered outputs from this task" if state.research_deadline.get("language") == "en" else "本次任务已登记的文件"
+        title = "Registered outputs from this task" if english else "已保存的文件"
         reply += "\n\n" + title + "\n" + "\n".join(lines)
     if jobs:
         title = ("Recorded job observations" if state.research_deadline.get("language") == "en"

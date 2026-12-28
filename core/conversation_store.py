@@ -129,11 +129,16 @@ def restore_recorded_tool_results(state, messages, *, turn: int,
         return
     results = {}
     anchors = dispatch_anchors(checkpoint)
+    workspace = conversation_workspace(state)
     with state.transcript_path.open(encoding="utf-8") as stream:
         for line in stream:
             try:
                 record = json.loads(line)
             except ValueError:
+                continue
+            # This transcript spans studies. A later turn can receive the
+            # same provider call ID, even after the saved dispatch anchor.
+            if record.get("conversation_workspace") != workspace:
                 continue
             call_id = record.get("tool_call_id")
             if call_id in anchors:
@@ -386,9 +391,29 @@ async def _reconcile_reentrant_calls(state, messages, *, turn: int):
                 return {"call": call, "result": result}
 
 
+def conversation_workspace(state: State) -> str | None:
+    """Only the orchestrator reuses its run directory across studies."""
+    if getattr(state, "node_type", None) == "_orchestrator":
+        return (getattr(state, "hook_state", None) or {}).get("_conversation_workspace") or None
+    return None
+
+
+def _conversation_root(state: State) -> Path:
+    # Keep the worker lock and transcript session-wide. The model's snapshots,
+    # tool receipts and compressed history all follow its current study.
+    import hashlib
+
+    root = Path(state.root)
+    if scope := conversation_workspace(state):
+        relative = Path("contexts") / hashlib.sha256(scope.encode()).hexdigest()
+        if (root / relative).resolve() != root.resolve() / relative:
+            raise ValueError("Research conversation directory was redirected")
+        return root / relative
+    return root
+
+
 def conversation_path(state: State) -> Path:
-    """对话存到 <orchestrator state root>/conversation.json。"""
-    return state.root / "conversation.json"
+    return _conversation_root(state) / "conversation.json"
 
 
 def msg_to_jsonable(m: LLMMessage) -> dict:
@@ -689,7 +714,7 @@ def save_conversation(state: State, messages: list[LLMMessage]) -> None:
 
 def checkpoint_path(state: State) -> Path:
     """agent_loop 每 turn 末写的那份（core/agent_loop._persist_messages_checkpoint）。"""
-    return state.root / "messages_checkpoint.json"
+    return _conversation_root(state) / "messages_checkpoint.json"
 
 
 def _load_checkpoint_messages(state: State, *, record_origins: bool = True) -> list[LLMMessage] | None:

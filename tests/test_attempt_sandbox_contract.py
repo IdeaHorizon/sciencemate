@@ -154,6 +154,30 @@ def test_manifest_rejects_two_modes_for_the_same_path(tmp_path) -> None:
         manifest.validate()
 
 
+@pytest.mark.parametrize("mode", ["ro", "rw"])
+@pytest.mark.parametrize("change", ["removed", "replaced", "redirected", "downgraded_record"])
+def test_mount_identity_is_rechecked_on_access_and_at_dispatch(tmp_path, mode, change):
+    root = tmp_path.resolve() / "dataset"
+    root.mkdir()
+    grant = _manifest(tmp_path, mounts=((str(root), mode),),
+                      mount_ids=((str(root), sandbox.mount_identity(root)),))
+    state = SimpleNamespace(sandbox_manifest=grant.canonical_payload(), sandbox_manifest_hash=grant.sha256)
+    (root / "observation").write_text("1")
+    assert sandbox.manifest_mount_paths(state, mode) == [root]
+    if change == "downgraded_record":
+        state.sandbox_manifest["mounts"][0].pop("identity")
+    else:
+        original = root.rename(root.with_name("original"))
+        if change == "redirected":
+            root.symlink_to(original, target_is_directory=True)
+        elif change == "replaced":
+            root.mkdir()
+    with pytest.raises(sandbox.SandboxContractError):
+        sandbox.manifest_mount_paths(state, mode)
+    with pytest.raises(sandbox.SandboxContractError):
+        sandbox.check_command_grants(state, [], network_access=False)
+
+
 def test_explicit_rw_resources_outside_the_worktree_become_writable_roots(tmp_path) -> None:
     """平台冻进 manifest 的 rw 数据集目录：Docker 年代靠挂载，原生后端靠可写根。
     worktree 里的 rw 挂载不放宽（节点只能写自己的目录）。"""

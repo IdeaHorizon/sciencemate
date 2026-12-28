@@ -131,6 +131,24 @@ async def test_rejected_is_the_default_so_new_tools_are_never_unstamped(tmp_path
     assert result["error_code"] == tool_errors.REJECTED
 
 
+def test_execution_receipt_survives_oversized_command_output():
+    from core.agent_loop import _brief, _execution_facts
+
+    result = dict(status="error", stdout="x" * 10000, resource="walltime",
+                  shell_boundary={"network_access": False, "unknown": "/private"},
+                  publication_status="conflict", changed_inputs=["sample.csv"],
+                  candidates={"chart.svg": "/private/run/chart.svg"},
+                  candidate_manifest="/private/run/manifest", workspace_revision="a" * 64)
+    assert len(str(_brief(result))) < len(str(result))
+    assert _execution_facts("run_bash", result) == {
+        "shell_boundary": {"network_access": False}, "resource": "walltime",
+        "workspace_receipt": {"publication_status": "conflict", "changed_inputs": ["sample.csv"],
+                              "candidates": ["chart.svg"], "workspace_revision": "a" * 64},
+    }
+    assert _execution_facts("read_file", result) == {}
+    assert _execution_facts("execute_python", {"resource": "memory"}) == {"resource": "memory"}
+
+
 def test_transcript_truncation_never_eats_the_envelope():
     """截 body，永远不截 envelope。
 

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from core import task_constraints
+from core import callee_policy, task_constraints
 from core.agent_loop import run_loop
 from core.bootstrap import bootstrap
 from core.context_engine import build_messages
@@ -45,7 +45,8 @@ async def requests(tmp_path, constraints=None):
 async def test_all_specialists_reach_both_dispatch_paths(tmp_path):
     dispatch = await requests(tmp_path)
     text = dispatch["node_type"]["description"]
-    specialists = set(list_harnesses()) - {"_orchestrator"}
+    specialists = set(list_harnesses()) - {"_orchestrator", "editor"}
+    assert "editor —" not in text
     # Check the actual shipped contracts, including services and optional specialists.
     for name in specialists:
         brief = load_harness(name).delegation_summary
@@ -57,6 +58,36 @@ async def test_all_specialists_reach_both_dispatch_paths(tmp_path):
     assert "_orchestrator —" not in text
     assert dispatch["node_inputs"]["properties"]["reconsider_direction"]["type"] == "boolean"
     assert "reconsider_direction" not in dispatch["node_inputs"].get("required", [])
+
+
+def test_editor_has_no_workspace_tools_or_delegation_authority(tmp_path):
+    bootstrap()
+    harness = load_harness("editor")
+    editor = State.new("editor", tmp_path)
+    editor._parent_callable_nodes = ["*"]
+    callee_policy.bind(editor, harness)
+    assert callee_policy.effective(editor) == callee_policy.available(editor) == []
+    assert set(harness.tools) == {
+        "editor_read", "editor_plan", "editor_edit", "editor_submit", "read_tool_result",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["_orchestrator", "writing"])
+async def test_no_model_dispatch_can_open_a_private_editor(tmp_path, caller):
+    from shared.tools.run_node import _run_node_tool, _run_nodes_parallel
+
+    bootstrap()
+    parent = State.new(caller, tmp_path)
+    callee_policy.bind(parent, load_harness(caller))
+    assert ("editor" in callee_policy.available(parent)) == (caller == "writing")
+    job = {"node_type": "editor", "read_only": True, "task": "Edit this paper."}
+    single = await _run_node_tool(parent, **job)
+    batch = await _run_nodes_parallel(parent, jobs=[job])
+    for result in (single, batch["results"][0]):
+        assert result["status"] == "error"
+        assert result["error_code"] == "editor_assignment_required"
+        assert not result.get("child_run_id")
 
 
 @pytest.mark.asyncio

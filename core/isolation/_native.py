@@ -504,6 +504,54 @@ def python3_is_python(bin_dir: Path) -> None:
         staged.unlink(missing_ok=True)
 
 
+def runtime_read_roots(spec) -> tuple[Path, ...]:
+    """Runtime files shared by restricted commands, plus named read grants.
+
+    Do not infer permissions from cwd, argv, PATH, PYTHONPATH, the project or
+    write exclusions. The shim is one file, not the checkout that contains it.
+    """
+    import mimetypes
+    from . import IsolationContractError
+
+    roots = [
+        "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec",
+        "/usr/share", "/dev/null", "/dev/random", "/dev/urandom", "/dev/zero",
+        "/etc/localtime", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf",
+        "/etc/ssl/certs", "/etc/ssl/cert.pem", "/etc/ssl/openssl.cnf",
+        *mimetypes.knownfiles,  # pip asks Python for the wheel's media type.
+    ]
+    if sys.platform == "darwin":
+        roots.extend((
+            "/System/Library", "/Library/Fonts", "/Library/Developer/CommandLineTools/usr",
+            "/Applications/Xcode.app/Contents/Developer/usr", "/opt/homebrew/Cellar",
+            "/usr/local/Cellar", "/private/var/db/dyld", "/private/var/db/timezone",
+            "/private/etc/zshenv", "/private/etc/zshrc", "/private/etc/paths",
+        ))
+    else:
+        roots.extend((
+            "/lib", "/lib64", "/usr/lib64", "/usr/local/bin", "/usr/local/lib",
+            "/usr/local/share", "/etc/alternatives", "/etc/ld.so.cache", "/etc/fonts",
+            "/etc/pki/tls/certs", "/proc/cpuinfo", "/proc/meminfo",
+        ))
+    runtime = [Path(p) for p in roots]
+    runtime.extend((Path(sys.executable), _EXEC_SHIM))
+    for prefix in {sys.prefix, sys.base_prefix}:
+        runtime.extend(Path(prefix) / child for child in ("bin", "lib", "lib64", "pyvenv.cfg"))
+    # Keep the lexical alias for bind mounts (e.g. /bin -> /usr/bin), and the
+    # resolved target for native path checks and standalone Python symlinks.
+    paths = {}
+    for path in runtime:
+        real = canonical(path)
+        if real is not None:
+            paths[path] = paths[real] = None
+    for grant in spec.read_grants:
+        real = canonical(grant)
+        if real is None or not Path(grant).is_absolute() or real == real.parent:
+            raise IsolationContractError(f"Invalid restricted read grant: {grant}")
+        paths[real] = None
+    return tuple(paths)
+
+
 def payload_environment(
     extra: Mapping[str, str] | None,
     *,
@@ -511,6 +559,7 @@ def payload_environment(
     home: str = "host",
     msys_bin: str | None = None,
     persistent_cache: bool = True,
+    restricted: bool = False,
 ) -> dict[str, str]:
     """宿主环境减去凭据，再按 ``home``（``CommandSpec.home``）安排程序住哪，最后叠调用方显式给的。
 
@@ -528,7 +577,16 @@ def payload_environment(
     """
     from core.secrets import inherited_child_environment
 
-    env = inherited_child_environment()
+    if restricted:
+        # Even innocently named inherited variables can contain personal data
+        # or redirect a tool into host startup/configuration files.
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin",
+               "LANG": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8",
+               "PYTHONNOUSERSITE": "1"}
+        home = "own"
+        persistent_cache = False
+    else:
+        env = inherited_child_environment()
     # 模型在这个 shell 里敲 `python3`，指的必须是**带着这个项目依赖的那一个**
     # —— 也就是跑着 harness 的这一个。virtualenv 就是这么工作的：把自己的
     # bin 放在 PATH 最前面，于是 `python3` 有你装的那些包。

@@ -228,6 +228,7 @@ async def post_session(
         summary=data.summary,
         model_backend_id=data.model_backend_id,
         research_workspace_id=data.research_workspace_id,
+        automatic_workspace=data.automatic_workspace,
     )
     response = await session_response(db, user=user, project=project, session=session)
     # A remote client may switch models as soon as it receives the 201.
@@ -848,7 +849,8 @@ async def add_file_to_session(
       · 项目材料（直接 commit canonical main）—— **已存在的会话**读不到，
         因为那些分支早就分出去了。用户在会话里传文件，正好落进这个缺口。
 
-    现在只有一个答案：文件就是这个 worktree 里 `sources/<名字>`
+    自动选区会话先将原件暂存到项目字节池，在消息确定目标后写入该研究。
+    固定工作区会话的文件直接写入这个 worktree 的 `sources/<名字>`
     这个真实文件，agent 下一轮就能 `read_file`，sandbox 里同路径可见；要跨
     会话复用就 publish，和其它任何改动同一条路。
 
@@ -864,7 +866,8 @@ async def add_file_to_session(
         raise HTTPException(status_code=422, detail=say(
             {"zh": "文件缺少文件名，请重新选择文件。",
              "en": "The file has no name. Choose the file again."}, lang))
-    if not session.git_worktree_path:
+    staged = bool((session.platform_context_snapshot or {}).get("automaticWorkspace"))
+    if not staged and not session.git_worktree_path:
         raise HTTPException(status_code=409, detail=say(
             {"zh": "这个会话还没有工作区，无法上传文件", "en": "This Session has no Git worktree"}, lang))
 
@@ -884,8 +887,8 @@ async def add_file_to_session(
     materials = materials_module()
     repository = get_project_repository()
     try:
-        reference, commit = await asyncio.to_thread(
-            repository.add_session_material,
+        reference, receipt = await asyncio.to_thread(
+            repository.stage_material if staged else repository.add_session_material,
             project_id,
             session_id,
             filename=file.filename,
@@ -911,6 +914,7 @@ async def add_file_to_session(
             "zh": "文件上传失败，请稍后重试。",
             "en": "Could not upload the file. Try again later."})) from exc
 
+    commit = None if staged else receipt
     if commit is not None:
         session.git_head_commit_sha = commit
 
@@ -923,7 +927,8 @@ async def add_file_to_session(
         payload={
             "name": reference.name,
             "path": reference.path,
-            "absolutePath": str(reference.absolute_path),
+            "absolutePath": "" if staged else str(reference.absolute_path),
+            "staged": staged,
             "sha256": reference.sha256,
             "sizeBytes": reference.size_bytes,
             "actorId": str(user.id),
@@ -934,7 +939,9 @@ async def add_file_to_session(
     return {
         "name": reference.name,
         "path": reference.path,
-        "absolutePath": str(reference.absolute_path),
+        "absolutePath": "" if staged else str(reference.absolute_path),
+        "staged": staged,
+        **({"uploadId": receipt} if staged else {}),
         "sha256": reference.sha256,
         "sizeBytes": reference.size_bytes,
         "commitSha": commit,

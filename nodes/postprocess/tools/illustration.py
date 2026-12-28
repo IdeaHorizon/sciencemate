@@ -39,6 +39,7 @@ from .figure import (
     _previous_figure_record,
     _render_budget,
     _request_findings,
+    _store_frozen_source,
     figure_binding_hash,
     reject_verdict_fields,
 )
@@ -129,11 +130,7 @@ async def _render_illustration(
         workspace, name = Path(prepared["workspace"]), prepared["name"]
         frozen_svg, png_path = Path(prepared["frozen_svg"]), Path(prepared["png_path"])
         svg_text, medium = prepared["svg_text"], prepared["medium"]
-        from core.sandbox import model_path_is_writable
-        if not model_path_is_writable(state, frozen_svg):
-            raise VisualContractError("SVG output is outside the model work scope")
-        frozen_svg.parent.mkdir(parents=True, exist_ok=True)
-        frozen_svg.write_bytes(svg_text.encode("utf-8"))
+        _store_frozen_source(state, frozen_svg, svg_text.encode("utf-8"))
         audit = audit_svg(svg_text, contract=contract, policy=policy, medium=medium,
                           enforce_print=bool(entry.get("enforce_print")))
         checks = evaluate_svg_dom_assertions(
@@ -189,9 +186,7 @@ async def _render_illustration(
         script = frozen_svg.with_name(frozen_svg.stem + "_render.py")
         script_text = _frozen_svg_script(svg_text, paths.display_relpath(state, png_path),
                                          prepared["width_px"])
-        if not model_path_is_writable(state, script):
-            raise VisualContractError("SVG replay source is outside the model work scope")
-        script.write_bytes(script_text.encode("utf-8"))
+        _store_frozen_source(state, script, script_text.encode("utf-8"))
         script_rel = paths.display_relpath(state, script)
         brief = caller_request or {"intent": caption or name}
         review = {"ran": False, "reason": "not_requested" if rasterized else "no_png_output",

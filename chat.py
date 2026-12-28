@@ -273,7 +273,7 @@ def _repeated_producing_failure(state: State, *, scan_limit: int = 40) -> dict |
     """
     runs = run_history.load_runs(
         state.root.parent, project_id=state.project_id, session_id=state.session_id,
-        exclude_run_id=state.run_id, limit=scan_limit)
+        scope_state=state, exclude_run_id=state.run_id, limit=scan_limit)
     target = next((r.node_type for r in runs if r.is_producing), None)
     if not target:
         return None
@@ -293,7 +293,7 @@ def _pending_upstream_requests(state: State, *, scan_limit: int = 25) -> list[di
     out: list[dict] = []
     for r in run_history.load_runs(
             state.root.parent, project_id=state.project_id, session_id=state.session_id,
-            exclude_run_id=state.run_id, limit=scan_limit):
+            scope_state=state, exclude_run_id=state.run_id, limit=scan_limit):
         out.extend(x for x in r.upstream_rework_requests if isinstance(x, dict))
         if len(out) >= 5:
             break
@@ -303,7 +303,8 @@ def _pending_upstream_requests(state: State, *, scan_limit: int = 25) -> list[di
 def _system_node_streak(state: State, *, scan_limit: int = 60) -> int:
     """从最新子 run 往回数：连续多少个 run 是纯系统节点。撞到 producing 即停。"""
     return run_history.system_node_streak(
-        run_history.load_runs(state.root.parent, project_id=state.project_id, session_id=state.session_id,
+        run_history.load_runs(state.root.parent, project_id=state.project_id,
+                              session_id=state.session_id, scope_state=state,
                               exclude_run_id=state.run_id, limit=scan_limit),
         _SYSTEM_ONLY_NODE_TYPES)
 
@@ -464,7 +465,10 @@ def _continuous_progress_fingerprint(state: State, *,
     # 检测（文件数/体积/mtime）。但"在飞子节点在干什么"这个观测走
     # core.run_history.child_activity 一处 —— 别让第 N 处再拼一遍
     # "有 transcript 但没 summary"。
-    summaries = list(parent.glob("*/summary.json")) if parent.exists() else []
+    from core.paths import research_scope, run_in_scope
+    scope = research_scope(state)
+    summaries = [path for path in parent.glob("*/summary.json")
+                 if run_in_scope(path.parent, scope)]
     if state.project_id is not None and summaries:
         scoped_summaries: list[Path] = []
         for summary_path in summaries:
@@ -493,10 +497,12 @@ def _continuous_progress_fingerprint(state: State, *,
         return count, total, latest
 
     from core.ledger import LEDGER_RELATIVE
-    watched = [state.root / "records.jsonl", state.root / "artifacts_ledger.jsonl"]
+    # A managed orchestrator's run directory is session-wide, and the legacy
+    # memory counters are project-wide. Neither indicates progress in this study.
+    watched = [] if scope else [state.root / "records.jsonl", state.root / "artifacts_ledger.jsonl"]
     if worktree := getattr(state, "project_worktree", None):
         watched.append(Path(worktree) / LEDGER_RELATIVE)
-    if state.project_root is not None:
+    if state.project_root is not None and not scope:
         watched.extend([
             state.project_root / "memory" / "candidates.jsonl",
             state.project_root / "research_ledger.jsonl",
@@ -519,7 +525,7 @@ def _continuous_progress_fingerprint(state: State, *,
         # 子节点正在写 transcript = 真进展（见 docstring 的 E2E-3 误杀）
         act = run_history.child_activity(
             state.root.parent, project_id=state.project_id, session_id=state.session_id,
-            exclude_run_id=state.root.name)
+            scope_state=state, exclude_run_id=state.root.name)
         fingerprint_data["inflight_children"] = [
             act.n_inflight, act.total_bytes, act.last_write_ns]
     raw = json.dumps(fingerprint_data, sort_keys=True, ensure_ascii=False, default=str)
@@ -711,7 +717,7 @@ def _latest_failed_producing_delta(state: State) -> dict | None:
     """
     runs = run_history.load_runs(
         state.root.parent, project_id=state.project_id, session_id=state.session_id,
-        exclude_run_id=state.run_id)
+        scope_state=state, exclude_run_id=state.run_id)
     for r in runs:
         # 这里要的是"一次真的节点执行"，不是"产出节点" —— 服务（data /
         # literature / postprocess）跑挂了同样是机械事实，同样该喂给重试。
@@ -1306,7 +1312,7 @@ def _has_inflight_child(state: State) -> bool:
     try:
         return run_history.child_activity(
             state.root.parent, project_id=state.project_id, session_id=state.session_id,
-            exclude_run_id=state.root.name).any_inflight
+            scope_state=state, exclude_run_id=state.root.name).any_inflight
     except Exception:
         return False
 
@@ -1325,7 +1331,7 @@ def _run_state_key(state: State) -> tuple:
     try:
         runs = run_history.load_runs(
             state.root.parent, project_id=state.project_id, session_id=state.session_id,
-            exclude_run_id=state.root.name, include_in_flight=True, limit=0)
+            scope_state=state, exclude_run_id=state.root.name, include_in_flight=True, limit=0)
     except Exception:
         return ()
     return (tuple(sorted(r.run_id for r in runs if not r.in_flight)),
@@ -1357,7 +1363,7 @@ async def _wait_for_child_progress(state: State) -> dict | None:
     try:
         parent = state.root.parent
         act = run_history.child_activity(
-            parent, project_id=state.project_id, session_id=state.session_id,
+            parent, scope_state=state, project_id=state.project_id, session_id=state.session_id,
             exclude_run_id=state.root.name)
     except Exception:
         return None
@@ -1396,7 +1402,7 @@ async def _wait_for_child_progress(state: State) -> dict | None:
             break
         try:
             act = run_history.child_activity(
-                parent, project_id=state.project_id, session_id=state.session_id,
+                parent, scope_state=state, project_id=state.project_id, session_id=state.session_id,
                 exclude_run_id=state.root.name)
         except Exception:
             woke = "observation_failed"
@@ -1743,6 +1749,8 @@ async def _run_one_turn_raw(state: State, harness,
     if not framework_continuation and state.project_root is not None and not _is_continuous_turn(user_text):
         from core.research_intake import record_human_input
         record_human_input(state, user_text)
+        state.hook_state.pop("_assignment_dispatches", None)
+        state.hook_state.pop("_assignment_study", None)
 
     science = getattr(state, "science_goal", None)
     if science and science.running and not framework_continuation and not _is_continuous_turn(user_text):
@@ -1775,6 +1783,13 @@ async def _run_one_turn_raw(state: State, harness,
                 _inject_notice(state, messages, turn=0, source="research_observation", text=notice)
         _inject_notice(state, messages, turn=0, source="runtime_continuation", text=user_text)
         return await run_loop(harness, state, messages, llm)
+    scope = state.hook_state.pop("_research_context", None)
+    if scope and state.node_type == "_orchestrator":
+        from core.agent_loop import _inject_notice
+        from core.workspace_routing import scope_notice
+
+        state.hook_state["_assignment_study"] = {k: scope[k] for k in ("title", "objective") if k in scope}
+        _inject_notice(state, messages, turn=0, source="research_scope", text=scope_notice(scope))
     user_text = _preprocess_user_input(state, messages, user_text)
     if state.node_type == "_orchestrator" and state.hook_state.get("human_intake_ref"):
         from core.agent_loop import _inject_notice
@@ -2060,6 +2075,9 @@ async def _handle_interrupt(state: State, harness, llm: LLMClient,
 
     with bind_run(state):
         async with interjection_turn(state, reply_to_message_id, user_interrupt):
+            if reply_to_message_id and state.hook_state.get("_conversation_workspace"):
+                from core.research_intake import record_forwarded_question
+                record_forwarded_question(state, reply_to_message_id, user_interrupt, "_orchestrator")
             return await _handle_interrupt_turn(
                 state, harness, llm, user_interrupt, chat_state, reply_to_message_id,
                 pending_pause,

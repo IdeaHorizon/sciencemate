@@ -81,6 +81,55 @@ def test_real_whitelist_rules_and_tool_schemas_do_not_reintroduce_the_retired_pr
     assert MODEL_DELIVERY_CONTRACT["experiment_v3_delivery"] in freeze_text
 
 
+def test_report_guidance_reaches_short_replies_and_optional_finish(tmp_path: Path) -> None:
+    from core.context_engine import build_messages
+    from core.tool_registry import to_openai_schema
+
+    bootstrap(force=True)
+    harness = load_harness("experiment")
+    messages = build_messages(harness, State.new("experiment", tmp_path), {})
+    system = next(message.content for message in messages if message.role == "system")
+    assert "没看过对话" in system and "短任务" in system
+    assert "原件" in system and "推算" in system
+    assert "同一份" in system and "科学报告" in system and "工程报告" in system
+    assert not harness.required_output_artifact_types
+    params = to_openai_schema(_REGISTRY.tools["finish"])["function"]["parameters"]
+    assert set(params["required"]) == {"outcome", "summary"}
+    summary = params["properties"]["summary"]["description"]
+    assert "结果" in summary and "局限" in summary and "返修" in summary
+    assert "证据位置" in summary
+    assert "反例" in system and "分母" in system and "不设统一字数上限" in system
+    assert "include_in_log" in system and "report_copy" in system
+    options = params["properties"]["deliverables"]["items"]
+    assert options["properties"]["include_in_log"]["type"] == "boolean"
+    assert "include_in_log" not in options.get("required", [])
+
+
+def test_scientific_report_and_review_share_interpretation_checks(tmp_path: Path) -> None:
+    from core.context_engine import _owner_review_spec_section
+
+    bootstrap(force=True)
+    state = State.new("experiment", tmp_path)
+    loaded = asyncio.run(_load_skill(state, "scientific-results"))
+    assert loaded["status"] == "success"
+    body = loaded["body_markdown"]
+    review = _owner_review_spec_section(
+        load_harness("_reviewer"), {"source_node_type": "experiment"},
+    )
+    assert review
+    for surface in (body, review):
+        assert "适用范围" in surface and "区间" in surface and "反例" in surface
+        for topic in ("Analysis", "Writing", "Postprocess", "原问题", "分母", "同一版"):
+            assert topic in surface
+    assert "include_in_log" in body and "1 MiB" in body and "独立接手" in review
+    assert "复现" in body and "附录" in body and "返修" in body
+    assert "claim_evidence_link" in body and "json_value" in body
+    assert "同源" in review and "分母" in review
+    assert "复算" in body and "重新执行" in body and "环境" in body and "版本" in body
+    assert "工程报告" in review and "退出" in review and "同一" in review
+    assert "不因排版" in review
+
+
 def test_actual_indexed_and_conditional_skills_and_assets_keep_the_natural_loop(
     tmp_path: Path, monkeypatch,
 ) -> None:

@@ -7,6 +7,7 @@ import math
 import os
 import re
 import stat
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -88,9 +89,9 @@ def _object(pairs: list) -> dict:
     return result
 
 
-def _finite_float(raw: str) -> float:
-    value = float(raw)
-    if not math.isfinite(value):
+def _finite_decimal(raw: str) -> Decimal:
+    value = Decimal(raw)
+    if not value.is_finite():
         raise ValueError("nonfinite JSON number")
     return value
 
@@ -108,8 +109,8 @@ def _at_pointer(value: Any, pointer: str) -> Any:
 
 
 def _equals(actual: Any, expected: Any) -> bool:
-    if type(actual) in (int, float) and type(expected) in (int, float):
-        return actual == expected
+    if type(actual) in (int, Decimal) and type(expected) in (int, float, Decimal):
+        return actual == Decimal(str(expected))
     if type(actual) is not type(expected):
         return False
     if isinstance(actual, dict):
@@ -119,33 +120,60 @@ def _equals(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
+def comparison_status(observation: dict) -> str:
+    """A missing field or an unavailable read is not a contrary value."""
+    if observation["passed"]:
+        return "matched"
+    if (observation.get("comparison") == "exact_bytes"
+            or set(observation.get("failed_pointers", [])) - set(observation.get("missing_pointers", []))):
+        return "mismatch"
+    return "unverified"
+
+
 def compare(data: bytes | None, identity: dict, method: dict) -> dict:
     """Compare against the observed bytes; only requested numbers and pointer names leave this function."""
     if data is None or not identity.get("sha256"):
         return {"passed": False, "reason": identity.get("hash_error") or identity.get("error") or "file not observed"}
+    if "exact_sha256" in method:
+        expected = method["exact_sha256"]
+        choices = expected if isinstance(expected, list) else [expected]
+        return {"passed": identity["sha256"] in choices, "comparison": "exact_bytes"}
     if "json_value" not in method and "json_equals" not in method:
         return {"passed": False, "reason": "no JSON observation requested"}
     result = {"passed": False}
     try:
         document = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_object,
-                              parse_float=_finite_float, parse_constant=_finite_float)
+                              parse_float=_finite_decimal, parse_constant=_finite_decimal)
         if "json_equals" in method:
-            matched, failed = [], []
+            matched, failed, missing = [], [], []
             for pointer, expected in method["json_equals"].items():
                 try:
+                    if method.get("decimal_literal"):
+                        expected = Decimal(expected)
                     same = _equals(_at_pointer(document, pointer), expected)
                 except (IndexError, KeyError):
+                    missing.append(pointer)
                     same = False
                 (matched if same else failed).append(pointer)
             result.update(matched_pointers=matched, failed_pointers=failed)
-            if failed:
-                return result
+            if missing:
+                result["missing_pointers"] = missing
         if "json_value" in method:
             pointer = method["json_value"]
             value = _at_pointer(document, pointer)
+            if isinstance(value, Decimal):
+                numeric = float(value)
+                if Decimal(str(numeric)) != value:
+                    return {**result, "reason": "requested number loses precision in the measurement format"}
+                value = numeric
             if not is_finite_number(value):
                 return {**result, "reason": "requested JSON field is not a finite number"}
-            result.update(json_value=value, json_pointer=pointer)
-    except (ValueError, RecursionError, KeyError, IndexError):
+            if result.get("failed_pointers"):
+                # Read and assertion concern different facts. Keep the number
+                # only as counterevidence, never as a successful measurement.
+                result["counter_observation"] = {"json_pointer": pointer, "json_value": value}
+            else:
+                result.update(json_value=value, json_pointer=pointer)
+    except (ValueError, InvalidOperation, OverflowError, RecursionError, KeyError, IndexError):
         return {**result, "reason": "invalid JSON or requested field unavailable"}
-    return {**result, "passed": True}
+    return {**result, "passed": not result.get("failed_pointers")}

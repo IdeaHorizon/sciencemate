@@ -143,9 +143,19 @@ async def test_wait_yields_an_actual_running_job_and_never_submits_twice(tmp_pat
         assert not job_wait.load(state)
         (Path(receipts[handle]["cwd"]) / "release").touch()
         monkeypatch.setattr(job_wait, "_RESEARCH_OBSERVATION_S", 5)
-        result = await tool("remote_job", state, action="wait", resource_id="r", job_id=handle, poll_interval_s=0.02)
+        # A recent wait performs one fresh read. Releasing the process does not
+        # guarantee its supervisor has already recorded the terminal state.
+        async with asyncio.timeout(5):
+            while True:
+                result = await tool("remote_job", state, action="wait", resource_id="r",
+                                    job_id=handle, poll_interval_s=0.02)
+                assert result["job_id"] == handle
+                assert result["request_digest"] == observed["request_digest"]
+                if result["state"] not in ("launching", "running"):
+                    break
+                assert result["wait_outcome"] == "wait_elapsed_running"
+                await asyncio.sleep(0.02)
         assert result["state"] == "succeeded"
-        assert result["request_digest"] == observed["request_digest"]
         assert [a for _, a, _ in requests if a != "status"] == ["submit"]
     finally:
         for receipt in receipts.values():

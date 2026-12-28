@@ -26,8 +26,100 @@ class OpenProjectJobs(SaidToAPerson):
     """A worker exit is insufficient evidence that its external jobs settled."""
 
 
+class ProtectedProjectFilesError(SaidToAPerson, ValueError):
+    """No cleanup has begun. A path or file is not proven to belong to this project."""
+
+
+def _owned_roots(repository, project_id: str) -> tuple[Path, Path]:
+    from app.services.project_locations import ProjectLocationError
+    from app.services.project_repository import ProjectRepositoryError
+
+    try:
+        root = repository.project_path(project_id)
+        custom = repository.locations.custom_root(project_id)
+        if root.exists():
+            repository._require_current_schema(root, project_id=project_id)
+            catalogue = repository.workspace_catalogue(project_id)
+            catalogue._checked(catalogue.read())
+        if custom and (not root.exists() or not repository.locations.created_here(project_id)):
+            raise ValueError("The address alone does not prove ownership of an external folder")
+        worktrees = repository.owned_worktrees(project_id)
+        if worktrees != repository._project_worktrees(project_id):
+            raise ValueError("A junction is not a recursive deletion grant")
+        home = the_projects_home() / project_id
+        if home.resolve() != home:
+            raise ValueError("Redirected project state")
+        protected = {Path.home().resolve(), Path(root.anchor), repository.repository_root,
+                     repository.worktree_root, the_projects_home()}
+        other_roots = [path for key, path in repository.locations.custom_roots().items()
+                       if key != project_id]
+        for target in (root, worktrees, home):
+            if any(path.is_relative_to(target) for path in protected):
+                raise ValueError("Project root contains shared storage")
+            if any(target.is_relative_to(path) or path.is_relative_to(target)
+                   for path in other_roots):
+                raise ValueError("Overlapping project roots")
+        if custom:
+            _check_personal_files(repository, root, root)
+            # An explicit research branch has a separate Git index. The primary
+            # project ignores its entire worktree, including uncommitted files.
+            for field in repository._git(root, "worktree", "list", "--porcelain", "-z").split("\0"):
+                if not field.startswith("worktree "):
+                    continue
+                checkout = Path(field.removeprefix("worktree "))
+                if checkout == root or not checkout.is_relative_to(root):
+                    continue
+                if not checkout.is_relative_to(worktrees) or checkout.resolve() != checkout:
+                    raise ValueError("Unverified nested checkout")
+                _check_personal_files(repository, checkout, root)
+        return root, worktrees
+    except ProtectedProjectFilesError:
+        raise
+    except (OSError, ValueError, ProjectRepositoryError, ProjectLocationError) as exc:
+        raise ProtectedProjectFilesError(
+            "无法确认文件夹归此项目所有，文件已保留。请检查原项目目录和工作区记录。",
+            en="Folder ownership could not be verified. Files were retained. Check the original "
+               "project folder and workspace records.",
+            evidence=f" ({exc})",
+        ) from exc
+
+
+def _check_personal_files(repository, root: Path, project_root: Path) -> None:
+    # .gitignore is not an ownership manifest. Include ignored data and check
+    # uncommitted changes before touching any directory or conversation.
+    managed = {".research/workspace.json", ".research/runtime/", ".research/locks/",
+               ".research/worktrees/"}
+    untracked = repository._git(root, "ls-files", "--others", "--directory", "-z")
+    extras = {path for path in untracked.split("\0") if path and path not in managed}
+    dirty = repository._git(root, "diff", "--name-only", "HEAD", "--")
+    if not dirty and extras and all(path.startswith("sources/") for path in extras):
+        from app.services.harness_contract import materials_module
+
+        # A materialized original is ignored by Git. Only exempt the exact
+        # bytes attested by a committed receipt and this project's own pool.
+        materials = materials_module()
+        pool = project_root / ".git" / materials.POOL_DIRNAME
+        tracked = repository._git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--",
+                                  materials.MATERIALS_RELATIVE)
+        receipts = set(tracked.split("\0"))
+        try:
+            for ref in materials.inventory(root):
+                if ref.path in extras and ref.ref_path in receipts:
+                    materials.verified_upload(root, pool, ref)
+                    extras.remove(ref.path)
+        except (TypeError, ValueError):
+            pass  # Unverified copies remain protected as extra files.
+    if extras or dirty:
+        raise ProtectedProjectFilesError(
+            "自选项目文件夹中含有未纳入项目的文件或未提交的更改，已保留。请先移出这些文件或保存更改，再重试删除。",
+            en="The folder contains extra files or uncommitted changes. Files were retained. "
+               "Move those files out or save your changes before retrying deletion.",
+            evidence=f" ({min(extras) if extras else root})",
+        )
+
+
 def _remove_tree(path: Path) -> None:
-    if path.is_symlink():
+    if path.is_symlink() or path.resolve() != path:
         raise ValueError(f"Refusing to recursively delete a symbolic project root: {path}")
     if not path.exists():
         return
@@ -39,7 +131,10 @@ def _remove_tree(path: Path) -> None:
         if target.is_symlink():
             target.unlink()
         else:
-            target.chmod(target.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            info = target.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise error[1]
+            target.chmod(info.st_mode | stat.S_IWUSR | stat.S_IXUSR)
             function(filename)
 
     shutil.rmtree(path, onerror=writable)
@@ -52,9 +147,14 @@ def project_sessions(project_id: str, session_ids: list[str]) -> list[str]:
     repository = get_project_repository()
     repository._safe_id(project_id, "project id")
     result = set(session_ids)
-    worktrees = repository._project_worktrees(project_id)
-    if worktrees.is_dir() and not worktrees.is_symlink():
-        result.update(path.name for path in worktrees.iterdir() if path.is_dir())
+    root, worktrees = _owned_roots(repository, project_id)
+    if (root / ".git").is_dir():
+        catalogue = repository.workspace_catalogue(project_id).read()
+        result.update(catalogue.get("sessions", {}))
+    if worktrees.is_dir():
+        result.update(path.name for path in worktrees.iterdir()
+                      if path.is_dir() and path.name not in {"runtime", "workspaces"}
+                      and "__lane__" not in path.name and not path.is_symlink())
     for entry in ledger_dir().glob("*.json"):
         row = json.loads(entry.read_text(encoding="utf-8"))
         if row.get("project_id") == project_id:
@@ -70,35 +170,11 @@ def remove_project_files(project_id: str, session_ids: list[str]) -> None:
     repository = get_project_repository()
     project_id = repository._safe_id(project_id, "project id")
     with repository._project_lock(project_id):
-        root = repository.project_path(project_id)
-        worktrees = repository._project_worktrees(project_id)
-        # Location records are the installation's authority for chosen roots.
-        # Never allow one project removal to contain another reserved root.
-        protected = {
-            Path.home().resolve(),
-            Path(root.anchor),
-            repository.repository_root,
-            repository.worktree_root,
-        }
-        other_roots = [
-            path.resolve()
-            for key, path in repository.locations.custom_roots().items()
-            if key != project_id
-        ]
-        if any(
-            root.resolve() == path or root.resolve() in path.parents for path in protected
-        ) or any(path == root.resolve() or root.resolve() in path.parents for path in other_roots):
-            raise ValueError("Project root overlaps a shared or another project's directory")
-        marker = root / "project.yaml"
-        if marker.is_file():
-            import yaml
-
-            record = yaml.safe_load(marker.read_text(encoding="utf-8"))
-            if not isinstance(record, dict) or str(record.get("project_id")) != project_id:
-                raise ValueError("Project directory identity does not match the deletion target")
+        root, worktrees = _owned_roots(repository, project_id)
         # Remove worktrees before canonical Git, and preserve the location
         # record until all owned directories have been successfully removed.
-        _remove_tree(worktrees)
+        if not worktrees.is_relative_to(root):
+            _remove_tree(worktrees)
         _remove_tree(root)
         _remove_tree(the_projects_home() / project_id)
         for session_id in session_ids:
@@ -231,14 +307,14 @@ async def delete_owned_project(db, project: Project) -> None:
             await db.commit()
         try:
             await _remove_project_resources(db, project_id)
-        except OpenProjectJobs:
+        except (OpenProjectJobs, ProtectedProjectFilesError):
             # No files have been removed. Release the deletion fence so the
             # owner can resume/reconcile the original jobs through normal tools.
             project.deletion_requested_at = None
             await db.commit()
             from app.services.harness_sessions import harness_session_manager
 
-            harness_session_manager._retiring_projects.discard(project_id)
+            getattr(harness_session_manager, "_retiring_projects", set()).discard(project_id)
             raise
 
 

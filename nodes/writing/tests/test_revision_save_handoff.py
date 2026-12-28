@@ -26,6 +26,15 @@ async def test_explicit_saved_revision_returns_once_without_reusing_previous_sta
             self.author_calls.append((state.run_id, state.hook_state["_current_turn"]))
             stage = json.loads((state.root / "writing_execution.json").read_text())["stage"]
             phases.append(stage)
+            readings = [m.content for m in messages
+                        if (m.context_slot or "").startswith("writing-article-edit:")]
+            if stage == "author_revision":
+                assert len(readings) == 1
+                assert "MoE" in readings[0] and "shared_magnitudes" in readings[0]
+                assert "Edit without changing scientific meaning" in readings[0]
+                assert any("Actual native scientific opinion" in (m.content or "") for m in messages)
+            else:
+                assert not readings
             assert phases in [["author_revision"], ["author_revision", "layout_revision"]], "A saved revision needs no extra author model stop"
             assert self.review_steps == 2, "The native opinion must actually exist before revision"
             return response("submit_manuscript", {"source_only": True, "finish_author_segment": True}, call_id="saved-" + stage)
@@ -62,6 +71,10 @@ async def test_explicit_saved_revision_returns_once_without_reusing_previous_sta
     assert work["stage"] == "done" and work["used_turns"] == 3
     assert work["stage_results"]["author_revision:0"]["terminal_cause"] == "node_work_yield"
     assert work["stage_results"]["layout_revision:0"]["terminal_cause"] == "node_work_yield"
+    lines = (parent.root.parent / writer_id / "transcript.jsonl").read_text().splitlines()
+    events = [item for item in map(json.loads, lines) if item["event"] == "writing_editorial_context"]
+    assert [item["stage"] for item in events] == ["author_draft:0", "author_revision:0"]
+    assert events[1]["source_chars"] == events[1]["total_chars"] > 20000
 
 
 @pytest.mark.asyncio

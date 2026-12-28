@@ -72,3 +72,25 @@ async def test_worker_translates_with_a_self_hosted_endpoint_that_needs_no_key(d
     monkeypatch.setattr(literature, "translate_literature_page", translate)
     assert await translation.FeedTranslationWorker().run_once() == 1
     assert [p.key for p in translate.call_args.args[0].papers] == ["keyless-1"]
+
+
+@pytest.mark.asyncio
+async def test_opt_out_excludes_project_only_cards_from_both_translation_pools(db_session, monkeypatch):
+    from app.api.v1 import feed, literature
+
+    user = User(email="scope@test.local", display_name="Test", hashed_password="x", is_active=True,
+                preferences={"feed": {"auto_curation": False}})
+    db_session.add(user)
+    await db_session.commit()
+    cards = [FeedCard(item=FeedItemOut(id=str(i), kind="paper", title=f"Study {i}"),
+                      recommendation_sources=sources)
+             for i, sources in enumerate((["project"], ["project", "journal"], ["project"]))]
+    monkeypatch.setattr(translation, "select_effective_backend", AsyncMock(return_value=object()))
+    monkeypatch.setattr(translation, "resolved_api_key", lambda _: "test")
+    monkeypatch.setattr(feed, "feed_today", AsyncMock(return_value=FeedTodayOut(feed=cards[:2])))
+    monkeypatch.setattr(feed, "preparing_translation_pool",
+                        AsyncMock(return_value=FeedTodayOut(feed=cards[2:])))
+    translate = AsyncMock(return_value=SimpleNamespace(status="ok", diagnostics={}))
+    monkeypatch.setattr(literature, "translate_literature_page", translate)
+    assert await translation.FeedTranslationWorker().run_once() == 1
+    assert [p.key for p in translate.call_args.args[0].papers] == ["1"]

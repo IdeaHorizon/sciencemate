@@ -21,7 +21,7 @@ from app.main import _expected_alembic_heads, _tables_this_build_reads, readines
 
 
 def test_expected_alembic_heads_resolves_current_repository_head() -> None:
-    assert _expected_alembic_heads() == {"063_model_catalog_window"}
+    assert _expected_alembic_heads() == {"064_worker_replay_cursor"}
 
 
 def test_published_marine_rss_revision_remains_in_migration_graph() -> None:
@@ -104,3 +104,33 @@ def _retired_by_migration_022() -> set[str]:
                 if isinstance(element, ast.Constant)
             }
     return set()
+
+
+def test_replay_migration_preserves_existing_positions_and_runs():
+    from pathlib import Path
+    from runpy import run_path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine
+
+    migration = run_path(
+        str(Path(__file__).parents[1] / "alembic/versions/064_worker_replay_cursor.py")
+    )
+    with create_engine("sqlite://").begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE runs (id TEXT PRIMARY KEY, summary JSON)")
+        conn.exec_driver_sql("INSERT INTO runs VALUES ('old','{}')")
+        conn.exec_driver_sql(
+            "CREATE TABLE execution_events (tenant_id TEXT, session_id TEXT, "
+            "file_identity TEXT, byte_offset INTEGER)"
+        )
+        conn.exec_driver_sql("INSERT INTO execution_events VALUES ('t','s','f:a',76597)")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration["upgrade"]()
+            assert conn.exec_driver_sql("SELECT id, replay_cursor FROM runs").one() == ("old", None)
+            assert conn.exec_driver_sql("PRAGMA index_list(execution_events)").one()[1] == (
+                "ix_events_source_position"
+            )
+            migration["downgrade"]()
+        assert conn.exec_driver_sql("SELECT * FROM runs").one() == ("old", "{}")
+        assert conn.exec_driver_sql("SELECT byte_offset FROM execution_events").scalar() == 76597

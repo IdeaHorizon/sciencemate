@@ -15,8 +15,10 @@ from core.tool_call_recovery import parse_tool_arguments
 
 
 def checkpoint(state) -> dict | None:
+    from core.conversation_store import checkpoint_path
+
     try:
-        value = json.loads((state.root / "messages_checkpoint.json").read_text(encoding="utf-8"))
+        value = json.loads(checkpoint_path(state).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     if not isinstance(value, dict):
@@ -27,12 +29,12 @@ def checkpoint(state) -> dict | None:
 
 
 def _save(state, value: dict, *, hook_updates=None) -> None:
-    from core.conversation_store import state_snapshot, write_snapshot
+    from core.conversation_store import checkpoint_path, state_snapshot, write_snapshot
 
     value.update(state_snapshot(state))
     if hook_updates:
         value["hook_state"].update(hook_updates)
-    write_snapshot(state.root / "messages_checkpoint.json", value)
+    write_snapshot(checkpoint_path(state), value)
     if hook_updates:
         state.hook_state.update(hook_updates)
     state._child_dispatches = value.get("child_dispatches", {})

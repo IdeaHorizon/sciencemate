@@ -127,6 +127,166 @@ def test_ssh_disconnect_after_submission_marker_stays_unknown(tmp_path, monkeypa
     assert ledger.project_jobs(ledger.open_ledger(state).records())["nonce-one"]["state"] == "unknown"
 
 
+@pytest.fixture(params=["native", "ssh"])
+def lost_ack(request, tmp_path, monkeypatch):
+    """Public submit/status with real v3 receipts. Only the wire and stage are fake."""
+    from shared.lib import dangerous_commands
+    from nodes.experiment.tools import job_settlement
+    state = _state(tmp_path)
+    remote = request.param == "ssh"
+    local = rm.experiment_output_dir(state, "runtime", create=True) / "work"
+    local.mkdir()
+    cwd = "/scratch/test" if remote else str(local)
+    world = SimpleNamespace(state=state, accepted=[], ack="lost", queue="", accounting="", queries=[])
+    files = SimpleNamespace(
+        check_paths=lambda *_a, **_k: dict(ok=True, workdir=cwd, output_dir=cwd),
+        bootstrap_path=lambda nonce, name, output: output + "/.bootstrap",
+        remote_stage_in=lambda entries, bootstrap: [],
+        prepare_submission=lambda *_a, **_k: dict(
+            ok=True, bootstrap_log_dir=cwd + "/.bootstrap", remote_script_path=cwd + "/job.sh"))
+    monkeypatch.setattr(rm, "_slurm_files", lambda: files)
+    monkeypatch.setattr(job_settlement, "capture_submission_outputs", lambda *_a: {
+        "roots": [], "candidates": [], "snapshot": {"entries": {}, "truncated": False}})
+    monkeypatch.setattr(dangerous_commands, "bypass_enabled", lambda: True)
+    monkeypatch.setattr(slurm_ssh, "probe", lambda target: PROBE)
+
+    def wire(argv, *, target=None, **_kw):
+        assert remote == (target is not None)
+        if argv[0] == "sbatch":
+            if world.ack == "rejected":
+                return dict(ok=False, returncode=1, stdout="", stderr="sbatch: error: job rejected by scheduler")
+            world.accepted.append(argv)
+            if world.ack == "timeout":
+                raise TimeoutError("ACK lost")
+            if world.ack == "blank":
+                return _reply("")
+            if world.ack == "protocol":
+                return dict(ok=False, returncode=1, stdout="", stderr="sbatch: error: unexpected response")
+            return dict(ok=False, returncode=255, stdout="", stderr="connection reset")
+        world.queries.append(argv)
+        if argv == ["id", "-un"]:
+            return _reply(PROBE["user"])
+        if argv == ["scontrol", "show", "config"]:
+            return _reply("ClusterName = research\n")
+        if argv[0] == "squeue":
+            return _reply(world.queue)
+        assert argv[0] == "sacct", argv
+        return _reply(world.accounting)
+
+    monkeypatch.setattr(rm, "_run", wire)
+    monkeypatch.setattr(slurm_ssh, "run", lambda target, argv, **kw: wire(argv, target=target, **kw))
+    args = dict(command="printf one >> result.txt", scheduler="slurm", dry_run=False,
+                workdir=cwd, output_dir=cwd, walltime_minutes=5,
+                slurm_target=TARGET if remote else None)
+    world.args = args
+    world.submit = lambda **changes: asyncio.run(rm._submit_job(state, **{**args, **changes}))
+    world.status = lambda nonce: asyncio.run(rm._job_status(
+        state, scheduler="slurm", job_id=nonce, submission_nonce=nonce))
+    world.jobs = lambda: ledger.project_jobs(ledger.open_ledger(state).records())
+    return world
+
+
+@pytest.mark.parametrize("signal", ["lost", "blank", "timeout", "protocol"])
+def test_unknown_v3_submit_reserves_implicit_root_and_exact_payload(lost_ack, signal):
+    lost_ack.ack = signal
+    result = lost_ack.submit()
+    nonce = result["submission_nonce"]
+    assert result["do_not_resubmit"] and result["next_action"]["job_id"] == nonce
+    retry = lost_ack.submit(job_name="retry", walltime_minutes=6)
+    assert retry["blocker"]["conflicts"][0]["next_action"] == result["next_action"]
+    assert len(lost_ack.accepted) == 1 and lost_ack.jobs()[nonce]["state"] == "unknown"
+
+
+def test_unresolved_payload_cannot_be_relabelled_by_changing_outputs(lost_ack):
+    first = lost_ack.submit(output_paths=["first"])
+    retry = lost_ack.submit(job_name="retry", output_paths=["other"])
+    conflict = retry["blocker"]["conflicts"][0]
+    assert conflict["same_payload"] and not conflict["overlaps"]
+    assert conflict["route_attempt_id"] == first["submission_nonce"]
+    assert len(lost_ack.accepted) == 1
+    lost_ack.submit(command="printf two >> other", output_paths=["other"])
+    assert len(lost_ack.accepted) == 2
+
+
+def test_rejected_slurm_can_be_submitted_as_new_attempt(lost_ack):
+    lost_ack.ack = "rejected"
+    rejected = lost_ack.submit()
+    assert rejected["intent_status"] == "rejected_by_scheduler"
+    assert lost_ack.jobs()[rejected["submission_nonce"]]["state"] == "absent"
+    assert lost_ack.status(rejected["submission_nonce"])["status"] == "already_terminal"
+    lost_ack.ack = "lost"
+    retry = lost_ack.submit()
+    assert retry["submission_nonce"] != rejected["submission_nonce"]
+    assert len(lost_ack.accepted) == 1
+
+
+def test_unwritten_attempt_marker_never_crosses_submit_or_strands_output(lost_ack, monkeypatch):
+    original = ledger.try_record
+    with monkeypatch.context() as patch:
+        def fail_marker(state, kind, **fields):
+            return None if kind == "submission_attempted" else original(state, kind, **fields)
+        patch.setattr(ledger, "try_record", fail_marker)
+        assert lost_ack.submit()["error_code"] == "submission_attempt_not_durably_recorded"
+    assert not lost_ack.accepted
+    lost_ack.submit()
+    assert len(lost_ack.accepted) == 1
+
+
+def test_unknown_submission_and_success_receipt_must_share_target(lost_ack):
+    from nodes.experiment.tools import external_submission_recovery as recovery
+    nonce = lost_ack.submit()["submission_nonce"]
+    other = {**TARGET, "host": "other-cluster"}
+    args = lost_ack.args
+    assert not rm._active_output_conflicts(
+        lost_ack.state, ["/scratch/test"], slurm_target=other,
+        slurm_command=args["command"], workdir=args["workdir"])
+    lost_ack.state.save_artifact("job_submission", "wrong-target", json.dumps({
+        "submission_nonce": nonce, "scheduler": "slurm", "job_id": "42",
+        "status": "success", "slurm_target": other}))
+    assert recovery.unresolved_submission_output_reservations(lost_ack.state)
+    assert lost_ack.status(nonce)["status"] == "error"
+    assert not lost_ack.queries
+
+
+def test_interrupted_recovery_observes_original_slurm_submission_only(lost_ack):
+    from core import approvals
+    state = lost_ack.state
+    state.hook_state.update(autonomy_mode="continuous_research", continuous_loop=True)
+    state._tool_dispatches = {"original": "dispatch-1"}
+    with approvals.invocation(state, "submit_job", lost_ack.args, call_id="original"):
+        first = lost_ack.submit()
+    nonce = first["submission_nonce"]
+    lost_ack.queue = f"731|ai4s:{nonce}"
+    def recover(args):
+        return asyncio.run(rm._recover_submission(args, state=state, tool_call_id="original"))
+    assert recover({**lost_ack.args, "command": "different"}) is None
+    state._tool_dispatches["original"] = "dispatch-2"
+    assert recover(lost_ack.args) is None
+    assert not lost_ack.queries
+    state._tool_dispatches["original"] = "dispatch-1"
+    receipt = recover(lost_ack.args)["result"]
+    assert receipt["job_id"] == "731" and receipt["do_not_resubmit"]
+    assert len(lost_ack.accepted) == 1
+
+
+def test_only_unique_scheduler_identity_unlocks_lost_ack(lost_ack):
+    original = lost_ack.submit()
+    nonce = original["submission_nonce"]
+    assert lost_ack.status(nonce)["query_status"] == "zero"
+    lost_ack.queue = f"731|ai4s:{nonce}"
+    lost_ack.accounting = f"732|ai4s:{nonce}|research"
+    assert lost_ack.status(nonce)["query_status"] == "multiple"
+    assert not lost_ack.submit()["job_submitted"]
+    lost_ack.accounting = f"731|ai4s:{nonce}|research"
+    receipt = lost_ack.status(nonce)
+    assert receipt["status"] == "success" and receipt["job_id"] == "731", receipt
+    assert lost_ack.jobs()[nonce]["external_id"] == "731"
+    seen = len(lost_ack.queries)
+    assert lost_ack.status(nonce)["already_reconciled"]
+    assert len(lost_ack.queries) == seen
+    assert len(lost_ack.accepted) == 1
+
+
 def test_remote_health_contract_does_not_apply_windows_drive_or_home():
     contract = rm._health_contract({"completion_paths": ["results/out.dat"], "progress_paths": ["logs/progress"]},
                                   workdir="/scratch/a project", output_roots=["/scratch/a project"],

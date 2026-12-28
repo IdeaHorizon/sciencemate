@@ -129,15 +129,19 @@ export function toWireAnswer(answer: Answer): ChoiceAnswer | TextAnswer {
   }
 }
 
+export type SubmissionFiles = { uploadIds: string[]; retryOf?: string };
+
 /** 整个前端唯一一处组装 `ChatRequest` 的地方。 */
 export function buildChatRequest(
   answer: Answer,
-  context: { history: ChatMessageIn[]; conversationId: string | null; timeBudget?: ChatRequest["time_budget"]; inputId?: string; target?: ChatRequest["target"] },
+  context: { history: ChatMessageIn[]; conversationId: string | null; timeBudget?: ChatRequest["time_budget"]; inputId?: string; target?: ChatRequest["target"]; files?: SubmissionFiles },
 ): ChatRequest {
   return {
     answer: toWireAnswer(answer),
     history: context.history,
     ...(context.inputId ? { input_id: context.inputId } : {}),
+    ...(context.files ? { upload_ids: context.files.uploadIds } : {}),
+    ...(context.files?.retryOf ? { retry_of: context.files.retryOf } : {}),
     ...(context.target ? { target: context.target } : {}),
     conversation_id: context.conversationId,
     ...(context.timeBudget ? { time_budget: context.timeBudget } : {}),

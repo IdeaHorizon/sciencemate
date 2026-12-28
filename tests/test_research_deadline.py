@@ -454,3 +454,19 @@ def test_normal_closeout_auto_links_only_outputs_of_the_bound_task(tmp_path):
     settle(state)
     reply = append_to_reply(state, "The manuscript is available.")
     assert "current.pdf" in reply and "old.pdf" not in reply
+
+
+def test_deadline_includes_the_current_public_finding_before_the_file_status(tmp_path):
+    from core.coordinator_update import _owner
+    from core.research_deadline import observed_closeout
+
+    state = State.new("_orchestrator", tmp_path)
+    state.research_deadline = contract(-1)
+    finding = "答对的次数没有增加。"
+    state.hook_state["_coordinator_updates"] = dict(
+        owner=_owner(state), finding={"text": finding, "version": None, "pins": {}})
+    reply = observed_closeout(state)
+    assert reply.startswith(finding) and reply.count(finding) == 1
+    assert "无法核实交付记录" in reply
+    state.hook_state["_supervision_user_version"] = 2
+    assert finding not in observed_closeout(state)

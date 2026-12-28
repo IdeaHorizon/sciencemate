@@ -134,3 +134,54 @@ def test_both_launchers_can_exit_an_actual_repl(tmp_path, entry):
     assert result.returncode == 0, result.stderr
     assert "对话已保存到" in result.stdout
     assert "会话正常结束" in result.stdout
+
+
+def test_stream_only_suppresses_a_full_echo_of_the_latest_response(monkeypatch):
+    chunks, replies = [], []
+    monkeypatch.setattr(
+        terminal, "_stream_write", lambda text, header: chunks.append((text, header)),
+    )
+    monkeypatch.setattr(terminal, "_stream_end", lambda: None)
+    monkeypatch.setattr(terminal, "_emit_above_prompt", lambda text: None)
+    monkeypatch.setattr(terminal, "_print_reply", replies.append)
+
+    stream = chat._CoordinatorStream()
+    for chunk in ["还不能说", "实验已停止。", None, "已", "停止。", None]:
+        stream(chunk)
+    assert [bool(header) for _, header in chunks] == [True, False, False, False]
+    stream.finish("已停止。")
+    assert not replies
+    stream.finish("实验已停止。")
+    assert replies == ["实验已停止。"]
+    stream(None)  # a later tool-only response has no public echo
+    stream.finish("已停止。")
+    assert replies == ["实验已停止。", "已停止。"]
+
+
+def test_child_progress_keeps_tool_arguments_out_of_the_terminal(monkeypatch):
+    lines = []
+    monkeypatch.setattr(terminal, "_emit_above_prompt", lines.append)
+    monkeypatch.setattr(terminal, "note_activity", lambda _: None)
+    child = SimpleNamespace(node_type="analysis", depth=1)
+    chat._show_progress(child, "search_kb", {"query": "INTERNAL hypothesis"})
+    assert "analysis" in lines[-1] and "search_kb" in lines[-1] and "INTERNAL" not in lines[-1]
+    root = SimpleNamespace(node_type="_orchestrator", depth=0)
+    chat._show_progress(root, "run_node", {"node_type": "writing", "task": "INTERNAL handoff"})
+    assert "writing" in lines[-1] and "INTERNAL" not in lines[-1]
+
+
+def test_a_child_return_is_not_always_success_and_questions_remain_complete(monkeypatch):
+    shown = []
+    monkeypatch.setattr(terminal, "_print_speaker", lambda who, text: shown.append((who, text)))
+    monkeypatch.setattr(terminal, "note_activity", lambda _: None)
+    chat._show_child_status({
+        "kind": "completed", "status": "blocked", "node_type": "analysis",
+        "node_task_outcome": {"findings": "INTERNAL"},
+    })
+    assert shown == [("后台 analysis", "受阻")]
+    question = "具体操作范围" * 50 + " 拒绝或允许？"
+    chat._show_child_status({
+        "kind": "paused", "node_type": "data", "run_id": "r1", "question": question,
+    })
+    assert shown[-1][0] == "后台 data"
+    assert "[r1]" in shown[-1][1] and question in shown[-1][1] and "/answer" in shown[-1][1]

@@ -228,8 +228,11 @@ def runtime_bundle() -> Path:
 async def provision(
     record: dict, credentials: dict, *, target_version: str | None = None,
     expected_version: str | None = None,
+    confirm_busy: bool = False,
     on_progress: Callable[[str, int | None], None] | None = None,
 ) -> tuple[dict, dict]:
+    if confirm_busy and not (expected_version and target_version):
+        raise ValueError("A manual restart requires both confirmed versions")
     connection, fingerprint = await connect(record, credentials)
     directory = None
     try:
@@ -267,10 +270,13 @@ async def provision(
         if expected_version:
             # Older installers silently ignore unknown flags. Never run one
             # unattended, even if shipped under the expected package name.
+            mode = "--confirm-busy" if confirm_busy else "--if-idle"
             command += (
                 "grep -Fq '/api/v1/remote-runtime/prepare-update' install-runtime.sh || "
                 "{ echo SCIENCEMATE_RUNTIME_ERROR=update_unconfirmed >&2; exit 1; }; "
-                "bash install-runtime.sh --if-idle " + shlex.quote(expected_version)
+                f"grep -Fq -- '{mode}' install-runtime.sh || "
+                "{ echo SCIENCEMATE_RUNTIME_ERROR=update_unconfirmed >&2; exit 1; }; "
+                f"bash install-runtime.sh {mode} " + shlex.quote(expected_version)
             )
         else:
             command += "bash install-runtime.sh"

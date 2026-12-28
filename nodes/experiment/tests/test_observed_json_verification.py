@@ -58,6 +58,9 @@ def test_false_and_zero_differ_even_when_nested(tmp_path):
     })
     assert not result["passed"] and "json_value" not in result
     assert result["matched_pointers"] == ["/value"] and result["failed_pointers"] == ["/items"]
+    # Failed assertions are never measurements. The real zero can still
+    # contradict another observation in a declared equality comparison.
+    assert result["counter_observation"] == {"json_pointer": "/value", "json_value": 0}
 
 
 def test_huge_and_sensitive_files_do_not_produce_bytes(tmp_path):

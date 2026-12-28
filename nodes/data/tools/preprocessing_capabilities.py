@@ -1170,11 +1170,16 @@ async def generate_preprocessing_artifact(
             candidate = _artifact_output_path(state, output_dir, raw_path)
             from core.project_workspace import prepare_execution_directory
             prepare_execution_directory(state, candidate.parent)
-            temporary = _artifact_output_path(state, candidate.parent, candidate.name + ".tmp")
+            from core.kb_history import atomic_write
+            from core.project_workspace import checked_output_path
+            from core.side_effect_contract import requires_new_evidence
+            if requires_new_evidence(state, candidate):
+                with candidate.open("x", encoding="utf-8") as stream:
+                    stream.write(content)
+            else:
+                atomic_write(checked_output_path(candidate), content.encode("utf-8"))
         except (OSError, ValueError, ProjectWorkspaceError) as exc:
             return {"status": "error", "error": str(exc)}
-        temporary.write_text(content, encoding="utf-8")
-        temporary.replace(candidate)
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
         generated[str(output_id)] = str(candidate)
         provenance[str(output_id)] = {

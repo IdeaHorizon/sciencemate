@@ -168,10 +168,6 @@ subprocess_call_sites:
     sites: [_probe]
     argv_source: framework
     reason: "问 win32 后端能力（起 _win32_exec.py probe，真降令牌/打标签/装 job 各一次），argv 全是框架拼的"
-  - file: core/isolation/_win32_exec.py
-    sites: [_icacls, _icacls_text]
-    argv_source: framework
-    reason: "win32 启动器给可写根 / .git 打强制完整性标签（icacls /setintegritylevel），argv 是 win32 后端拼的路径；_icacls_text 在打之前/之后读一次 `icacls <路径>` 原文记账（RFC_WORKER_START_IS_NOT_A_GATE §3.9）；载荷本身走 CreateProcessAsUser（ctypes，不经 subprocess），本文件是墙的一部分"
   - file: core/isolation/_native_job.py
     sites: [_cleanup, _run]
     argv_source: framework

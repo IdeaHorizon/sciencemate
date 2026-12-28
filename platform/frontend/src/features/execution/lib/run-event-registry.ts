@@ -1,3 +1,4 @@
+import { isCoordinatorStatement } from "./event-audience.ts";
 import { belongsToRun } from "./run-scope.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
 import type {
@@ -266,7 +267,7 @@ export class CanonicalRunEventRegistry {
     // Receipts, decisions and run lifecycle changes are interactive. Never
     // leave them waiting behind a frame's worth of trace/progress events.
     const narration = event.kind === "agent.message"
-      && belongsToRun({ runId: event.runId }, entry.options.runId);
+      && isCoordinatorStatement(event, entry.options.runId);
     if (!this.batchMs || narration || /^(run|decision|permission|interrupt|interject)\./.test(event.kind)) {
       this.flush(entry, narration);
     } else if (entry.batchTimer === undefined) {

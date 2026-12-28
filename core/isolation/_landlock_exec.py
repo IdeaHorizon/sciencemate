@@ -38,8 +38,10 @@ SYS_LANDLOCK_ADD_RULE = 445
 SYS_LANDLOCK_RESTRICT_SELF = 446
 LANDLOCK_CREATE_RULESET_VERSION = 1
 LANDLOCK_RULE_PATH_BENEATH = 1
+EXECUTE = 1 << 0
 WRITE_FILE = 1 << 1
 READ_FILE = 1 << 2
+READ_DIR = 1 << 3
 REMOVE_DIR = 1 << 4
 REMOVE_FILE = 1 << 5
 MAKE_CHAR = 1 << 6
@@ -165,40 +167,57 @@ def landlock_abi() -> int:
     return max(0, int(abi))
 
 
-def _filesystem_rules(roots: list[str], handled: int, withheld_files: tuple[str, ...] = ()):
-    """The read side is open except for /dev and explicitly withheld files.
+def _filesystem_rules(roots: list[str], handled: int, withheld_files: tuple[str, ...] = (),
+                      reads: list[str] | None = None):
+    """Expose path/rights pairs for policy inspection without opening files."""
+    for path, rights, _ in _rule_sources(roots, handled, withheld_files, reads):
+        yield path, rights
 
-    Landlock cannot subtract paths from an allow rule on /. Grant read
-    access to its other children instead, without following aliases. Only
-    standard streams, shared memory, PTYs and the assigned accelerator
-    nodes get device access. Ordinary data roots never enable ioctl.
-    """
-    # An ancestor grant would admit every descendant. Expand only those
-    # ancestors, keeping sibling grants and the existing device policy.
+
+def _rule_sources(roots, handled, withheld_files, reads):
+    """Only siblings discovered by enumeration are optional at open time."""
     withheld = set(withheld_files)
     ancestors = {str(parent) for path in withheld for parent in Path(path).parents}
-    pending = ["/"]
+    read_access = READ_FILE if reads is None else READ_FILE | READ_DIR | EXECUTE
+    requested = dict.fromkeys(["/"] if reads is None else reads)
+    pending = list(requested)
     while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                if entry.path == "/dev" or entry.path in withheld or entry.is_symlink():
-                    continue
-                if entry.path in ancestors:
-                    pending.append(entry.path)
-                else:
-                    yield entry.path, READ_FILE
+        path = pending.pop()
+        if path == "/dev" or path in withheld:
+            continue
+        if path == "/" or path in ancestors:
+            with os.scandir(path) as entries:
+                pending.extend(entry.path for entry in entries if not entry.is_symlink())
+        else:
+            yield path, read_access, path not in requested
+    # Keep these permissions independent of any read grants for system libraries.
+    write_access = handled & ~(READ_DIR | EXECUTE)
     for name in ("null", "zero", "full", "random", "urandom", "tty", "shm", "pts", "mqueue"):
         path = "/dev/" + name
         if not os.path.islink(path) and os.path.exists(path):
-            yield path, handled
+            yield path, write_access, False
     for root in roots:
         if root == "/dev":
-            continue  # earlier launcher probes included /dev as a convenience
-        rights = handled if root.startswith("/dev/nvidia") else handled & ~IOCTL_DEV
-        yield root, rights
+            continue
+        if root in ancestors or root in withheld:
+            raise OSError(errno.EACCES, "withheld_file_in_writable_root")
+        rights = write_access if root.startswith("/dev/nvidia") else write_access & ~IOCTL_DEV
+        yield root, rights, False
 
 
-def restrict_writes_to(roots: list[str], *, network: bool = False, withheld_files: tuple[str, ...] = ()) -> None:
+def _open_rule(path, optional):
+    try:
+        return os.open(path, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        # A vanished /tmp sibling needs no grant. All other failures, including
+        # a missing configured read/write root, must still abort setup.
+        if not optional:
+            raise
+        return None
+
+
+def restrict_writes_to(roots: list[str], *, network: bool = False,
+                       withheld_files: tuple[str, ...] = (), reads: list[str] | None = None) -> None:
     """把自己关进「只许写这几个根」的规则集；``network=False`` 时再断网：ABI ≥ 4 用 Landlock
     拒 TCP bind/connect，再加一层 seccomp 禁建 AF_INET / AF_INET6 socket（UDP / DNS / 老内核
     上的 TCP 一起断，#1180）。
@@ -221,6 +240,8 @@ def restrict_writes_to(roots: list[str], *, network: bool = False, withheld_file
         handled |= TRUNCATE
     if abi >= 5:
         handled |= IOCTL_DEV
+    if reads is not None:
+        handled |= EXECUTE | READ_DIR
     if abi >= NET_ABI and not network:
         # 声明网络位、不加任何 net 规则 = 全部 TCP bind/connect 拒绝。判据 C：删掉这一行
         # 的 handled_access_net，`test_landlock_denies_tcp_without_bwrap` 必须转红。
@@ -233,9 +254,11 @@ def restrict_writes_to(roots: list[str], *, network: bool = False, withheld_file
     if ruleset_fd < 0:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset_failed")
     try:
-        file_ok = READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV
-        for root, granted in _filesystem_rules(roots, handled, withheld_files):
-            fd = os.open(root, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+        file_ok = EXECUTE | READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV
+        for root, granted, optional in _rule_sources(roots, handled, withheld_files, reads):
+            fd = _open_rule(root, optional)
+            if fd is None:
+                continue
             try:
                 mode = os.fstat(fd).st_mode
                 if stat.S_ISLNK(mode):
@@ -280,15 +303,20 @@ def main(argv: list[str]) -> int:
         if rest[0] == "--withhold":
             withheld = tuple(json.loads(rest[1]))
             rest = rest[2:]
-        roots = json.loads(rest[0])
+        request = json.loads(rest[0])
+        roots = request["write"] if isinstance(request, dict) else request
+        reads = request["read"] if isinstance(request, dict) else None
+        if not isinstance(roots, list) or (isinstance(request, dict) and not isinstance(reads, list)):
+            raise ValueError("invalid filesystem grants")
         assert rest[1] == "--" and len(rest) > 2
         command = rest[2:]
-    except (IndexError, TypeError, ValueError, AssertionError):
+    except (IndexError, KeyError, TypeError, ValueError, AssertionError):
         print("usage: _landlock_exec.py [--network allow|deny] [--withhold '<files json>'] '<roots json>' -- cmd ...",
               file=sys.stderr)
         return 64
     try:
-        restrict_writes_to([str(r) for r in roots], network=network, withheld_files=withheld)
+        options = {"reads": reads} if reads is not None else {}
+        restrict_writes_to([str(r) for r in roots], network=network, withheld_files=withheld, **options)
     except OSError as exc:
         print(f"HARNESS_ISOLATION_ERROR landlock_setup_failed:{exc}", file=sys.stderr, flush=True)
         return 127

@@ -34,8 +34,9 @@ def test_launch_holds_each_file_until_job_cleanup(tmp_path, monkeypatch, legacy,
     monkeypatch.setattr(_win32_exec.ctypes, "get_last_error", lambda: 32, raising=False)
     monkeypatch.setattr(_win32_exec, "_permission_labels", lambda *args: nullcontext())
     monkeypatch.setattr(_win32_exec, "_make_job", lambda *args, **kwargs: "job")
-    monkeypatch.setattr(_win32_exec, "_icacls",
-                        lambda p, level, **kw: actions.append((level, p)))
+    monkeypatch.setattr(_win32_exec, "_Integrity", lambda *args: SimpleNamespace(
+        enforce=lambda p, directory, mode: actions.append(("L" if mode == "rw" else "M", p)),
+        seen=0, changed=0))
     monkeypatch.setattr(_win32_exec, "_spawn_low_and_wait",
                         lambda *args, **kw: actions.append(("run", "payload")) or 7)
     readonly = [str(nested), str(source), str(code)]

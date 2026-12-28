@@ -125,3 +125,21 @@ def test_an_unusable_sink_path_does_not_block_startup(tmp_path):
 
     emit("progress", request_id="r1", detail="照常跑")
     assert "照常跑" in stream.getvalue()
+
+
+def test_archive_only_between_requests_keeps_old_bytes_and_new_wire(tmp_path):
+    path = tmp_path / "events.jsonl"
+    stream = io.StringIO()
+    emit = _emitter(stream)
+    emit.ARCHIVE_BYTES = 1
+    emit.attach_durable_sink(path)
+    emit("started", request_id="old")
+    emit("result", request_id="old", data={"status": "completed"})
+    before = path.read_bytes()
+    assert not list(tmp_path.glob("*.archive.jsonl"))
+    emit.archive_between_requests()
+    emit("started", request_id="new")
+    archive, = tmp_path.glob("*.archive.jsonl")
+    assert archive.read_bytes() == before
+    assert json.loads(path.read_text())["request_id"] == "new"
+    assert before + path.read_bytes() == stream.getvalue().encode()

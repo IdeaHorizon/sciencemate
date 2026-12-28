@@ -85,7 +85,7 @@ def _close(case, expected_members):
             "kind": "check", "cwd": "runtime", "timeout_s": 20,
             "command": _command(
                 "from pathlib import Path; p = Path('bundle'); assert p.is_dir(); "
-                f"assert sorted(str(x.relative_to(p)) for x in p.rglob('*')) == {sorted(expected_members)!r}; "
+                f"assert sorted(x.relative_to(p).as_posix() for x in p.rglob('*')) == {sorted(expected_members)!r}; "
                 "assert all(x.read_bytes() == b'49\\n' for x in p.rglob('*') if x.is_file()); "
                 "print('TREE_CONTENT_OK')"),
             "expect_exit": 0, "expect_stdout_contains": "TREE_CONTENT_OK",
@@ -104,7 +104,7 @@ def _close(case, expected_members):
 def test_failed_empty_leaf_remains_in_whole_directory_lineage(directory_run):
     state, _, _, bundle, _ = directory_run
     failed_id = _payload(directory_run, "(p / 'stage').mkdir(parents=True)", exit_code=7)
-    _payload(directory_run, "(p / 'result.txt').write_text('49\\n')")
+    _payload(directory_run, "(p / 'result.txt').write_bytes(b'49\\n')")
     leaf_rows = finish._producer_rows(ledger.open_ledger(state).records(), bundle / "stage")
     assert [row["action_id"] for row in leaf_rows] == [failed_id], leaf_rows
     result = _close(directory_run, ["stage", "result.txt"])
@@ -121,7 +121,7 @@ def test_failed_empty_leaf_remains_in_whole_directory_lineage(directory_run):
 def test_old_unobserved_empty_leaf_is_not_blessed_by_a_new_successful_file(directory_run):
     state, _, _, bundle, _ = directory_run
     (bundle / "stage").mkdir(parents=True)
-    _payload(directory_run, "(p / 'result.txt').write_text('49\\n')")
+    _payload(directory_run, "(p / 'result.txt').write_bytes(b'49\\n')")
     assert not finish._producer_rows(ledger.open_ledger(state).records(), bundle / "stage")
     result = _close(directory_run, ["stage", "result.txt"])
     assert result.get("status") == "success_unsupported", result

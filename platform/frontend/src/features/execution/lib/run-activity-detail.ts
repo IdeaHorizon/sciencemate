@@ -1,10 +1,12 @@
 import { say, type Language } from "../../../shared/i18n/language.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
 import { belongsToRun, sameRun } from "./run-scope.ts";
+import { isCoordinatorStatement } from "./event-audience.ts";
 import { retryProgressLabel } from "./failure-surface.ts";
 import { nodeDisplayName } from "./display-names.ts";
 import { nodeDispatchOf, type NodeDispatch } from "./dispatch-presentation.ts";
 import { readPayload, type EventPayloadView } from "./payload-view.ts";
+import { executionReceipt } from "./execution-receipt.ts";
 import { blockerDescription, childIssue, stepProgressLabel } from "./step-progress.ts";
 import {
   isVisibleResearchTool,
@@ -31,6 +33,8 @@ export type RunActivityTool = {
   code?: string;
   output?: string;
   outputFormat?: "text" | "terminal";
+  receipt?: ReturnType<typeof executionReceipt>;
+  resultStatus?: string;
   error?: {
     title: string;
     message: string;
@@ -166,6 +170,7 @@ export type RunActivityDetail = {
 };
 
 export type RunActivityNarration = {
+  detailOnly?: boolean;
   id: string;
   stepId?: string;
   runId?: string;
@@ -376,6 +381,11 @@ function currentRunStatus(events: readonly ExecutionEvent[], terminal: boolean, 
     }
     if (event.kind === "tool.started" || event.kind === "tool.progress" || event.kind === "tool.long_running") {
       if (!payload.technicalName || isVisibleResearchTool(payload.technicalName)) {
+        // A child tool's query, claim or free-form detail belongs in the drawer.
+        // Keep the file being worked on and the actual operation in the status.
+        if (event.parentRunId) {
+          return researchToolRunningStatus(payload.technicalName, { path: payload.toolArguments?.path }, undefined, lang);
+        }
         return researchToolRunningStatus(payload.technicalName, payload.toolArguments, payload.detail, lang);
       }
       continue;
@@ -496,7 +506,7 @@ export function projectRunActivity(
   const ordered = [...events].sort((left, right) => left.sequence - right.sequence);
   // 终态事件和界面详情可能先后到达。只用根运行的事件收起进度，不改写详情或断开订阅。
   const rootRunId = ordered.find((event) => !event.parentRunId && event.runId)?.runId
-    ?? ordered[0]?.runId;
+    ?? ordered[0]?.parentRunId ?? ordered[0]?.runId;
   const rootEvents = ordered.filter((event) => !event.runId || sameRun(event.runId, rootRunId));
   const terminal = rootTerminal(rootEvents);
   const parentInterrupted = Boolean(parentInterruptedHint || terminal === "interrupted");
@@ -536,6 +546,7 @@ export function projectRunActivity(
     const input = inputValue ? clip(inputValue) : undefined;
     const code = codePreview(start.toolArguments);
     const output = endEvent?.kind === "tool.completed" ? outputPreview(end, lang) : undefined;
+    const receipt = endEvent ? executionReceipt(end, lang) : undefined;
     const failure = endEvent?.kind === "tool.failed"
       ? researchToolFailurePresentation(start.technicalName ?? end.technicalName, end.error, lang)
       : undefined;
@@ -568,8 +579,10 @@ export function projectRunActivity(
       code: code?.text,
       output: output?.text,
       outputFormat: output?.format,
-      error: failure,
-      declined: failure?.loopLevel === true,
+      receipt,
+      resultStatus: end.resultStatus,
+      error: failure && receipt?.issue ? { ...failure, ...receipt.issue, loopLevel: false } : failure,
+      declined: !receipt?.issue && failure?.loopLevel === true,
       retryCount: ownEvents.filter((event) => event.kind === "tool.retrying").length,
       notices,
     };
@@ -842,7 +855,7 @@ export function projectRunActivity(
     );
     if (terminalRun && step.status !== "running") {
       const outcome = terminalRun.payload.taskOutcomeDetail;
-      if (step.status === "completed" && typeof outcome === "string" && outcome.trim()) step.summary ??= outcome.trim();
+      if (typeof outcome === "string" && outcome.trim()) step.summary ??= outcome.trim();
     }
     step.issue = childIssue(step, dispatchEvents, terminalRun, lang);
     const deliveryKind = typeof terminalRun?.payload?.deliveryKind === "string"
@@ -913,13 +926,19 @@ export function projectRunActivity(
   // 这条 run 的结论（wangd 2026-08-21：「这些根本没必要显示成错误吧」）。
   const primaryFailure = [...tools].reverse().find((tool) => tool.error && !tool.declined)?.error;
 
+  const sharedRunSteps = new Set(steps
+    .filter(step => step.kind === "child" && sameRun(step.runId, rootRunId))
+    .map(step => step.id));
   const narration: RunActivityNarration[] = ordered
-    .filter((event) => event.kind === "agent.message")
+    .filter((event) => event.kind === "agent.message"
+      || (event.kind === "orchestrator.said" && !nodeDispatchOf(event) && !isCoordinatorStatement(event, rootRunId)))
     .map((event) => {
       const raw = (event.payload ?? {}) as Record<string, unknown>;
       return {
         id: event.id,
         stepId: typeof raw.stepId === "string" ? raw.stepId : undefined,
+        detailOnly: !isCoordinatorStatement(event, rootRunId)
+          || (typeof raw.stepId === "string" && sharedRunSteps.has(raw.stepId)),
         runId: event.runId,
         sequence: event.sequence,
         turn: typeof raw.turn === "number" ? raw.turn : 0,
@@ -969,7 +988,8 @@ export function projectRunActivity(
     .filter((change) => !change.internalOnly);
 
   const said: RunActivitySaid[] = ordered
-    .filter((event) => event.kind === "orchestrator.said"
+    .filter((event) => (event.kind === "orchestrator.said"
+      && (nodeDispatchOf(event) || isCoordinatorStatement(event, rootRunId)))
       || event.kind === "node.dispatched"
       || event.kind === "interrupt.acknowledged"
       || event.kind === "interject.queued")

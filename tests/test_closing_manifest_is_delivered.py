@@ -292,7 +292,7 @@ def test_current_submission_does_not_advertise_an_inherited_paper_or_frozen_logs
     assert "[old.pdf]" in out and "experiment_log" not in out
 
 
-def test_verified_working_links_do_not_repeat_as_snapshot_links(tmp_path, monkeypatch):
+def test_verified_working_links_are_pinned_once_to_the_submitted_version(tmp_path, monkeypatch):
     from tests.test_registered_writing_delivery import submitted_author
 
     author, result = submitted_author(tmp_path, monkeypatch, "draft")
@@ -302,12 +302,15 @@ def test_verified_working_links_do_not_repeat_as_snapshot_links(tmp_path, monkey
     pdf = "[论文](paper/manuscript.pdf)"
     pair = pdf + " · [源码](paper/manuscript-source.zip)"
     out = cm.append_to_reply(state, pair)
-    assert "未查到同版独审意见" in out and "deliveries/" not in out
+    assert "未查到同版独审意见" in out and "paper/manuscript.pdf" not in out
+    assert out.count(meta["pdf_path"]) == out.count(meta["source_bundle_path"]) == 1
     assert cm.append_to_reply(state, out) == out
     single = cm.append_to_reply(state, pdf)
-    assert meta["source_bundle_path"] in single and meta["pdf_path"] not in single
+    assert single.count(meta["source_bundle_path"]) == single.count(meta["pdf_path"]) == 1
+    assert "paper/manuscript.pdf" not in single
     assert single.count("未查到同版独审意见") == 1
     (ws / "paper/manuscript.pdf").write_bytes(b"changed")
+    assert cm.append_to_reply(state, out) == out
     updated = cm.append_to_reply(state, pair)
     assert meta["pdf_path"] in updated and "未查到与这份 PDF 同版" in updated
 
@@ -530,12 +533,19 @@ def test_final_pair_supersedes_only_other_observations_of_the_same_manuscript(tm
     assert newer["pdf_path"] not in result and unrelated.name in result
     assert "paper v1 · 未查到同版独审意见" in result and "paper v2" not in result
     assert cm.append_to_reply(state, result).count("paper v1 ·") == 1
+    for field in ("pdf_path", "source_bundle_path"):
+        partial = cm.append_to_reply(state, f"[History]({older[field]})")
+        assert all(partial.count(older[key]) == 1 and newer[key] not in partial
+                   for key in ("pdf_path", "source_bundle_path"))
+        assert cm.append_to_reply(state, partial) == partial
     pdf_only = f"[PDF]({newer['pdf_path']})"
     assert "paper v2 · 未查到同版独审意见" in cm.append_to_reply(state, pdf_only)
     assert cm.append_to_reply(state, "Follow-up") == "Follow-up"
     (ws / older["source_bundle_path"]).write_bytes(b"different source")
     selected, covered = cm._linked_manuscript_versions(ws, cm._markdown_targets(reply))
     assert not selected and not covered
+    damaged = cm.append_to_reply(state, f"[History]({older['pdf_path']})")
+    assert older["source_bundle_path"] not in damaged and newer["source_bundle_path"] not in damaged
 
 
 def test_working_pdf_registration_is_checked_against_actual_bytes_and_author_history(tmp_path):

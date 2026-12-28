@@ -5,7 +5,7 @@ import { nanoid } from "nanoid";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, type ConceptAnnotation } from "@/lib/api";
 import type { ChatRequest } from "@/lib/generated/chat-request";
-import { answerBubbleText, buildChatRequest, composeText, type Answer } from "../lib/answer";
+import { answerBubbleText, buildChatRequest, composeText, type Answer, type SubmissionFiles } from "../lib/answer";
 import { qk } from "@/lib/query/keys";
 import { useNotificationSettings } from "@/features/settings/useNotificationSettings";
 import { pushError, pushFailure, pushInfo } from "@/stores/notification";
@@ -112,7 +112,8 @@ export function useChat({
   }, []);
 
   const send = useCallback(
-    (answer: Answer, target?: ChatRequest["target"], timeBudget?: ChatRequest["time_budget"]): SendDispatch => {
+    (answer: Answer, target?: ChatRequest["target"], timeBudget?: ChatRequest["time_budget"],
+      files?: SubmissionFiles): SendDispatch => {
       // 这里曾经有一句 `if (!text.trim()) return;` —— 第四道各自为政的"有没有
       // 东西可发"闸。8-31 让"选了选项时附言可空"通过了卡片和 workspace 那两道，
       // 这一道原样留着：只点选项不写附言 → 静默 return → 请求根本没出浏览器
@@ -151,6 +152,9 @@ export function useChat({
       // 线格式只有一处组装（answer.ts），目标类型从后端模型生成。
       const req = buildChatRequest(answer, { history, conversationId: conversationId ?? null,
         inputId: userMsg.id, target, timeBudget,
+        // Project clients opt out of the legacy "take every staged file" fallback,
+        // including on automatic continuations and answers to review cards.
+        files: scope.kind === "project" ? files ?? { uploadIds: [] } : undefined,
       });
 
       const appendToken = (token: string) => {
@@ -250,6 +254,9 @@ export function useChat({
         }
       };
       const onDone = (meta: Record<string, unknown>) => {
+        if (scope.kind === "project" && conversationId) {
+          void queryClient.invalidateQueries({ queryKey: qk.sessionMaterials(scope.projectId, conversationId) });
+        }
         if (typeof meta.routed === "string") {
           if (meta.status === "queued" || meta.routed === "queued") {
             onQueued?.(meta, text);

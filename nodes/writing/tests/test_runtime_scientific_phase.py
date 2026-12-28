@@ -414,6 +414,16 @@ async def test_normal_render_preserves_each_requested_revision_with_protected_or
         pytest.skip("Requires TeX to compile two actual source revisions")
     author = _bound_author(tmp_path)
     author.session_id = "protected-originals"
+    # A real checkout may already contain another author's build, diagnostics,
+    # source bundle and PDF. No preview may reset or refresh those files.
+    originals = {}
+    for name in ("latex_build/manuscript/old.pdf", "pages.txt", "render_report.json",
+                 "compilation_inputs.json", "manuscript.pdf", "manuscript-source.zip"):
+        path = author.workspace_root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_bytes(b'{"original":true}')
+        originals[path] = path.read_bytes()
     author.project_root.mkdir(parents=True, exist_ok=True)
     record_intake(author.project_root, "Revise the supplied paper and deliver source and PDF. Preserve the original.",
                   session_id=author.session_id)
@@ -453,6 +463,10 @@ async def test_normal_render_preserves_each_requested_revision_with_protected_or
     assert events[1]["changed_figure_files"] == []
     assert [Path(p).name for p in events[2]["changed_figure_files"]] == ["memory.png"]
     assert (original / "main.tex").read_text() == tex
+    assert {path: path.read_bytes() for path in originals} == originals
+    for capture in (before, after, third["compiled_preview"]):
+        assert Path(capture["pdf_path"]).is_relative_to(author.workspace_root)
+        assert Path(capture["source_bundle_path"]).is_relative_to(author.workspace_root)
 
 
 @pytest.mark.parametrize(("left", "change", "expected"), [

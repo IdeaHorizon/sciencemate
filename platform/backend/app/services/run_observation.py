@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -89,6 +90,11 @@ async def live_observation(db, *, project_id: str, session_id: str, run_id: str)
             except (OverflowError, OSError, ValueError):
                 pass
     connected = observer and observer.observing_turn
+    lagging = any(
+        since is not None and time.monotonic() - since >= 5
+        for since in (getattr(observer, "recording_since", None),
+                      getattr(observer, "pending_write_since", None))
+    )
     failures = (run.summary or {}).get("observerFailures") or {}
     scope = (
         ExecutionEvent.tenant_id == run.tenant_id,
@@ -122,6 +128,7 @@ async def live_observation(db, *, project_id: str, session_id: str, run_id: str)
     )
     return {
         "workerState": state,
+        "recordingDelayed": lagging,
         "heartbeatAt": heartbeat,
         "observer": (
             "connected"

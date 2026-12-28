@@ -1,0 +1,30 @@
+# Example reading packet. Only a live, revision-bound Writing phase can run
+# the editor. A direct CLI invocation with this fixture must refuse to edit.
+node_inputs:
+  task: "Edit the short pilot study for its technical audience. Preserve the sampling limitation."
+  editing:
+    mode: substantive
+    revision: example-pilot
+    entry: paper/pilot/main.tex
+    files:
+      paper/pilot/main.tex: |
+        \documentclass{article}
+        \begin{document}
+        \section{Pilot measurements}
+        It is worth noting that the readings were higher in 3 of 5 batches.
+        The pilot did not sample a second site.
+        \end{document}
+    samples: {}
+    evidence:
+      results/measurements.csv: |
+        group,higher,total
+        pilot,3,5
+    publication:
+      document:
+        status: source_only
+        visual:
+          status: unverified
+      evidence_index:
+        - path: results/measurements.csv
+          excerpt: false
+upstream_artifacts: []

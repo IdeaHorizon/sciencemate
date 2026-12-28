@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { DEFAULT_WIDTH, MIN_WIDTH, sidebarWidth } from "./sidebar-width";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -214,6 +215,31 @@ function GlobalNavigation({ pathname }: { pathname: string }) {
   );
 }
 
+const SIDEBAR_WIDTH_KEY = "workspace.sidebar.width";
+
+function useSidebarWidth() {
+  const [preferred, setPreferred] = useState(DEFAULT_WIDTH);
+  const [viewport, setViewport] = useState(1280);
+  const drag = useRef<{ id: number; x: number; start: number } | null>(null);
+  const width = sidebarWidth(preferred, viewport);
+  useEffect(() => {
+    const resize = () => setViewport(window.innerWidth);
+    resize();
+    try {
+      const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+      if (Number.isFinite(stored) && stored > 0) setPreferred(stored);
+    } catch { /* Persistence is optional in private windows. */ }
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const save = (value: number) => {
+    const next = sidebarWidth(value, viewport);
+    setPreferred(next);
+    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next)); } catch { /* Keep in memory. */ }
+  };
+  return { width, max: sidebarWidth(600, viewport), drag, setPreferred, save };
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   // 兜底用 /projects：/home 那条路由删掉了（它没有任何入口，内容是设置页的
   // 一块），拿一个不存在的地址当默认值会让高亮判据对着空气算。
@@ -221,6 +247,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const t = useT();
   const projectId = useProjectId();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const sidebar = useSidebarWidth();
   useEffect(() => { setSidebarOpen(false); }, [pathname]);
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -243,13 +270,56 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   if (pathname.startsWith("/settings")) return <>{children}</>;
 
   return (
-    <main className="app-shell">
+    <main className="app-shell" style={{ "--sidebar-width": sidebar.width + "px" } as CSSProperties}>
       <button type="button" className="workspace-sidebar-toggle" aria-label={t({ zh: "项目和会话", en: "Projects and sessions" })} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" onClick={() => setSidebarOpen(!sidebarOpen)}><PanelLeft size={16} /></button>
       {sidebarOpen && <button type="button" className="workspace-sidebar-scrim" aria-label={t({ zh: "关闭导航", en: "Close navigation" })} onClick={() => setSidebarOpen(false)} />}
       <aside id="workspace-sidebar" className={cn("app-sidebar", sidebarOpen && "is-open")}>
         <GlobalNavigation pathname={pathname} />
         <AppVersion />
       </aside>
+      <div
+        role="separator"
+        tabIndex={0}
+        className="workspace-sidebar-divider"
+        aria-controls="workspace-sidebar"
+        aria-orientation="vertical"
+        aria-label={t({ zh: "调整项目栏宽度", en: "Resize project sidebar" })}
+        title={t({ zh: "拖动调整宽度，双击恢复默认", en: "Drag to resize. Double-click to reset." })}
+        aria-valuemin={MIN_WIDTH}
+        aria-valuemax={sidebar.max}
+        aria-valuenow={sidebar.width}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || !event.isPrimary) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          sidebar.drag.current = { id: event.pointerId, x: event.clientX, start: sidebar.width };
+        }}
+        onPointerMove={(event) => {
+          const drag = sidebar.drag.current;
+          if (drag?.id === event.pointerId) sidebar.setPreferred(Math.max(MIN_WIDTH, drag.start + event.clientX - drag.x));
+        }}
+        onPointerUp={(event) => {
+          const drag = sidebar.drag.current;
+          if (drag?.id !== event.pointerId) return;
+          sidebar.save(Math.max(MIN_WIDTH, drag.start + event.clientX - drag.x));
+          sidebar.drag.current = null;
+        }}
+        onLostPointerCapture={(event) => {
+          if (sidebar.drag.current?.id === event.pointerId) {
+            sidebar.setPreferred(sidebar.drag.current.start);
+            sidebar.drag.current = null;
+          }
+        }}
+        onDoubleClick={() => sidebar.save(DEFAULT_WIDTH)}
+        onKeyDown={(event) => {
+          const keys: Record<string, number> = {
+            ArrowLeft: sidebar.width - 16, ArrowRight: sidebar.width + 16,
+            Home: MIN_WIDTH, End: sidebar.max, Enter: DEFAULT_WIDTH,
+          };
+          if (!Object.hasOwn(keys, event.key)) return;
+          event.preventDefault();
+          sidebar.save(keys[event.key]);
+        }}
+      />
       <section className="app-main"><UpdateBanner /><MissingModelBanner />{children}</section>
       <SettingsModal />
       <ProjectSettingsModal />

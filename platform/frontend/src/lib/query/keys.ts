@@ -59,7 +59,7 @@ export const qk = {
   developerSources: () => ["app", "developer-source"] as const,
   developerSource: (language: string) => [...qk.developerSources(), language] as const,
   /** 这台机器上命令可以在哪里跑：本机 + 注册过的 WSL 发行版（`GET /execution-targets`）。 */
-  executionTargets: () => ["app", "execution-targets"] as const,
+  executionTargets: (projectId: string) => ["app", "execution-targets", projectId] as const,
   /** worker 起来时哪些持久化前提没成立 + 修复提案（会话顶部的环境条幅）。 */
   sessionEnvironment: (projectId: string, sessionId: string) =>
     ["sessions", projectId, sessionId, "environment"] as const,
@@ -83,6 +83,8 @@ export const qk = {
     ["sessions", projectId, sessionId, "project-tree"] as const,
   sessionMaterials: (projectId: string, sessionId: string) =>
     [...qk.sessionProjectTreeRoot(projectId, sessionId), "materials"] as const,
+  actorMaterials: (projectId: string, sessionId: string, actorId?: string) =>
+    [...qk.sessionMaterials(projectId, sessionId), actorId] as const,
   sessionProjectTree: (projectId: string, sessionId: string, paths: readonly string[]) =>
     [...qk.sessionProjectTreeRoot(projectId, sessionId), "levels", paths] as const,
   /**
@@ -90,8 +92,8 @@ export const qk = {
    * 一次（要显示 live changes），预览跟着轮询就是开着一份 PDF 每 5 秒重下一遍。
    * 两者问的是不同的问题，刷新节奏也就不同。
    */
-  projectFilePreview: (projectId: string, sessionId: string, path: string) =>
-    ["projects", projectId, "file-preview", sessionId, path] as const,
+  projectFilePreview: (projectId: string, sessionId: string, path: string, runId?: string) =>
+    ["projects", projectId, "file-preview", sessionId, path, ...(runId ? [runId] : [])] as const,
 
   // Artifacts
   artifacts: (projectId: string) => ["artifacts", projectId] as const,
@@ -187,6 +189,7 @@ export const qk = {
     ["settings", "model-backends", "project", projectId] as const,
   modelRoles: () => ["settings", "model-roles"] as const,
   researchSettings: () => ["settings", "research"] as const,
+  backgroundCuration: (projectId: string) => ["settings", "background-curation", projectId] as const,
   usageSettings: () => ["settings", "usage"] as const,
   notificationSettings: () => ["settings", "notifications"] as const,
 } as const;

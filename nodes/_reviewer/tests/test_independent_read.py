@@ -169,3 +169,73 @@ for file in {sources!r}:
         assert calculate() == ["10", "True", "True", "True"]
     finally:
         isolation._reset_for_tests()
+
+
+def test_full_review_opens_with_text_and_no_author_dialogue_or_spurious_verdict(tmp_path):
+    from core.loop_hooks import HookContext
+    from core.llm import is_framework_notice
+    from nodes._reviewer.hooks import _reviewer_orientation
+
+    _, reviewer, current, _, old = _assignment(tmp_path)
+    ctx = HookContext(None, reviewer, [], 1)
+    opening, = _reviewer_orientation(ctx)
+    assert is_framework_notice(opening) and BODY in opening.content
+    assert all(value not in opening.content for value in [old, REPLY, "old suggestion", "response.md"])
+    assert _reviewer_orientation(ctx) is None
+    event, = [e for e in map(json.loads, reviewer.transcript_path.read_text().splitlines())
+              if e["event"] == "review_reader_context"]
+    assert event["artifact_id"] == current and event["next_offset"] is None
+    assert BODY not in str(event)
+    assert _run(reviewer, "read_artifact", artifact_id=old)["status"] == "error"
+    assert not reviewer.list_artifacts("review_critique", own_only=True)
+
+
+def test_reader_continuation_uses_the_frozen_version_without_a_prior_review(tmp_path):
+    from core.loop_hooks import HookContext
+    from nodes._reviewer.hooks import _reviewer_orientation
+
+    author = _bound_author(tmp_path)
+    body = ("An eligible case.\n" * 2000) + "End of this manuscript."
+    record = author.save_artifact("manuscript", "long", body,
+                                  metadata={"review_request": {"kind": "full"}})
+    reviewer = _reviewer(author)
+    reviewer.hook_state["node_inputs"] = {"source_node_type": "writing", "artifact_id": record["id"],
+                                          "subject_version": record["version"]}
+    opening, = _reviewer_orientation(HookContext(None, reviewer, [], 1))
+    event = json.loads(reviewer.transcript_path.read_text().splitlines()[-1])
+    offset = event["next_offset"]
+    assert 0 < offset < len(body) and "End of this manuscript." not in opening.content
+    assert f'offset={offset}, expected_revision="{event["revision"]}"' in opening.content
+    result = _run(reviewer, "read_argument_context", offset=offset, expected_revision=event["revision"])
+    assert "".join(m["content"] for m in result["manuscript"]) == body[offset:]
+
+
+@pytest.mark.parametrize("kind", ["focused", "stale", "non-writing"])
+def test_reader_preserves_ordinary_orientation_outside_assigned_full_manuscript(tmp_path, kind):
+    from core.loop_hooks import HookContext
+    from nodes._reviewer.hooks import _reviewer_orientation
+
+    _, reviewer, *_ = _assignment(tmp_path, "focused" if kind == "focused" else "full")
+    if kind == "stale":
+        reviewer.hook_state["node_inputs"]["subject_version"] += 1
+    if kind == "non-writing":
+        reviewer.hook_state["node_inputs"]["source_node_type"] = "analysis"
+    assert _reviewer_orientation(HookContext(None, reviewer, [], 1)) is None
+    assert "_review_reader_subject" not in reviewer.hook_state
+
+
+def test_actual_hooks_keep_paths_without_project_narrative_even_on_rescan(tmp_path):
+    from core.loader import load_harness
+    from core.loop_hooks import HookContext, list_hooks, run_on_turn_start
+    from core.loop_hooks_builtin import build_orientation_snapshot
+
+    author, reviewer, *_ = _assignment(tmp_path)
+    paper = author.project_worktree / "paper"
+    (paper / "README.md").write_text("Project verdict from earlier reviews.")
+    assert "Project verdict" in build_orientation_snapshot(reviewer)
+    harness = load_harness("_reviewer")
+    messages = asyncio.run(run_on_turn_start(list_hooks(harness.loop_hooks), HookContext(harness, reviewer, [], 1)))
+    text = "\n".join(m.content for m in messages)
+    assert BODY in text
+    for view in (text, build_orientation_snapshot(reviewer)):
+        assert str(paper) in view and "Project verdict" not in view

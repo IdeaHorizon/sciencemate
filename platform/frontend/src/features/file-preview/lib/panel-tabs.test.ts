@@ -153,7 +153,7 @@ test("四个入口都接到同一个 openFile 上", () => {
   assert.match(tree, /onClick=\{\(\) => onOpenFile\(entry\.path\)\}/);
 
   const workspace = source("../../sessions/components/SessionWorkspace.tsx");
-  assert.match(workspace, /openPanelFile\(\{ projectId, sessionId, path \}\)/);
+  assert.match(workspace, /openPanelFile\(\{ projectId, sessionId, path, runId \}\)/);
   assert.match(workspace, /<WorkspaceFileOpenerProvider[\s\S]{0,200}onOpenFile=\{openWorkspaceFile\}/);
 
   const activity = source("../../chat/components/CanonicalRunActivity.tsx");
@@ -174,7 +174,7 @@ test("内联图和点开的文件必须来自同一个 worktree", () => {
    * 判据：语境只有一个来源（同一个 context 值），不是两处各拿。
    */
   const opener = source("../components/WorkspaceFileOpener.tsx");
-  assert.match(opener, /projectId: string;\s*sessionId: string;\s*openFile:/);
+  assert.match(opener, /projectId: string;\s*sessionId: string;\s*runId\?: string;\s*openFile:/);
   const rich = source("../../chat/components/RichText.tsx");
   assert.equal(
     rich.split("useWorkspaceFiles()").length - 1, 1,
@@ -182,6 +182,16 @@ test("内联图和点开的文件必须来自同一个 worktree", () => {
   );
   assert.match(rich, /projectId=\{workspace\.projectId\}/);
   assert.match(rich, /sessionId=\{workspace\.sessionId\}/);
+  assert.match(rich, /runId=\{workspace\.runId\}/);
+  assert.match(opener, /parent\.openFile\(path, runId\)/);
+});
+
+test("同一会话的不同研究使用同名文件时，标签页按来源运行区分", () => {
+  const { openFile } = useWorkspacePanel.getState();
+  const file = tab("paper/manuscript.pdf");
+  for (const runId of ["first", "second", "first"]) openFile({ ...file, runId });
+  assert.equal(useWorkspacePanel.getState().files.length, 2);
+  assert.equal(useWorkspacePanel.getState().activeTabId, fileTabId({ ...file, runId: "first" }));
 });
 
 test("树和预览读同一个会话的工作区", () => {

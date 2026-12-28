@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,33 @@ async def test_history_from_an_earlier_run_is_not_re_ingested_under_a_new_run(
 
 
 @pytest.mark.asyncio
+async def test_replay_skips_foreign_and_unattributed_files_before_opening_them(
+    execution_db, worker_output,
+):
+    project, session, events, expected = worker_output
+    context = _context(project, session, "run_current")
+    request = "answer-current"
+    unavailable = {
+        "type": "transcript", "event": {}, "transcript_path": str(events.parent / "gone"),
+    }
+    history = [
+        {**unavailable, "request_id": "turn-run_current", "at": AT},
+        {**unavailable, "request_id": "answer-old", "at": AT},
+        {**unavailable, "at": "2026-08-23T07:01:00+08:00"},
+        {**unavailable, "at": "invalid"},
+        unavailable,
+    ]
+    # The current legacy wrappers have only the original timestamp.
+    events.write_text("".join(json.dumps(row) + "\n" for row in history) + events.read_text())
+    report = await replay_missed_events(
+        execution_db, service=ExecutionIngestService(), context=context, events_path=events,
+        request_id=request, run_created_at=datetime.fromisoformat(AT),
+    )
+    assert report.failed == 0 and report.skipped == len(history)
+    assert report.ingested == expected
+
+
+@pytest.mark.asyncio
 async def test_no_events_file_is_not_a_failure(execution_db, tmp_path):
     """老 worker 没落过盘 —— 那段历史确实不存在，如实报告，别假装补得回来。"""
     report = await replay_missed_events(
@@ -378,7 +406,7 @@ async def test_narration_only_records_survive_replay_without_duplicate_or_poison
         report = await replay_missed_events(
             execution_db, service=ExecutionIngestService(), context=context, events_path=events
         )
-        assert report.failed == 0
+        assert report.failed == 0 and report.already_known == 1 and report.ingested == 0
         await execution_db.commit()
         rows = list(await execution_db.scalars(select(ExecutionEvent)))
         assert [(e.id, e.payload, e.sequence) for e in rows] == [original]
@@ -500,3 +528,112 @@ async def test_non_busy_ingest_failure_is_not_retried_or_published(execution_db)
     with pytest.raises(OperationalError):
         await commit_transcript_wrapper(execution_db, ingest=broken, harness_states=states)
     assert calls == 1 and states == {"committed": {"identity": "original"}}
+
+
+@pytest.mark.asyncio
+async def test_rpc_cursor_covers_noops_without_taking_a_write_lock_per_trace(
+    execution_db, worker_output, monkeypatch,
+):
+    from app.services import session_event_replay as replay
+
+    project, session, events, _ = worker_output
+    context = _context(project, session, "run_live")
+    request = "turn-run_live"
+    service = ExecutionIngestService()
+    transcript = events.parent / "transcript.jsonl"
+    first = events.read_text().splitlines()[:2]
+    events.write_text("\n".join(first) + "\n")
+
+    async def recover():
+        return await replay.replay_missed_events(
+            execution_db, service=service, context=context, events_path=events,
+            request_id=request, run_created_at=datetime.fromisoformat(AT),
+        )
+
+    def append(raw):
+        with transcript.open("ab") as out:
+            start = out.tell()
+            out.write((json.dumps(raw) + "\n").encode())
+        with events.open("a") as log:
+            log.write(json.dumps({
+                "type": "transcript", "event": raw, "request_id": request,
+                "transcript_path": str(transcript), "byte_start": start,
+                "byte_end": transcript.stat().st_size,
+            }) + "\n")
+
+    for _ in range(513):
+        append({"event": "llm_request", "at": AT})
+    append({"event": "llm_response", "usage": {"total_tokens": 17}, "at": AT})
+    from unittest.mock import AsyncMock
+
+    lock = AsyncMock(wraps=service._lock_scope)
+    monkeypatch.setattr(service, "_lock_scope", lock)
+    initial = await recover()
+    assert (initial.ingested, initial.skipped, initial.failed) == (2, 513, 0)
+    assert lock.await_count == 2
+    execution_db.expunge_all()
+    assert (await recover()).scanned == 0
+    append({"event": "llm_response", "usage": {"total_tokens": 9}, "at": AT})
+    tail = await recover()
+    assert tail.ingested == tail.scanned == 1
+    assert lock.await_count == 3
+    # Same inode, rewritten without shrinking below the cursor.
+    events.write_text('{"type":"new"}\n' + events.read_text())
+    assert (await recover()).already_known == 3
+    assert (await recover()).scanned == 0
+    events.rename(events.with_suffix(".archive"))
+    events.write_text("\n".join(first) + "\n")
+    assert (await recover()).already_known == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_fact_cannot_be_skipped_by_a_later_position(execution_db, worker_output):
+    project, session, events, _ = worker_output
+    rows = events.read_text().splitlines(keepends=True)
+    tool = json.loads(rows[3])
+    missing = events.parent / "moved.jsonl"
+    tool["transcript_path"] = str(missing)
+    rows[3] = json.dumps(tool) + "\n"
+    events.write_text("".join(rows))
+
+    async def replay():
+        return await replay_missed_events(
+            execution_db, service=ExecutionIngestService(),
+            context=_context(project, session), events_path=events, request_id="rpc",
+        )
+
+    first = await replay()
+    assert first.failed == 1 and first.ingested == 1
+    missing.hardlink_to(events.parent / "transcript.jsonl")
+    retry = await replay()
+    assert retry.failed == retry.already_known == 0 and retry.ingested == 2
+    assert (await replay()).scanned == 0
+
+
+@pytest.mark.asyncio
+async def test_first_recovery_seeks_past_a_gigabyte_of_prior_turns(
+    execution_db, worker_output, monkeypatch,
+):
+    from app.services import session_event_replay as replay
+
+    project, session, events, expected = worker_output
+    current = events.read_bytes()
+    with events.open("wb") as journal:
+        journal.seek(1_700_000_000)  # sparse history, never materialized
+        journal.write(b'\n{"type":"result","at":"2026-08-20T07:09:00Z","request_id":"old"}\n')
+        boundary = journal.tell()
+        journal.write(current)
+    read = replay.read_events
+    calls = []
+
+    def bounded(path, *, offset, max_bytes):
+        assert offset >= boundary
+        calls.append((offset, max_bytes))
+        return read(path, offset=offset, max_bytes=max_bytes)
+
+    monkeypatch.setattr(replay, "read_events", bounded)
+    kwargs = dict(service=ExecutionIngestService(), context=_context(project, session),
+                  events_path=events, request_id="new", run_created_at=datetime.fromisoformat(AT))
+    assert (await replay_missed_events(execution_db, **kwargs)).ingested == expected
+    assert (await replay_missed_events(execution_db, **kwargs)).scanned == 0
+    assert calls == [(boundary, len(current))]

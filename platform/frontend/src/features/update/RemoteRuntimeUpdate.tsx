@@ -12,6 +12,7 @@ import {
 } from "@/lib/remote-runtime";
 import { useT } from "@/shared/i18n";
 import { Button } from "@/shared/ui";
+import { RuntimeActivity } from "./RuntimeActivity";
 import { pushError, pushSuccess } from "@/stores/notification";
 
 // "Later" lasts for this window and this pair of versions. The inline action stays available.
@@ -39,7 +40,9 @@ export function useRemoteRuntime(home: string, surface: "settings" | "live" = "l
     staleTime: surface === "settings" ? 30_000 : 0,
     retry: false,
   });
-  const checking = !!id && version.isFetching;
+  // Keep an open busy confirmation mounted during the 30-second recheck.
+  // A cached idle result must never start an update during a fresh check.
+  const checking = !!id && version.isFetching && version.data?.update_idle !== false;
   const data = !checking && !version.isError ? version.data : undefined;
   return {
     id, data, update, updating, checking, error: version.error, retry: version.refetch,
@@ -66,17 +69,6 @@ export function RemoteRuntimeUpdate({ runtime, surface }: {
   </div>;
   if (!data) return null;
   const offer = runtimeUpdateOffer(id, data);
-  if (runtimeUpdateMode(id, data, deferred) === "wait") {
-    return <div className="runtime-version-note" role="status">
-      {t(runtimeVersionSummary(data))} · {t(offer && deferred.has(offer.key) ? {
-        zh: "服务器正在使用中，空闲后可重试。",
-        en: "Server busy. Retry when idle.",
-      } : {
-        zh: "服务器正在使用中，空闲后自动更新。",
-        en: "The server is busy. It will update when idle.",
-      })}
-    </div>;
-  }
   if (offer) return <UpdatePrompt key={offer.key} id={id} version={data} offer={offer}
     error={update?.error} surface={surface} />;
   if (data.remote_version && update?.status === "success" && data.remote_version === update.target) {
@@ -130,6 +122,7 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
   const t = useT();
   const cache = useQueryClient();
   const dialog = useRef<HTMLDialogElement>(null);
+  const [reviewing, setReviewing] = useState(false);
   const titleId = useId();
   const descriptionId = useId();
   const { name } = version;
@@ -139,10 +132,11 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
   const update = useMutation({
     mutationKey: qk.remoteUpdate(id),
     retry: false,
-    mutationFn: async (automatic: boolean) => {
+    mutationFn: async (mode: "automatic" | "manual" | "confirm_busy") => {
       cache.setQueryData(qk.remoteUpdateProgress(id), null);
       const { operation_id } = await api.updateRemoteRuntime(id,
-        automatic ? { ...offer.versions, automatic: true } : offer.versions);
+        mode === "automatic" ? { ...offer.versions, automatic: true }
+          : mode === "confirm_busy" ? { ...offer.versions, confirm_busy: true } : offer.versions);
       // Installation continues on the desktop even if this form closes. Only poll reads.
       for (;;) {
         const result = await cache.fetchQuery({
@@ -163,46 +157,59 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
       void cache.invalidateQueries({ queryKey: qk.projectFoldersPrefix(id) });
       if (!showingServer()) pushSuccess(t({ zh: "{name} 已更新至 {desktop}", en: "{name} updated to {desktop}" }, { name, desktop }));
     },
-    onError: (error, wasAutomatic) => {
+    onError: (error, mode) => {
       // Re-read the live busy state after work arrived during an upload.
       // Authentication and installation errors require an explicit retry.
-      if (wasAutomatic && error instanceof ApiError && error.status === 423) return;
+      if (mode === "automatic" && error instanceof ApiError && error.status === 423) return;
       deferred.add(offer.key);
       if (!showingServer()) pushError(error.message, t({ zh: "未能确认 {name} 的更新结果", en: "Could not confirm the update on {name}" }, { name }));
     },
     onSettled: () => { void cache.invalidateQueries({ queryKey: qk.remoteVersion(id) }); },
   });
   const { mutate } = update;
-  const automatic = runtimeUpdateMode(id, version, deferred) === "automatic";
+  const mode = runtimeUpdateMode(id, version, deferred);
+  const automatic = mode === "automatic";
+  const busy = mode === "wait";
   useEffect(() => {
     if (automatic) {
       // Strict Mode and multiple surfaces may observe the same fresh result.
-      if (!cache.isMutating({ mutationKey: qk.remoteUpdate(id) })) mutate(true);
+      if (!cache.isMutating({ mutationKey: qk.remoteUpdate(id) })) mutate("automatic");
       return;
     }
     const panel = dialog.current!;
-    if (shouldPromptRuntimeUpdate(surface, offer.key, deferred)) panel.showModal();
+    if (!busy && shouldPromptRuntimeUpdate(surface, offer.key, deferred)) panel.showModal();
     return () => panel.close();
-  }, [automatic, cache, id, mutate, offer.key, surface]);
+  }, [automatic, busy, cache, id, mutate, offer.key, surface]);
 
   if (automatic) return <div className="runtime-version-note" role="status">
     {t(runtimeVersionSummary(version))} · {t({ zh: "准备自动更新…", en: "Preparing automatic update…" })}
   </div>;
 
   const dismiss = () => {
-    deferred.add(offer.key);
+    if (!busy) deferred.add(offer.key);
+    setReviewing(false);
     dialog.current?.close();
   };
   return <>
-    {error && <div className="runtime-update-result is-error" role="alert">
+    {error && !(busy && error instanceof ApiError && error.status === 423 && !deferred.has(offer.key)) && <div className="runtime-update-result is-error" role="alert">
       {t({ zh: "后端更新未完成。{reason}", en: "Server update incomplete. {reason}" }, { reason: error.message })}
     </div>}
     <div className="runtime-version-note is-available">
-      <span role="status">{t(runtimeVersionSummary(version))}</span>
-      <Button type="button" size="sm" variant={surface === "settings" ? "primary" : "secondary"} onClick={() => dialog.current?.showModal()}>
-        {error ? t({ zh: "重试更新", en: "Retry update" }) : t({ zh: "更新后端", en: "Update server" })}
+      <span role="status">{t(runtimeVersionSummary(version))}
+        {busy && (deferred.has(offer.key)
+          ? t({ zh: " · 服务器忙碌，空闲后可重试", en: " · Busy. Retry when idle" })
+          : t({ zh: " · 服务器忙碌，空闲后自动更新", en: " · Busy. Updates automatically when idle" }))}
+      </span>
+      <Button type="button" size="sm" variant={surface === "settings" ? "primary" : "secondary"} onClick={() => {
+        setReviewing(true);
+        dialog.current?.showModal();
+      }}>
+        {busy ? surface === "settings" ? t({ zh: "立即更新", en: "Update now" })
+          : t({ zh: "查看任务并更新", en: "Review tasks and update" })
+          : error ? t({ zh: "重试更新", en: "Retry update" }) : t({ zh: "更新后端", en: "Update server" })}
       </Button>
     </div>
+    {busy && surface === "settings" && <RuntimeActivity id={id} />}
     <dialog className="runtime-update-dialog" ref={dialog} aria-labelledby={titleId}
       aria-describedby={descriptionId} onCancel={dismiss}
       onKeyDown={event => { if (event.key === "Escape") event.stopPropagation(); }}>
@@ -214,15 +221,23 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
           en: "This version cannot confirm idle status. Finish all research before this first manual update.",
         })}</p>}
         {version.supports_unattended === false && <p>{t({ zh: "要使用「无人值守」，请先更新远程后端。", en: "Update the server to use Unattended mode." })}</p>}
-        <p>{surface !== "project"
+        {busy && reviewing && <RuntimeActivity id={id} onOpen={dismiss} />}
+        <p>{busy ? t({
+          zh: "更新会重启远程服务，连接会短暂中断。新后端会尝试接回任务，但部分任务可能中断。若要避免影响，请等任务结束。",
+          en: "The service will restart and briefly disconnect. It will try to reconnect to tasks, but some may be interrupted. Wait for them to finish to avoid this risk.",
+        }) : surface !== "project"
           ? t({ zh: "更新会重启远程服务，连接将短暂中断。建议等正在运行的任务结束后再更新。", en: "The service will restart and briefly disconnect. Wait for active tasks to finish before updating." })
           : t({ zh: "更新会重启远程服务，连接将短暂中断。已填写的项目信息会保留。", en: "The service will restart and briefly disconnect. Your project details will stay in the form." })}</p>
         {surface === "session" && <p>{t({ zh: "更新完成后会自动刷新当前会话。", en: "This session will refresh automatically after the update." })}</p>}
       </div>
       <div className="project-create-actions">
-        <Button type="button" size="sm" onClick={dismiss}>{t({ zh: "稍后再说", en: "Later" })}</Button>
-        <Button type="button" size="sm" variant="primary" loading={update.isPending}
-          onClick={() => { dismiss(); mutate(false); }}>{t({ zh: "立即更新", en: "Update now" })}</Button>
+        <Button type="button" size="sm" onClick={dismiss}>
+          {busy && !deferred.has(offer.key) ? t({ zh: "等空闲再更新", en: "Wait until idle" }) : t({ zh: "稍后再说", en: "Later" })}
+        </Button>
+        <Button type="button" size="sm" variant={busy ? "danger" : "primary"} loading={update.isPending}
+          onClick={() => { dismiss(); mutate(busy ? "confirm_busy" : "manual"); }}>
+          {busy ? t({ zh: "仍要重启并更新", en: "Restart and update anyway" }) : t({ zh: "立即更新", en: "Update now" })}
+        </Button>
       </div>
     </dialog>
   </>;

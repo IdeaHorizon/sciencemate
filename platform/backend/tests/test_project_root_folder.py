@@ -422,6 +422,7 @@ def test_moving_app_data_moves_default_projects_and_preserves_chosen_roots(tmp_p
 
     relocated = GitProjectRepository(target / "project-repositories", target / "project-worktrees")
     assert relocated.project_path("project-1") == root
+    assert relocated.locations.created_here("project-1")
     assert mapping["session-1"] == recorded[0][2]
     assert mapping["session-2"] == str(relocated.session_path("project-2", "session-2"))
     assert relocated.session_status("project-1", "session-1").head_commit

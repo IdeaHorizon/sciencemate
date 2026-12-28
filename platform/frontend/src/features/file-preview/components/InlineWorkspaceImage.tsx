@@ -26,10 +26,11 @@ import { useT, useLanguage } from "@/shared/i18n";
  * 成一个可点的文件名：信息没丢，也没有假装成功。
  */
 export function InlineWorkspaceImage({
-  projectId, sessionId, path, alt, onOpen,
+  projectId, sessionId, runId, path, alt, onOpen,
 }: {
   projectId: string;
   sessionId: string;
+  runId?: string;
   path: string;
   alt: string;
   onOpen: (path: string) => void;
@@ -38,8 +39,8 @@ export function InlineWorkspaceImage({
   const lang = useLanguage();
   // 与右栏预览共用 query key：同一张图在正文和右栏各画一次，只下载一次。
   const query = useQuery({
-    queryKey: qk.projectFilePreview(projectId, sessionId, path),
-    queryFn: () => fetchFilePreview(projectId, path, sessionId || undefined, lang),
+    queryKey: qk.projectFilePreview(projectId, sessionId, path, runId),
+    queryFn: () => fetchFilePreview(projectId, path, sessionId || undefined, lang, runId),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
     retry: false,

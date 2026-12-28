@@ -239,16 +239,24 @@ def load(state: Any) -> TaskConstraints:
     if isinstance(hook_state, dict) and isinstance(hook_state.get(_HOOK_KEY), dict):
         return _restore(state, hook_state[_HOOK_KEY])
     path = _constraints_path(state)
-    if path is not None and path.is_file():
+    if path is not None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                tc = _restore(state, data)
-                if isinstance(hook_state, dict):
-                    hook_state[_HOOK_KEY] = tc.to_dict()
-                return tc
-        except (OSError, ValueError, TypeError):
+            # A saved policy is a complete snapshot, not free-form node input.
+            flags = ("external_retrieval", "external_download", "new_experiment_execution")
+            if not isinstance(data, dict) or not all(isinstance(data.get(k), bool) for k in flags):
+                raise ValueError("invalid saved task constraints")
+            tc = _restore(state, data)
+            if isinstance(hook_state, dict):
+                hook_state[_HOOK_KEY] = tc.to_dict()
+            return tc
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError, TypeError):
+            # A damaged snapshot must not restore network or delegation authority.
+            return TaskConstraints(external_retrieval=False, external_download=False,
+                                   new_experiment_execution=False, allowed_callees=(),
+                                   source="unreadable", reason="Cannot verify saved task constraints.")
     return TaskConstraints()
 
 
@@ -257,16 +265,13 @@ def save(state: Any, constraints: TaskConstraints) -> TaskConstraints:
     existing = load(state)
     merged = narrow(existing, constraints)
     payload = merged.to_dict()
+    path = _constraints_path(state)
+    if path is not None:
+        from core.kb_history import atomic_write
+        atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
     hook_state = getattr(state, "hook_state", None)
     if isinstance(hook_state, dict):
         hook_state[_HOOK_KEY] = payload
-    path = _constraints_path(state)
-    if path is not None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        except OSError:
-            pass
     return merged
 
 

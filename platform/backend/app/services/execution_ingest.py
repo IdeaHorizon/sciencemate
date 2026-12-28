@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, DecimalException
 from math import isfinite
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -551,6 +551,64 @@ def _tool_result_status(raw: dict[str, Any], result: Any) -> str | None:
     return None
 
 
+def _execution_receipts(raw: dict, preview: Any) -> dict:
+    """Keep the structured execution facts even when the preview was clipped."""
+    result = preview if isinstance(preview, dict) else {}
+    # Earlier workers only sent the serialized tool response.
+    if not raw.get("workspace_receipt") and not raw.get("shell_boundary"):
+        content = raw.get("content")
+        if isinstance(content, str) and any(
+            name in content for name in ('"publication_status"', '"shell_boundary"', '"resource"')
+        ):
+            try:
+                full = json.loads(content)
+            except ValueError:
+                full = None
+            if isinstance(full, dict):
+                result = full
+    payload = {}
+    boundary = raw.get("shell_boundary") or result.get("shell_boundary")
+    if isinstance(boundary, dict):
+        safe = {}
+        for key in ("network_access", "host_network_inferred", "run_local_packages"):
+            if isinstance(boundary.get(key), bool):
+                safe[key] = boundary[key]
+        for key in ("target", "backend", "net_scope", "write_boundary_scope",
+                    "restricted_read_mechanism"):
+            value = boundary.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[\w .:+-]{1,128}", value):
+                safe[key] = value
+        if safe:
+            payload["shellBoundary"] = safe
+    resource = raw.get("resource") or result.get("resource")
+    if resource in ("walltime", "memory", "pids", "storage", "output", "cpu"):
+        payload["resource"] = resource
+    receipt = raw.get("workspace_receipt") or result
+    if not isinstance(receipt, dict) or receipt.get("publication_status") not in (
+        "published", "unchanged", "not_started", "not_requested", "conflict", "failed",
+    ):
+        return payload
+    public = {"publication_status": receipt["publication_status"]}
+    if receipt.get("mode") in ("edit", "create", "regenerate"):
+        public["mode"] = receipt["mode"]
+    revision = receipt.get("workspace_revision")
+    if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{64}", revision):
+        public["workspace_revision"] = revision
+    for key in ("published", "unchanged", "changed_inputs", "changed_outputs", "candidates"):
+        names = receipt.get(key)
+        if key == "candidates" and isinstance(names, dict):
+            names = list(names)  # The values and candidate_manifest are private host paths.
+        if isinstance(names, list):
+            public[key] = [
+                name for name in names
+                if isinstance(name, str) and name and not PureWindowsPath(name).anchor
+                and not any(part in ("", ".", "..") for part in re.split(r"[/\\]", name))
+                and not any(ord(char) < 32 for char in name)
+            ]
+    payload["workspaceReceipt"] = public
+    return payload
+
+
 def _validated_cost(value: Any) -> Decimal | None:
     if value is None:
         return None
@@ -1008,6 +1066,13 @@ class TranscriptAdapter:
                 )
             adapter_state.pop("activeTool", None)
             result = raw.get("result_preview")
+            if active["toolName"] in ("run_bash", "execute_python"):
+                common.update(_execution_receipts(raw, result))
+                if isinstance(result, dict):
+                    # Keep host-only locations out of the human-facing preview too.
+                    result = {k: v for k, v in result.items() if k not in {
+                        "shell_executable", "shell_invocation", "candidate_manifest", "candidates",
+                    }}
             # 判"成没成"只认 envelope 的 status —— 结果被截断成字符串时也要认得出。
             # 上一版只对 dict 判，于是 harness 那边一超 500 字节就整体 dumps 成
             # 字符串的失败**全部落成 tool.completed**，界面显示为成功（本机库
@@ -1581,33 +1646,16 @@ def _reject_unserializable_source(source: dict[str, Any]) -> None:
 
 class ExecutionIngestService:
 
-    # Dispatch turns can convey the reason for a handoff in a short sentence.
-    # Still suppress trivial acknowledgements such as “好的。” and empty turns.
+    # Retain the existing detail thresholds for child records and older previews.
     NARRATION_MIN_CHARS = 12
     DISPATCH_NARRATION_MIN_CHARS = 4
 
     @staticmethod
-    def narration_draft(raw: dict) -> EventDraft | None:
-        """把 agent 这一轮写的话落成一条可见事件；没写话就返回 None。
+    def narration_draft(raw: dict, *, coordinator: bool = False) -> EventDraft | None:
+        """Keep spoken messages and node notes with their producing run.
 
-        ## 为什么加（wangd 2026-08-11 试用后的原话）
-
-            「现在这个 UI 它每一步具体在干啥，我感觉看的一头雾水，
-              它没有告诉这个用户，我现在干了啥？」
-
-        UI 上是一串工具名（`Search literature — "Christmas pudding"`），而模型
-        每轮都写了人话，就在 transcript 里躺着：
-
-            [第 3 轮] 前两轮宽泛查询的结果不太理想——大量不相关论文，换更精准的词。
-
-        用户想问的正是"它为什么突然搜圣诞布丁"，答案就在那段里。摄取器**读过**
-        这条事件，只是只取了 usage，把正文丢了 —— 信息在系统里，没送到需要它的
-        那一方，而这次那一方是用户。
-
-        ## 只送达，不加工
-
-        不总结、不改写、不判断"该不该显示"。一旦开始加工，就会有人问
-        "它替我省略了什么"。前端决定怎么渲染。
+        Only a full coordinator response can be a public update regardless of
+        length. Its text is not a reliable way to identify the speaker.
         """
         if raw.get("event") == "interrupt_reply":
             # 待命轮对用户的答复 —— 这是**调度器在对话里说话**，不是节点内部
@@ -1679,7 +1727,9 @@ class ExecutionIngestService:
                  "nodeType": "_orchestrator", "previewOnly": False},
                 occurred,
             )
-        if raw.get("event") != "llm_response":
+        # A coordinator drafting a reply still has a usage record, but only
+        # the answer it elects to send belongs in the live or replayed chat.
+        if raw.get("event") != "llm_response" or raw.get("answer_draft") is True:
             return None
 
         # `content` 是权威的完整正文。`content_preview` 是老 transcript（以及
@@ -1687,20 +1737,25 @@ class ExecutionIngestService:
         # 的时候，我们无从判断它完不完整，所以就**如实说这是预览**，不去猜。
         # 猜错的两个方向都很难看：把半截话当完整发言，或者给完整发言加个假的
         # 省略号。
-        text = str(raw.get("content") or "").strip()
+        content = raw.get("content")
+        text = content.strip() if isinstance(content, str) else ""
         preview_only = False
         if not text:
-            text = str(raw.get("content_preview") or "").strip()
+            preview = raw.get("content_preview")
+            text = preview.strip() if isinstance(preview, str) else ""
             preview_only = bool(text)
-        calls = raw.get("tool_calls")
-        dispatching = isinstance(calls, list) and any(
-            isinstance(call, dict) and call.get("name") in ("run_node", "run_nodes_parallel")
-            for call in calls
-        )
-        minimum = (ExecutionIngestService.DISPATCH_NARRATION_MIN_CHARS if dispatching
-                   else ExecutionIngestService.NARRATION_MIN_CHARS)
-        if len(text) < minimum:
+        if not text:
             return None
+        if not coordinator or preview_only:
+            calls = raw.get("tool_calls")
+            dispatching = isinstance(calls, list) and any(
+                isinstance(call, dict) and call.get("name") in ("run_node", "run_nodes_parallel")
+                for call in calls
+            )
+            minimum = (ExecutionIngestService.DISPATCH_NARRATION_MIN_CHARS if dispatching
+                       else ExecutionIngestService.NARRATION_MIN_CHARS)
+            if len(text) < minimum:
+                return None
         # 时间缺失 / 不合法时不抛：这条是"观察"，不该打断摄取主流程。
         try:
             occurred = _parse_time(raw.get("at"))
@@ -1919,6 +1974,20 @@ class ExecutionIngestService:
             projection_file_identity += STANDBY_RESULT_IDENTITY_SUFFIX
         event_id = _hash_parts(context.session_id, source_identity, ADAPTER_VERSION)
 
+        # These transport traces have no receipt, narration or lifecycle side effect.
+        # Check the adapter as well so new projections and warnings still take the lock.
+        if (
+            sanitized.get("event") in {
+                "llm_request", "loop_start", "loop_seed", "platform_request_start",
+            }
+            and not redaction.warnings
+            and type(self.adapter) is TranscriptAdapter
+            and self.adapter.adapt(
+                sanitized, context=context, adapter_state=adapter_state, event_id=event_id,
+            ) is None
+        ):
+            return IngestOutcome(None, False)
+
         session, run = await self._lock_scope(db, context)
         existing = await db.scalar(
             select(ExecutionEvent).where(
@@ -2001,7 +2070,14 @@ class ExecutionIngestService:
         #
         # wangd 试用后的原话：「每一步具体在干啥，我感觉看的一头雾水」。
         # 模型其实每轮都写了人话，只是没送到。
-        narration = self.narration_draft(sanitized)
+        # A resumed child can be the first transcript read after reconnect.
+        # Use run ownership, never file order or a tool's name, for short updates.
+        narration = self.narration_draft(
+            sanitized,
+            coordinator=(
+                context.parent_run_id is None and adapter_state.get("owningTranscript", True)
+            ),
+        )
         if narration is not None:
             narration_event = await self._insert_event(
                 db,

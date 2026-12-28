@@ -1,39 +1,23 @@
-"""Windows 启动器每打一个完整性标签都要记账（RFC_WORKER_START_IS_NOT_A_GATE §3.9，窄单 G）。
+"""Windows integrity writes, including failed updates, remain attributable."""
 
-我们是整个系统里唯一会改用户目录权限的人，而 `_icacls` 从前 `check=False, capture_output` 连输出都扔了：
-lujy 10-15 现场「权限怎么变了」三种可能没有一种能靠日志排除。现在每次调用记路径、改前、改后、
-返回码、spawn token、pid；`run()` 从 spec["journal"] 拿账本位置，probe（临时目录）不记。
-
-这里不跑真 icacls（CI 是 Linux）：把 `subprocess.run` 换成替身，验的是**账上有什么**。
-"""
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from core.isolation import _win32_exec as launcher
 
 
-class _FakeIcacls:
-    """`icacls <path>` 回当前标签；`/setintegritylevel` 改标签并回 rc。"""
-
-    def __init__(self, rc: int = 0) -> None:
-        self.labels: dict[str, str] = {}
-        self.rc = rc
-        self.calls: list[list[str]] = []
-
-    def __call__(self, argv, **kwargs):
-        self.calls.append(list(argv))
-        path = argv[1]
-        if "/setintegritylevel" in argv:
-            self.labels[path] = argv[-1]
-            return subprocess.CompletedProcess(argv, self.rc, stdout=b"", stderr=b"" if self.rc == 0 else b"Access is denied.")
-        label = self.labels.get(path)
-        text = f"{path} Mandatory Label\\{'Low' if label and label.endswith('L') else 'Medium'} Mandatory Level:(OI)(CI)(NW)" if label else f"{path} BUILTIN\\Users:(F)"
-        return subprocess.CompletedProcess(argv, 0, stdout=text.encode(), stderr=b"")
+def _access(monkeypatch, *labels):
+    k, a = Mock(), Mock()
+    k.CreateFileW.return_value = 42
+    access = launcher._Integrity(k, a)
+    monkeypatch.setattr(access, "read", Mock(side_effect=labels))
+    monkeypatch.setattr(access, "descriptor", lambda level, directory: (level, directory))
+    return access
 
 
 @pytest.fixture
@@ -50,36 +34,49 @@ def _lines(path: Path) -> list[dict]:
 
 
 def test_every_label_change_is_journaled_with_before_and_after(journal, tmp_path, monkeypatch):
-    fake = _FakeIcacls()
-    monkeypatch.setattr(launcher.subprocess, "run", fake)
-    target = str(tmp_path / "worktree")
-    launcher._icacls(target, "L")
-    launcher._icacls(target + "\\.git", "M")
+    access = _access(monkeypatch, (8192, 0), (4096, 3), (4096, 19), (8192, 3))
+    target = tmp_path / "worktree"
+    git = target / ".git"
+    git.mkdir(parents=True)
+    access.enforce(str(target), True, "rw")
+    access.enforce(str(git), True, "ro")
     records = _lines(journal)
     assert [r["level"] for r in records] == ["L", "M"]
     first = records[0]
-    assert first["path"] == target and first["op"] == "setintegritylevel"
-    assert "BUILTIN\\Users" in first["before"] and "Mandatory Label\\Low" in first["after"]
+    assert first["path"] == str(target) and first["op"] == "setintegritylevel"
+    assert "8192" in first["before"] and "4096" in first["after"]
     assert first["returncode"] == 0 and first["spawn_token"] == "deadbeef" and first["run_id"] == "run_journal_1"
     assert first["at"] and first["pid"]
-    # 三次 icacls 调用一组：改前 / 改 / 改后 —— 账本要的是事实，不是「我试过了」
-    assert [c[1:] for c in fake.calls[:3]] == [[target], [target, "/setintegritylevel", "(OI)(CI)L"], [target]]
+    assert access.read.call_count == 4
+    assert [call.args for call in access.a.SetFileSecurityW.call_args_list] == [
+        (str(target), 0x10, (4096, True)), (str(git), 0x10, (8192, True))]
 
 
 def test_a_refused_label_is_still_journaled_with_its_error(journal, tmp_path, monkeypatch):
-    monkeypatch.setattr(launcher.subprocess, "run", _FakeIcacls(rc=5))
-    launcher._icacls(str(tmp_path / "x"), "M")
+    access = _access(monkeypatch, (4096, 3))
+    access.a.SetFileSecurityW.side_effect = PermissionError("Access is denied")
+    with pytest.raises(PermissionError):
+        access.enforce(str(tmp_path), True, "ro")
     [record] = _lines(journal)
-    assert record["returncode"] == 5 and "Access is denied" in record["stderr"]
+    assert record["returncode"] != 0 and "Access is denied" in record["stderr"]
+    access.k.CloseHandle.assert_called_once_with(42)
 
 
-def test_without_a_journal_nothing_is_written_and_icacls_runs_once(tmp_path, monkeypatch):
+def test_without_a_journal_readback_is_still_required(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "_JOURNAL", None)
-    fake = _FakeIcacls()
-    monkeypatch.setattr(launcher.subprocess, "run", fake)
-    launcher._icacls(str(tmp_path / "x"), "L")
-    assert len(fake.calls) == 1, "没有账本就别多跑两次 icacls（probe 走这条）"
+    access = _access(monkeypatch, (4096, 3), (4096, 3))
+    with pytest.raises(OSError, match="readback"):
+        access.enforce(str(tmp_path), True, "ro")
     assert not list(tmp_path.rglob("*.jsonl"))
+
+
+def test_matching_descriptors_are_not_rewritten_or_journaled(journal, tmp_path, monkeypatch):
+    access = _access(monkeypatch, (4096, 19), (8192, 0), (12288, 3))
+    access.enforce(str(tmp_path), True, "rw")
+    access.enforce(str(tmp_path), True, "ro")
+    access.enforce(str(tmp_path), True, "ro")
+    access.a.SetFileSecurityW.assert_not_called()
+    assert not journal.exists()
 
 
 def test_run_takes_the_journal_from_the_spec(monkeypatch, tmp_path):

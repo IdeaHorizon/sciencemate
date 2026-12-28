@@ -159,7 +159,9 @@ def _launcher_command_line(launch, monkeypatch) -> str:
     """把 prepare 交出的启动器 argv 原样喂给启动器的 main()，截下它起载荷用的命令行。"""
     advapi = _Advapi32()
     monkeypatch.setattr(_win32_exec, "_win32", lambda: (_Kernel32(), advapi))
-    monkeypatch.setattr(_win32_exec, "_icacls", lambda path, level, **kwargs: None)
+    from unittest.mock import Mock
+    monkeypatch.setattr(_win32_exec, "_Integrity", Mock())
+    monkeypatch.setattr(_win32_exec, "_apply_layers", Mock())
     monkeypatch.setattr(_win32_exec, "_make_job", lambda k, **limits: None)
     monkeypatch.setattr(_win32_exec, "_low_il_primary_token", lambda a: None)
     script = next(i for i, part in enumerate(launch.argv) if part.endswith("_win32_exec.py"))
@@ -315,3 +317,14 @@ def test_a_job_script_finds_coreutils_without_them_on_the_global_path(
     assert "GNU coreutils" in lines[5] and "GNU findutils" in lines[6]
     # 只进了那个子进程：后端自己的 PATH 上仍然没有它。
     assert os.environ["PATH"] == os.pathsep.join(global_path)
+
+
+@windows_only
+def test_native_msys_prepared_lines_and_explicit_cr_bytes(tmp_path, win32_backend):
+    (tmp_path / "build").mkdir()
+    source = "cd build\r\nprintf 'a\\r\\nb' |\r\ncat > out.txt\r\nprintf done"
+    command = shell.prepare_for_execution(source)
+    status, rc, out, err = _model_shell(command, tmp_path)
+    assert (status, rc, out) == ("done", 0, b"done"), err
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == [tmp_path / "build" / "out.txt"]
+    assert (tmp_path / "build" / "out.txt").read_bytes() == b"a\r\nb"

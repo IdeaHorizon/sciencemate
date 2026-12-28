@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
+import shlex
 import subprocess
 import time
 
@@ -12,6 +15,42 @@ from shared.lib.json_file import read_object, write_object
 def _owner(state):
     return {k: str(getattr(state, k, "") or "") for k in
             ("project_id", "session_id", "run_id", "parent_dispatch_id")}
+
+
+def _bound_command(state, cmd, environment):
+    """Bind the default names, including exec/env and nested shells.
+
+    A job-wide PYTHONPATH would also redirect explicitly selected interpreters.
+    Launchers belong to the run's control area, never a writable work directory.
+    """
+    from shared.lib.private_files import mkdir_private
+    from shared.tools.library.python_exec import _runtime_path
+
+    directory = Path(state.root).resolve() / ("python-bin-" + environment["runtime_ref"].split(":")[1])
+    if directory.resolve() != directory:
+        raise ValueError("Redirected Python launcher directory")
+    mkdir_private(directory)
+    executable = environment["interpreter"]
+    packages = environment["pythonpath"]
+    path = _runtime_path(directory)
+    if os.name == "nt" and environment["execution_target"] == "local":
+        # Native Windows uses Git Bash for model commands.
+        path = f"/{directory.drive[0].lower()}{directory.as_posix()[2:]}"
+        executable = Path(executable).as_posix()
+    source = ("#!/bin/sh\n"
+              + (f"export PYTHONPATH={shlex.quote(packages)}\n" if packages else "")
+              + f'exec {shlex.quote(executable)} "$@"\n').encode()
+    for name in ("python", "python3"):
+        wrapper = directory / name
+        if wrapper.is_symlink():
+            raise ValueError("Redirected Python launcher")
+        if not wrapper.exists():
+            with wrapper.open("xb") as stream:
+                stream.write(source)
+            wrapper.chmod(0o500)
+        if not wrapper.is_file() or wrapper.read_bytes() != source or not os.access(wrapper, os.X_OK):
+            raise ValueError("Python launcher is unavailable or changed")
+    return f'export PATH={shlex.quote(path)}:"$PATH"\n' + cmd
 
 
 def _binding(state, identity):
@@ -79,7 +118,9 @@ def _exit_receipt(folder, record, identity, binding, rc):
                   stdout_tail=_tail(folder / "stdout", 3000),
                   stderr_tail=_tail(folder / "stderr", 1500))
     if timed_out:
-        result.update(timeout_s=binding["limit"], safe_to_retry=False)
+        result.update(timeout_s=binding["limit"], safe_to_retry=False,
+                      resource="walltime", error_code="sandbox_resource_exhausted")
+    result.update({key: binding[key] for key in ("shell_boundary", "environment") if key in binding})
     return status, result
 
 
@@ -182,6 +223,8 @@ async def observe(state, identity):
         return unknown
     from core import work_progress
     folder, _, binding = found
+    launch_facts = {key: binding[key] for key in ("shell_boundary", "environment") if key in binding}
+    unknown.update(launch_facts)
 
     async def inspect():
         fact = sandbox.inspect_container(identity["name"])
@@ -225,12 +268,7 @@ async def observe(state, identity):
     return secrets.redact(result)
 
 
-async def run(state, cmd, cwd, wall, profile, timeout):
-    from core.research_deadline import remaining
-    from shared.lib.shell import posix_shell_argv
-
-    if wall.ephemeral or not wall.writable_roots:
-        return dict(status="error", error="Read-only probes cannot start persistent jobs")
+def _pending_command(state):
     previous = job_wait.load(state)
     if previous and not previous.get("finished"):
         raise ValueError("Another job wait owns this run")
@@ -241,6 +279,36 @@ async def run(state, cmd, cwd, wall, profile, timeout):
                 return _unknown(state, entry.scheduler_job_id)
             return dict(status="unknown", job_id=entry.scheduler_job_id,
                         do_not_resubmit=True, safe_to_retry=False)
+
+
+async def run(state, cmd, cwd, wall, profile, timeout):
+    from core.execution_context_facts import shell_boundary
+    from core.research_deadline import remaining
+    from shared.lib.shell import posix_shell_argv
+    from shared.tools.library.python_exec import managed_python_environment
+
+    if wall.ephemeral or not wall.writable_roots:
+        return dict(status="error", error="Read-only probes cannot start persistent jobs")
+    if pending := _pending_command(state):
+        return pending
+    left = remaining(state)
+    if left is not None and left < 1:
+        return dict(status="incomplete", observation_cutoff="research_deadline")
+    prepared = await managed_python_environment(
+        state, timeout=min(timeout, int(left)) if left is not None else timeout)
+    if prepared["status"] != "success":
+        return prepared
+    environment = prepared.get("environment")
+    if environment:
+        # An existing wait takes precedence even if another task registered it
+        # while the read-only Python probe yielded to the event loop.
+        if pending := _pending_command(state):
+            return pending
+        try:
+            cmd = _bound_command(state, cmd, environment)
+        except (OSError, ValueError) as exc:
+            return dict(status="error", reason="python_launcher_unavailable", error=str(exc),
+                        code_executed=False)
     limit = timeout
     left = remaining(state)
     if left is not None:
@@ -266,8 +334,12 @@ async def run(state, cmd, cwd, wall, profile, timeout):
     anchor = getattr(state, "_tool_dispatches", {}).get(call_id)
     if call_id and anchor and research_isolation.active(state):
         identity.update(tool_call_id=call_id, dispatch_anchor=anchor)
-    binding = dict(owner=_owner(state), identity=identity, started=time.time(),
+    if environment:
+        identity["runtime_ref"] = environment["runtime_ref"]
+    binding = dict(owner=_owner(state), identity=identity, started=time.time(), shell_boundary=shell_boundary(),
                    cores=limits.cpus, limit=limit)
+    if environment:
+        binding["environment"] = environment
     try:
         write_object(folder / "command.json", binding)
         job_wait.register(state, "run_bash", {}, identity)

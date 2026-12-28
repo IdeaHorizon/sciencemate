@@ -9,6 +9,12 @@ SERVICE="sciencemate-runtime"
 mkdir -p "$INSTALL"
 fail() { printf 'SCIENCEMATE_RUNTIME_ERROR=%s\n' "$1" >&2; exit 1; }
 
+case "${1:-}" in
+  --if-idle|--confirm-busy) [ "$#" -eq 2 ] && [ -n "$2" ] || fail update_unconfirmed ;;
+  "") [ "$#" -eq 0 ] || fail update_unconfirmed ;;
+  *) fail update_unconfirmed ;;
+esac
+
 if [ "$(uname -s)" != Linux ]; then
   fail linux_required
 fi
@@ -49,7 +55,7 @@ if [ ! -f "$RELEASE/.installed" ]; then
   touch "$RELEASE/.installed"
 fi
 PYTHON="$RELEASE/platform/backend/.venv/bin/python"
-if [ "${1:-}" = --if-idle ] && [ ! -f "$ENVIRONMENT" ]; then
+if [ "$#" -gt 0 ] && [ ! -f "$ENVIRONMENT" ]; then
   fail update_unconfirmed
 fi
 if [ ! -f "$ENVIRONMENT" ]; then
@@ -76,16 +82,34 @@ rm -f "$INSTALL/current.next"
 ln -s "$RELEASE" "$INSTALL/current.next"
 # A version probe before upload is advisory. Recheck after staging, under
 # install.lock, and close admission on the still-running old service.
-if [ "${1:-}" = --if-idle ]; then
-  [ -n "$PREVIOUS" ] && [ -n "${2:-}" ] || fail update_unconfirmed
-  if "$PYTHON" - "$RUNTIME_PORT" "$2" <<'PY'
+if [ "$#" -gt 0 ]; then
+  [ -n "$PREVIOUS" ] || fail update_unconfirmed
+  if "$PYTHON" - "$RUNTIME_PORT" "$2" "$1" <<'PY'
 import http.client, json, os, sys
 conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+headers = {"Authorization": "Bearer " + os.environ["REMOTE_RUNTIME_TOKEN"],
+           "Content-Type": "application/json"}
+request = {"expected_version": sys.argv[2]}
 try:
+    if sys.argv[3] == "--confirm-busy":
+        # Explicit manual restarts only. The released 0.5.27–0.6.1 servers
+        # support detached workers but can reserve only an idle switch.
+        conn.request("GET", "/api/v1/remote-runtime", headers=headers)
+        response = conn.getresponse()
+        info = json.load(response)
+        if (response.status != 200 or info.get("personal") is not True
+                or info.get("protocol") != 1 or info.get("version") != sys.argv[2]
+                or type(info.get("update_idle")) is not bool):
+            sys.exit(1)
+        if not info["update_idle"]:
+            if "manual_restart" in info.get("capabilities", []):
+                request["confirm_busy"] = True
+            elif sys.argv[2] in {"0.5.27", "0.5.28", "0.5.29", "0.5.30", "0.6.0", "0.6.1"}:
+                sys.exit(0)
+            else:
+                sys.exit(1)
     conn.request("POST", "/api/v1/remote-runtime/prepare-update",
-                 json.dumps({"expected_version": sys.argv[2]}),
-                 {"Authorization": "Bearer " + os.environ["REMOTE_RUNTIME_TOKEN"],
-                  "Content-Type": "application/json"})
+                 json.dumps(request), headers)
     response = conn.getresponse()
     if response.status == 423:
         sys.exit(23)
@@ -138,7 +162,7 @@ systemctl --user daemon-reload
 systemctl --user enable "$SERVICE.service" >/dev/null
 
 # Do not restart on an expired admission barrier after a slow daemon-reload.
-if [ "${1:-}" = --if-idle ] && (( SECONDS - SWITCH_STARTED >= 45 )); then
+if [ "$#" -gt 0 ] && (( SECONDS - SWITCH_STARTED >= 45 )); then
   ln -s "$PREVIOUS" "$INSTALL/current.rollback"
   mv -Tf "$INSTALL/current.rollback" "$INSTALL/current"
   fail update_unconfirmed

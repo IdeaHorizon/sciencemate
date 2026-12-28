@@ -17,11 +17,11 @@ from nodes.writing.renderers import render_template
 from .w_brief import load_brief, load_outline, mechanical_clauses
 from .w_common import (
     bib_keys,
-    cite_keys,
     clip,
     load_genre,
     manuscript_dir,
     paper_dir,
+    render_dir,
     read_json,
     worktree_root,
     write_json,
@@ -281,7 +281,7 @@ def _assemble(state: Any, brief: dict, genre: dict, *, rebuild_main: bool = Fals
             .replace("<<SECTIONS>>", "\n".join(includes))
             .replace("<<APPENDIX>>", appendix))
     path = mdir / "main.tex"
-    previous = read_json(paper_dir(state) / "render_report.json") or {}
+    previous = read_json(render_dir(state) / "render_report.json") or {}
     generated = (state.hook_state.get("writing_generated_main_sha256")
                  or previous.get("generated_main_sha256"))
     current = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
@@ -632,16 +632,16 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     keys = set(bib_keys(bib))
     for source in project_source_paths(state, suffixes={".tex", ".bbl"}):
         keys.update(re.findall(r"\\bibitem(?:\[[^\]]*\])?\s*\{([^}]+)\}", source.read_text(encoding="utf-8")))
-    used: set[str] = set()
-    for p in source_files:
-        used |= set(cite_keys(p.read_text(encoding="utf-8")))
-    from .w_bib import bibliography_issues, current_bibliography_check
+    from .w_bib import (bibliography_issues, cited_bibliography_keys, cited_duplicate_works,
+                        current_bibliography_check)
+    used = cited_bibliography_keys(source_files, keys)
     check = current_bibliography_check(state)
     bad_keys, unchecked_keys = bibliography_issues(check, keys)
     bad, unchecked = set(bad_keys), set(unchecked_keys)
     ref_policy = (load_genre(brief["genre"])["structure"].get("references") or {}) if brief.get("genre") else {}
     min_refs = max(0, int(ref_policy.get("min_count") or 0))
     out["H5_bibliography"] = {"passed": len(keys) >= min_refs and not (used - keys) and not (keys - used) and not (bad & used),
+                              "cited_duplicate_works": cited_duplicate_works(check, used),
                               "minimum_entries": min_refs,
                               "n_entries": len(keys), "n_cited": len(used & keys), "unknown_cites": sorted(used - keys)[:20],
                               "uncited": sorted(keys - used)[:20], "unresolvable_cited": sorted(bad & used)[:20],
@@ -895,7 +895,7 @@ async def recover_author_render(state):
     """Resume between a verified same-run compile and its manuscript registration."""
     from .w_deliver import manuscript_revision, read_report_observation, render_freshness
 
-    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     if (render.get("render_run_id") != state.run_id or render.get("status") != "success"
             or not state.transcript_path.is_file()):
         return
@@ -1128,28 +1128,29 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
         ):
             if res.get(key):
                 report[key] = res[key]
-        write_json(state, paper_dir(state) / "render_report.json", report)
+        write_json(state, render_dir(state) / "render_report.json", report)
         state.append_transcript("writing_render", ok=False, errors=errs[:4])
         return report
     pdf = Path(res.get("pdf_path") or "")
     if not pdf.is_file():
         report.update(status="error", error="编译器没有返回实际 PDF 文件")
-        write_json(state, paper_dir(state) / "render_report.json", report)
+        write_json(state, render_dir(state) / "render_report.json", report)
         return report
     compilation = capture_compilation_inputs(state, res, before_snapshot)
     pages = _pdf_pages(pdf) if pdf.is_file() else []
-    write_text(state, paper_dir(state) / "pages.txt", "\f".join(pages))
+    write_text(state, render_dir(state) / "pages.txt", "\f".join(pages))
     try:
         hl = hard_lines(state, pages, log_text, pdf if pdf.is_file() else None)
     except Exception as exc:
         hl = {"passed": None, "assessment": "unavailable", "blocking_failures": [],
               "observation_error": f"{type(exc).__name__}: {exc}"}
     # 交付物副本：paper/manuscript.pdf
-    final_pdf = paper_dir(state) / "manuscript.pdf"
-    try:
-        copy_file(state, pdf, final_pdf)
-    except Exception:  # noqa: BLE001
-        final_pdf = pdf
+    final_pdf = pdf
+    if render_dir(state) == paper_dir(state):
+        try:
+            final_pdf = copy_file(state, pdf, paper_dir(state) / "manuscript.pdf")
+        except Exception:  # noqa: BLE001
+            pass  # The compiled PDF is already preserved.
     overfull = len(re.findall(r"Overfull \\hbox", log_text))
     from .w_arithmetic import printed_arithmetic_observations, printed_outcome_count_questions
     from .w_study_claims import study_passages
@@ -1224,9 +1225,9 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
                 "scope": crosswalk_audit["scope"],
             })
     from .w_deliver import read_report_observation
-    prior_render = read_report_observation(paper_dir(state) / "render_report.json") if checkpoint else None
+    prior_render = read_report_observation(render_dir(state) / "render_report.json") if checkpoint else None
     try:
-        write_json(state, paper_dir(state) / "render_report.json", report)
+        write_json(state, render_dir(state) / "render_report.json", report)
     except Exception as exc:
         report.setdefault("recording_observations", []).append(f"{type(exc).__name__}: {exc}")
     try:
@@ -1274,11 +1275,11 @@ def _find_printed_passages(page_text, numbers, phrases):
 
 async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000,
                       offset: int = 0, phrases: list[str] | None = None, **_: Any) -> dict:
-    p = paper_dir(state) / "pages.txt"
+    p = render_dir(state) / "pages.txt"
     if not p.is_file():
         return {"status": "error", "error": "还没渲染，先 render_manuscript"}
     from .w_deliver import render_freshness
-    render = read_json(paper_dir(state) / "render_report.json") or {}
+    render = read_json(render_dir(state) / "render_report.json") or {}
     stale = render_freshness(state, render)
     if stale:
         return {"status": "error", "error": "不能把旧稿当作当前稿：" + "；".join(stale)}

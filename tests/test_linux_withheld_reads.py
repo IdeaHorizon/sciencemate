@@ -88,3 +88,73 @@ def test_real_process_hides_only_withheld_bytes_until_unlocked(project, mechanis
             assert (result.returncode, result.stdout) == (0, expected), result.stderr
         finally:
             launch.cleanup()
+
+
+def test_restricted_read_grant_does_not_unseal_feedback(project):
+    """An explicit grant for a directory still excludes the sealed review."""
+    from dataclasses import replace
+    import json
+
+    paper = project / "paper"
+    hidden = paper / "reply"
+    command = replace(_command(project), read_grants=(paper,))
+    backend = LinuxBackend()
+    backend._probed = backend._landlock = True
+    launch = backend.prepare(command, state=None)
+    try:
+        argv = launch.argv
+        grants = json.loads(argv[argv.index("--") - 1])
+        withheld = json.loads(argv[argv.index("--withhold") + 1])
+        assert withheld == [str(hidden)] and str(paper) in grants["read"]
+        access = landlock.READ_FILE | landlock.READ_DIR | landlock.WRITE_FILE | landlock.IOCTL_DEV
+        rules = dict(landlock._filesystem_rules(grants["write"], access, withheld, grants["read"]))
+        assert str(hidden) not in rules and str(project / "alias") not in rules
+        assert not any(str(p) in rules for p in hidden.parents)
+        assert rules[str(paper / "data")] & landlock.READ_FILE
+        assert not rules[str(paper / "data")] & (landlock.WRITE_FILE | landlock.IOCTL_DEV)
+    finally:
+        launch.cleanup()
+
+    backend._bwrap = "bwrap"
+    launch = backend.prepare(command, state=None)
+    try:
+        argv = launch.argv
+        assert "/" not in argv and "--dev-bind" not in argv
+        assert argv.index(str(paper)) < argv.index(str(hidden))
+        idx = argv.index(str(hidden))
+        assert list(argv[idx-2:idx]) == ["--ro-bind", "/dev/null"]
+    finally:
+        launch.cleanup()
+
+
+def test_only_enumerated_siblings_may_disappear_before_open(project, monkeypatch):
+    import os
+
+    # On non-Linux POSIX hosts read the synthetic files instead of using O_PATH.
+    monkeypatch.setattr(os, "O_PATH", getattr(os, "O_PATH", os.O_RDONLY), raising=False)
+    sibling = project / "transient"
+    sibling.touch()
+    data = project / "paper/data"
+    sealed = project / "paper/reply"
+    missing = project / "required"
+    rules = list(landlock._rule_sources([str(missing)], landlock.READ_FILE,
+                                        (str(sealed),), [str(project)]))
+    flags = {path: optional for path, _, optional in rules}
+    assert str(sealed) not in flags and str(project / "alias") not in flags
+    assert not flags[str(missing)]
+    assert flags[str(sibling)]
+    sibling.unlink()
+    assert landlock._open_rule(str(sibling), flags[str(sibling)]) is None
+    fd = landlock._open_rule(str(data), flags[str(data)])
+    os.close(fd)
+    with pytest.raises(FileNotFoundError):
+        landlock._open_rule(str(missing), flags[str(missing)])
+    explicit = list(landlock._rule_sources([], landlock.READ_FILE, (), [str(missing)]))
+    rights = landlock.READ_FILE | landlock.EXECUTE | landlock.READ_DIR
+    assert explicit[0] == (str(missing), rights, False)
+    with monkeypatch.context() as patch:
+        def denied(*args):
+            raise PermissionError
+        patch.setattr(os, "open", denied)
+        with pytest.raises(PermissionError):
+            landlock._open_rule(str(data), True)

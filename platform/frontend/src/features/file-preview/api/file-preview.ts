@@ -45,11 +45,12 @@ export type FilePreviewPayload = {
   textTruncated?: boolean;
 };
 
-export function rawFileUrl(projectId: string, path: string, sessionId?: string): string {
+export function rawFileUrl(projectId: string, path: string, sessionId?: string, runId?: string): string {
+  const run = runId ? "&runId=" + encodeURIComponent(runId) : "";
   const session = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : "";
   return (
     `${API_BASE_URL}/projects/${encodeURIComponent(projectId)}/repository/raw`
-    + `?path=${encodeURIComponent(path)}${session}`
+    + `?path=${encodeURIComponent(path)}${session}${run}`
   );
 }
 
@@ -60,8 +61,9 @@ export async function fetchFilePreview(
   // 兜底文案要跟着界面语言 —— 后端给了 detail 就用后端那句（它也已经按
   // 用户的语言给了），这里只负责"后端什么都没说"的那一支。
   lang: Language,
+  runId?: string,
 ): Promise<FilePreviewPayload> {
-  const response = await api.fetchWithAuth(rawFileUrl(projectId, path, sessionId));
+  const response = await api.fetchWithAuth(rawFileUrl(projectId, path, sessionId, runId));
 
   if (!response.ok) {
     // 413 带着上限回来 —— 界面要能说清"多大、上限多少"，而不是笼统的打不开。

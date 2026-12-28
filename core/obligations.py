@@ -487,7 +487,7 @@ def collect(state: Any, *, scan_limit: int = 60) -> list[Obligation]:
     """本项目当前所有未了结的义务。blocking 的排前面。"""
     try:
         runs = run_history.load_runs(
-            state.root.parent, project_id=state.project_id,
+            state.root.parent, scope_state=state, project_id=state.project_id,
             exclude_run_id=state.run_id, limit=scan_limit)
     except Exception:
         runs = []

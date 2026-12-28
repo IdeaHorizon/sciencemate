@@ -61,6 +61,7 @@ export function useSession(projectId: string, sessionId: string, mode: SessionDa
       const view = q.state.data?.execution;
       if (mode !== "api" || view?.phase !== "alive") return false;
       if (!view.runId || view.stopping || view.waitingOn || q.state.error
+        || view.observation?.recordingDelayed
         || (view.observation && view.observation.observer !== "connected")) return 3_000;
       return canonicalRunEventRegistry.hasRecentActivity(`${sessionId}:${view.runId}`) ? 15_000 : 3_000;
     },

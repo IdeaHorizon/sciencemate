@@ -41,6 +41,13 @@ test("completed tools fold and artifacts link to their canonical Project record"
   assert.equal(component.includes("Used ${step.tools.length}"), false);
 });
 
+test("archived outputs remain available after retries in the run's tail window", () => {
+  assert.match(component, /isTailWindow && activity && <ExecutionReceipts steps=\{activity.steps\}/);
+  assert.match(component, /workspace\?\.retrieval && <RetrievalRequest/);
+  assert.match(component, /navigator\.clipboard\.writeText\(text\)/);
+  assert.match(component, /feedback === "manual" && <p>\{text\}/);
+});
+
 test("failure is one primary explanation with folded technical history", () => {
   assert.match(component, /chat-run-primary-error/);
   assert.match(component, /<FailedToolHistory tools=\{failedTools\} steps=\{failedSteps\}/);

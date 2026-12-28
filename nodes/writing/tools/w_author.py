@@ -67,11 +67,31 @@ async def _read_writing_source(state: Any, path: str, offset: int = 0,
     return frame_payload(result, via="resources", source=relative)
 
 
+def manuscript_genre(brief, profile, inputs, language_body=""):
+    """Use the same language selection in automatic and requested author guidance."""
+    from .w_brief import _lang_code
+    from .w_common import list_genres
+
+    language = _lang_code(
+        language_body or (brief.get("language") or {}).get("body")
+        or profile.get("language") or inputs.get("language_body"), "",
+    )
+    genre_id = brief.get("genre") or inputs.get("genre")
+    if language in ("zh", "en") and genre_id in (None, "", "sci_article_zh", "sci_article_en"):
+        genre_id = "sci_article_" + language
+    if genre_id in list_genres():
+        return load_genre(genre_id)
+    return {
+        "reader": "Follow the intended readership in the assignment.",
+        "style": "Use the manuscript's requested language. State the finding in the terms "
+                 "used to measure it. Distinguish observation, interpretation and limitations.",
+    }
+
+
 async def _load_writing_guidance(state: Any, topic: str = "author", refresh_context: bool = False,
                                  language_body: str = "", **_: Any) -> dict:
     from .w_argument import argument_context
-    from .w_brief import _lang_code, load_brief, load_outline
-    from .w_common import list_genres
+    from .w_brief import load_brief, load_outline
     from .w_project import project_spec
 
     if topic not in _GUIDES:
@@ -86,18 +106,7 @@ async def _load_writing_guidance(state: Any, topic: str = "author", refresh_cont
             selected.append(topic)
     # Before a brief or template exists the author may only have the user's request.
     # Never guess the manuscript language from the conversation or the venue.
-    language = _lang_code(
-        language_body or (brief.get("language") or {}).get("body")
-        or profile.get("language") or inputs.get("language_body"), "",
-    )
-    genre_id = brief.get("genre") or inputs.get("genre")
-    if language in ("zh", "en") and genre_id in (None, "", "sci_article_zh", "sci_article_en"):
-        genre_id = "sci_article_" + language
-    genre = load_genre(genre_id) if genre_id in list_genres() else {
-        "reader": "Follow the intended readership in the assignment.",
-        "style": "Use the manuscript's requested language. State the finding in the terms "
-                 "used to measure it. Distinguish observation, interpretation and limitations.",
-    }
+    genre = manuscript_genre(brief, profile, inputs, language_body)
     result = {"status": "success", "topic": topic, "guidance": craft(_GUIDES[topic]),
             "reader": genre["reader"], "style": genre["style"], "brief": brief,
             "original_request": inputs.get("research_question", ""),

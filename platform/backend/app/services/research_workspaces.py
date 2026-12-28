@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
@@ -112,7 +113,7 @@ def read_workspace_catalogue(path: Path) -> dict | None:
         or data.get("version") != 1
         or not isinstance(data.get("workspaces"), dict)
     ):
-        raise WorkspaceCatalogueError(path) from ValueError("Expected a version 1 workspace catalogue")
+        raise WorkspaceCatalogueError(path) from ValueError("Expected a v1 workspace catalogue")
     return data
 
 
@@ -157,6 +158,42 @@ class WorkspaceCatalogue:
             raise ValueError("Project repository root is unavailable")
         self.directory = self.git_dir / "research"
         self.path = self.directory / "workspaces.json"
+        if (self.git_dir != self.root / ".git" or self.path.resolve() != self.path
+                or (self.root / ".research").resolve() != self.root / ".research"):
+            raise WorkspaceCatalogueError(self.path)
+
+    def _checked(self, data: dict) -> dict:
+        """Conversations may share research files, never each other's runtime."""
+        from app.services.project_repository import _worktree_dir_name
+
+        if not data:
+            return data
+        worktrees = self.repository.owned_worktrees(self.project_id, catalogue=data)
+        if data.get("project_id") != self.project_id:
+            raise WorkspaceCatalogueError(self.path)
+        for key, workspace in data["workspaces"].items():
+            path = Path(workspace["path"])
+            if key == PRIMARY:
+                owned = path == self.root
+            elif key.startswith("legacy-"):
+                owned = path != worktrees and path.is_relative_to(worktrees)
+            else:
+                name = self.repository._safe_id(key, "workspace id")
+                owned = path == worktrees / "workspaces" / name
+            if not owned or workspace.get("id") != key or path.resolve() != path:
+                raise WorkspaceCatalogueError(self.path)
+        seen = set()
+        for sid, binding in data.get("sessions", {}).items():
+            self.repository._safe_id(sid, "session id")
+            path = Path(binding["runtime_path"])
+            allowed = {worktrees / "runtime" / _worktree_dir_name(sid) / "runs"}
+            origin = data["workspaces"].get(_legacy_id(sid))
+            if origin and origin.get("branch") == f"session/{sid}":
+                allowed.update(self._legacy_runtime_paths(Path(origin["path"])))
+            if path not in allowed or path.resolve() != path or path in seen:
+                raise WorkspaceCatalogueError(self.path)
+            seen.add(path)
+        return data
 
     def read(self) -> dict:
         data = read_workspace_catalogue(self.path)
@@ -195,14 +232,19 @@ class WorkspaceCatalogue:
         if not self.path.is_file():
             return
         with self.repository._project_lock(self.project_id):
-            data = self.read()
+            data = self._checked(self.read())
             _atomic_json(self.path, data)
             for workspace in data["workspaces"].values():
                 if Path(workspace["path"]).is_dir():
                     self.descriptor(workspace)
 
     def descriptor(self, workspace: dict) -> None:
+        target = Path(workspace["path"]) / WORKSPACE_FILE
+        if target.resolve() != target:
+            raise WorkspaceCatalogueError(self.path)
         exclude = self.git_dir / "info" / "exclude"
+        if exclude.resolve() != exclude:
+            raise WorkspaceCatalogueError(self.path)
         exclude.parent.mkdir(parents=True, exist_ok=True)
         existing = exclude.read_text() if exclude.exists() else ""
         rules = [
@@ -231,11 +273,11 @@ class WorkspaceCatalogue:
         )
 
     def ensure(self) -> dict:
-        data = self.read()
+        data = self._checked(self.read())
         if data:
             return data
         with self.repository._project_lock(self.project_id):
-            data = self.read()
+            data = self._checked(self.read())
             if data:
                 return data
             head = self.repository._git(self.root, "rev-parse", "HEAD")
@@ -261,6 +303,7 @@ class WorkspaceCatalogue:
                 "profile": {},
                 "migration": {"sources": [], "conflicts": []},
             }
+            self._checked(data)
             with ExitStack() as stack:
                 # Old workers know only their conversation lock. Never import
                 # a directory while its process can still change the evidence.
@@ -287,6 +330,18 @@ class WorkspaceCatalogue:
             _atomic_json(self.path, data)
             return data
 
+    def _legacy_checkout(self, path: Path) -> Path:
+        # A Git worktree registered outside platform storage remains external.
+        # Check before locking legacy conversations or writing any descriptors.
+        # Old child lanes were nested in their parent conversation checkout.
+        worktrees = self.repository.owned_worktrees(self.project_id)
+        if path == worktrees or not path.is_relative_to(worktrees):
+            raise WorkspaceCatalogueError(self.path)
+        runtime = self._legacy_runtime(path)
+        if path.resolve() != path or runtime.resolve() != runtime:
+            raise WorkspaceCatalogueError(self.path)
+        return path
+
     def _legacy_worktrees(self) -> list[tuple[str, Path, str]]:
         entries = self.repository._git(self.root, "worktree", "list", "--porcelain").split("\n\n")
         found = []
@@ -300,31 +355,54 @@ class WorkspaceCatalogue:
                 source_id = "lane-" + hashlib.sha256(branch.encode()).hexdigest()[:24]
             else:
                 continue
-            found.append((source_id, Path(fields["worktree"]), branch.removeprefix("refs/heads/")))
+            checkout = self._legacy_checkout(Path(fields["worktree"]))
+            found.append((source_id, checkout, branch.removeprefix("refs/heads/")))
         return sorted(found)
 
-    def _snapshot(self, source: Path) -> dict:
+    def _snapshot(self, source: Path, *, legacy: bool = False) -> dict:
+        """Classify entries without following targets, including directory junctions.
+
+        A legacy checkout is retained in place. An excluded cache can therefore
+        carry a source-only record. Other snapshots must be reproducible from
+        archived bytes and cannot silently omit inaccessible research files.
+        """
         files = {}
-        for directory, names, filenames in os.walk(source, followlinks=False):
-            # Nested worktrees and Git internals have their own retained roots.
-            names[:] = sorted(
-                name
-                for name in names
-                if name != ".git"
-                and not (
-                    name == "worktrees"
-                    and Path(directory).relative_to(source).as_posix() == ".research"
-                )
-            )
-            for name in sorted(
-                [*filenames, *(n for n in names if (Path(directory) / n).is_symlink())]
-            ):
-                path = Path(directory) / name
-                relative = path.relative_to(source).as_posix()
-                if path.is_symlink():
-                    files[relative] = {"symlink": os.readlink(path)}
-                elif path.is_file():
-                    files[relative] = self._archive_file(path)
+        pending = [source]
+        path = source
+        try:
+            while pending:
+                path = pending.pop()
+                with os.scandir(path) as entries:
+                    children = sorted(Path(entry.path) for entry in entries)
+                for path in children:
+                    relative = path.relative_to(source).as_posix()
+                    if path.name == ".git" or relative == ".research/worktrees":
+                        continue
+                    info = path.lstat()
+                    if stat.S_ISLNK(info.st_mode):
+                        files[relative] = {"symlink": os.readlink(path)}
+                    elif getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        if not legacy or _working_path(relative):
+                            raise SnapshotBlockedError(
+                                f"无法安全归档重解析点 {relative}，请改用普通文件后重试。",
+                                en=f"Cannot archive reparse point {relative}. Verify its target "
+                                "and restore a regular file in the original workspace, then retry.",
+                            )
+                        files[relative] = {
+                            "source_only": "excluded reparse point",
+                            "reparse_tag": getattr(info, "st_reparse_tag", None),
+                        }
+                    elif stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                    elif stat.S_ISREG(info.st_mode):
+                        files[relative] = self._archive_file(path)
+        except OSError as exc:
+            relative = path.relative_to(source).as_posix()
+            raise SnapshotBlockedError(
+                f"无法归档 {relative}。请检查原工作区的文件、读取权限和磁盘空间后重试。",
+                en=f"Cannot archive {relative}. Check the original file, access permissions "
+                "and free disk space, then retry.",
+            ) from exc
         return files
 
     def _archive_file(self, path: Path) -> dict:
@@ -388,7 +466,7 @@ class WorkspaceCatalogue:
             native = ledger_module().workspace_store(source)
             native_sources.append((session_id, source, native))
             native_paths.update(h.path for h in native.heads(include_retired=True).values())
-            files = self._snapshot(source)
+            files = self._snapshot(source, legacy=True)
             head = repo._git(source, "rev-parse", "HEAD")
             base = repo._git(self.root, "merge-base", "main", branch)
             index_tree = repo._git(source, "write-tree")
@@ -1135,55 +1213,82 @@ class WorkspaceCatalogue:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def bind(self, session_id: str, workspace_id: str | None = None) -> dict:
+    def bind(self, session_id: str, workspace_id: str | None = None, *, selection=None) -> dict:
         data = self.ensure()
-        self._verify_preserved_checkout(data, session_id)
         existing = data["sessions"].get(session_id)
-        if existing is not None and (
+        if not selection and existing is not None and (
             workspace_id is None or existing["workspace_id"] == workspace_id
         ):
+            self._verify_preserved_checkout(data, session_id)
             self.descriptor(data["workspaces"][existing["workspace_id"]])
             return existing
         with self.repository._project_lock(self.project_id):
-            data = self.read()
-            binding = data["sessions"].get(session_id)
-            if binding is not None and workspace_id is None:
-                return binding
-            key = workspace_id or data["active"]
-            if key not in data["workspaces"]:
-                raise ValueError(f"Unknown research workspace: {key}")
-            if data["workspaces"][key].get("unavailable"):
-                raise ResearchWorkspaceConflictError(
-                    "Restore the preserved workspace location before continuing its research"
-                )
-            binding = {
-                "workspace_id": key,
-                "runtime_path": (binding or {}).get("runtime_path")
-                or str(self.new_runtime_path(session_id)),
-            }
-            for actor, previous in data["sessions"].items():
-                if (
-                    actor != session_id
-                    and Path(previous["runtime_path"]).resolve()
-                    == Path(binding["runtime_path"]).resolve()
-                ):
-                    raise ResearchWorkspaceConflictError(
-                        "Conversation runtime already belongs to another session; refusing an"
-                        " identity collision"
-                    )
-            from app.services.harness_imports import harness_module
+            data = self._checked(self.read())
+            return self._bind_locked(data, session_id, workspace_id, selection)
 
-            harness_module("shared.lib.private_files").mkdir_private(Path(binding["runtime_path"]))
+    def _bind_locked(self, data, session_id, workspace_id, selection):
+        """Use one catalogue snapshot and one publication under the project lock."""
+        self._verify_preserved_checkout(data, session_id)
+        binding = data["sessions"].get(session_id)
+        if selection:
+            auto = data["automatic"][session_id]
+            if auto.get("applied") == selection["command_id"]:
+                if (binding or {}).get("workspace_id") != workspace_id:
+                    raise ResearchWorkspaceConflictError("Workspace changed after selection")
+                return binding
+            if (binding or {}).get("workspace_id") != selection["current"]:
+                raise ResearchWorkspaceConflictError("Workspace changed during selection")
+        if binding is not None and workspace_id is None:
+            return binding
+        if workspace_id is None and self.pending(data, session_id):
+            raise ResearchWorkspaceConflictError("An automatic session needs an explicit target")
+        key = workspace_id or data["active"]
+        if key not in data["workspaces"]:
+            raise ValueError(f"Unknown research workspace: {key}")
+        if data["workspaces"][key].get("unavailable"):
+            raise ResearchWorkspaceConflictError(
+                "Restore the preserved workspace location before continuing its research"
+            )
+        binding = {
+            "workspace_id": key,
+            "runtime_path": (binding or {}).get("runtime_path")
+            or str(self.new_runtime_path(session_id)),
+        }
+        for actor, previous in data["sessions"].items():
+            if (
+                actor != session_id
+                and Path(previous["runtime_path"]).resolve()
+                == Path(binding["runtime_path"]).resolve()
+            ):
+                raise ResearchWorkspaceConflictError(
+                    "Conversation runtime already belongs to another session; refusing an"
+                    " identity collision"
+                )
+        from app.services.harness_imports import harness_module
+
+        harness_module("shared.lib.private_files").mkdir_private(Path(binding["runtime_path"]))
+        if not selection or selection["current"] != key:
             self._normalize_layout(
                 data, root=Path(data["workspaces"][key]["path"]), workspace_id=key
             )
-            if key.startswith("legacy-"):
-                source = Path(data["workspaces"][key]["path"])
-                self._seed_legacy_knowledge(source, source, key)
-            self.descriptor(data["workspaces"][key])
-            data["sessions"][session_id] = binding
+        if key.startswith("legacy-"):
+            source = Path(data["workspaces"][key]["path"])
+            self._seed_legacy_knowledge(source, source, key)
+        self.descriptor(data["workspaces"][key])
+        data["sessions"][session_id] = binding
+        if selection:
+            workspace = data["workspaces"][key]
+            if (selection.get("objective")
+                    and workspace.get("creation_request") == selection["command_id"]):
+                workspace["objective"] = selection["objective"]
+            auto["applied"] = selection["command_id"]
+            # Only publish this binding after the complete input batch has been
+            # checked and committed. Failed writes never consume pending IDs.
+            with self.repository.attach_staged(data, session_id, key, selection):
+                _atomic_json(self.path, data)
+        else:
             _atomic_json(self.path, data)
-            return binding
+        return binding
 
     def _verify_preserved_checkout(self, data: dict, session_id: str) -> None:
         """Check the immutable adoption receipt and both sides of Git's link.
@@ -1283,9 +1388,11 @@ class WorkspaceCatalogue:
         return any(runtime == path.resolve() for path in self._legacy_runtime_paths(origin))
 
     def workspace(self, session_id: str) -> dict:
-        data = self.read()
+        data = self._checked(self.read())
         if data:
             self._verify_preserved_checkout(data, session_id)
+            if self.pending(data, session_id):
+                raise ResearchWorkspaceConflictError("Research workspace has not been selected")
             key = data["sessions"].get(session_id, {}).get("workspace_id", data["active"])
             return data["workspaces"][key]
         # Git's worktree metadata is an address index. Reading it does not
@@ -1295,7 +1402,7 @@ class WorkspaceCatalogue:
             try:
                 if (metadata / "HEAD").read_text().strip() != wanted:
                     continue
-                path = Path((metadata / "gitdir").read_text().strip()).parent
+                path = self._legacy_checkout(Path((metadata / "gitdir").read_text().strip()).parent)
                 return {
                     "id": _legacy_id(session_id),
                     "path": str(path),
@@ -1307,12 +1414,14 @@ class WorkspaceCatalogue:
         return {"id": PRIMARY, "path": str(self.root), "branch": "main", "base_commit": None}
 
     def runtime_path(self, session_id: str) -> Path:
-        data = self.read()
+        data = self._checked(self.read())
         if data:
             self._verify_preserved_checkout(data, session_id)
         binding = data.get("sessions", {}).get(session_id)
         if binding is not None:
             return Path(binding["runtime_path"])
+        if self.pending(data, session_id):
+            return self.new_runtime_path(session_id)
         workspace = self.workspace(session_id)
         if workspace["id"].startswith("legacy-"):
             return self._legacy_runtime(Path(workspace["path"]))
@@ -1321,12 +1430,12 @@ class WorkspaceCatalogue:
     def new_runtime_path(self, session_id: str) -> Path:
         from app.services.project_repository import _worktree_dir_name
 
-        return (
-            self.repository._project_worktrees(self.project_id)
-            / "runtime"
-            / _worktree_dir_name(session_id)
-            / "runs"
-        )
+        sid = self.repository._safe_id(session_id, "session id")
+        worktrees = self.repository.owned_worktrees(self.project_id)
+        target = worktrees / "runtime" / _worktree_dir_name(sid) / "runs"
+        if target.resolve() != target:
+            raise WorkspaceCatalogueError(self.path)
+        return target
 
     def profile(self, initial: dict | None = None) -> dict:
         data = self.ensure()
@@ -1347,10 +1456,92 @@ class WorkspaceCatalogue:
             _atomic_json(self.path, data)
             return data["profile"]
 
-    def create(self, *, source_id: str, title: str) -> dict:
+    @staticmethod
+    def pending(data: dict, session_id: str) -> bool:
+        return session_id in data.get("automatic", {}) and session_id not in data.get("sessions", {})
+
+    def register_automatic(self, session_id: str) -> None:
+        """Reserve a conversation. Missing bindings are never an implicit grant to active."""
+        self.ensure()
+        with self.repository._project_lock(self.project_id):
+            data = self._checked(self.read())
+            self.new_runtime_path(session_id)  # validate the identifier and its runtime address
+            data.setdefault("automatic", {}).setdefault(session_id, {})
+            _atomic_json(self.path, data)
+
+    @staticmethod
+    def _created_for(data: dict, request_id: str) -> dict | None:
+        return next((w for w in data["workspaces"].values()
+                     if w.get("creation_request") == request_id), None)
+
+    def _publish_creation(self, data, workspace, session_id, selection):
+        if session_id is None and selection is None:
+            _atomic_json(self.path, data)
+        else:
+            if (not session_id or not selection
+                    or workspace.get("creation_request") != selection["command_id"]):
+                raise ResearchWorkspaceConflictError("Creation does not belong to this selection")
+            self._bind_locked(data, session_id, workspace["id"], selection)
+        return workspace
+
+    def create_empty(
+        self, *, title: str, request_id: str, owner_id: str, lang: str,
+        session_id: str | None = None, selection: dict | None = None,
+    ) -> dict:
+        """Build a fresh tree from the same trusted scaffold as project initialization."""
+        import tempfile
+
+        self.ensure()
+        repo = self.repository
+        with repo._project_lock(self.project_id):
+            data = self._checked(self.read())
+            if existing := self._created_for(data, request_id):
+                if selection:
+                    return self._publish_creation(data, existing, session_id, selection)
+                return existing
+            # Claim the platform's blank primary at most once. Existing projects,
+            # including ignored local research files, are never assumed blank.
+            template = self.directory / "template-head"
+            primary = data["workspaces"][PRIMARY]
+            if (not data["sessions"] and len(data["workspaces"]) == 1
+                    and not primary.get("creation_request") and not data["migration"]["conflicts"]
+                    and template.is_file() and template.resolve() == template
+                    and template.read_text().strip() == repo._git(self.root, "rev-parse", "HEAD")):
+                status = repo._git(self.root, "status", "--porcelain", "--ignored", "--untracked-files=all", "-z")
+                if set(status.split("\0")) <= {"", "!! " + WORKSPACE_FILE}:
+                    primary.update(title=title, creation_request=request_id)
+                    return self._publish_creation(data, primary, session_id, selection)
+            # An alternate index avoids touching the primary checkout, even when dirty.
+            with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
+                scratch = Path(temporary)
+                tree_dir = scratch / "tree"
+                tree_dir.mkdir()
+                repo.write_research_template(tree_dir, project_id=self.project_id, name=title,
+                    description=None, research_domain=None, lang=lang, owner_id=owner_id)
+                env = {"GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(tree_dir),
+                       "GIT_INDEX_FILE": str(scratch / "index")}
+                repo._git(tree_dir, "add", "--all", "--force", env=env)
+                tree = repo._git(tree_dir, "write-tree", env=env)
+                base = repo._git(self.root, "commit-tree", tree, "-m", "research: new independent study")
+            return self._checkout(data, source_id=None, title=title, base=base,
+                                  request_id=request_id, ledger=None,
+                                  session_id=session_id, selection=selection)
+
+    def create(
+        self, *, source_id: str, title: str, request_id: str | None = None,
+        session_id: str | None = None, selection: dict | None = None,
+    ) -> dict:
         self.ensure()
         with self.repository._project_lock(self.project_id), self.quiescent(source_id):
-            data = self.read()
+            data = self._checked(self.read())
+            if request_id and (existing := self._created_for(data, request_id)):
+                if selection:
+                    return self._publish_creation(data, existing, session_id, selection)
+                return existing
+            if selection:
+                # The fork inherits this source's names. Refuse collisions before
+                # taking a snapshot, making a branch or publishing a candidate.
+                self.repository.prepare_staged(data, session_id, source_id, selection)
             source = data["workspaces"][source_id]
             source_path = Path(source["path"])
             links, ledger = self._assert_snapshot_safe(source_path)
@@ -1381,50 +1572,58 @@ class WorkspaceCatalogue:
                     )
                 finally:
                     index.unlink(missing_ok=True)
-            key = uuid4().hex
-            branch = f"workspace/{key}"
-            path = self.repository._project_worktrees(self.project_id) / "workspaces" / key
-            path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                self.repository._git(self.root, "worktree", "add", "-b", branch, str(path), base)
-                self.repository._configure_identity(path)
-                workspace = {
-                    "id": key,
-                    "title": title,
-                    "path": str(path),
-                    "branch": branch,
-                    "base_commit": base,
-                    "source_workspace_id": source_id,
-                }
-                if ledger:
-                    # Keep large history in the existing verified archive, outside Git's blob limit.
-                    self._materialize(_LEDGER, ledger, root=path)
-                    workspace["ledger_snapshot"] = ledger
-                data["workspaces"][key] = workspace
-                source_descriptor = source_path / WORKSPACE_FILE
-                if not (
-                    source_descriptor.exists()
-                    and json.loads(source_descriptor.read_text()).get("layout_version") == 2
-                ):
-                    self._normalize_layout(data, root=path, workspace_id=key)
-                if source_id.startswith("legacy-"):
-                    self._seed_legacy_knowledge(source_path, path, key)
-                self._isolate_review_queue(path, key)
-                self.descriptor(workspace)
-                from app.services.project_repository import _materials_if_available
+            return self._checkout(data, source_id=source_id, title=title, base=base,
+                                  request_id=request_id, ledger=ledger,
+                                  session_id=session_id, selection=selection)
 
-                materials = _materials_if_available()
-                if materials is not None:
-                    materials.materialize(path)
-                _atomic_json(self.path, data)
-            except Exception:
-                # This random branch is private until the catalogue write succeeds.
-                self.repository._git(
-                    self.root, "worktree", "remove", "--force", str(path), check=False,
-                )
-                self.repository._git(self.root, "branch", "-D", branch, check=False)
-                raise
-            return workspace
+    def _checkout(self, data, *, source_id, title, base, request_id, ledger, session_id, selection):
+        key = uuid4().hex
+        branch = f"workspace/{key}"
+        path = self.repository.owned_worktrees(self.project_id) / "workspaces" / key
+        if path.resolve() != path:
+            raise WorkspaceCatalogueError(self.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.repository._git(self.root, "worktree", "add", "-b", branch, str(path), base)
+            self.repository._configure_identity(path)
+            workspace = {
+                "id": key,
+                "title": title,
+                "path": str(path),
+                "branch": branch,
+                "base_commit": base,
+                **({"source_workspace_id": source_id} if source_id else {}),
+                **({"creation_request": request_id} if request_id else {}),
+            }
+            if ledger:
+                # Keep large history in the existing verified archive, outside Git's blob limit.
+                self._materialize(_LEDGER, ledger, root=path)
+                workspace["ledger_snapshot"] = ledger
+            data["workspaces"][key] = workspace
+            source_descriptor = Path(data["workspaces"][source_id]["path"]) / WORKSPACE_FILE if source_id else None
+            if source_descriptor and not (
+                source_descriptor.exists()
+                and json.loads(source_descriptor.read_text()).get("layout_version") == 2
+            ):
+                self._normalize_layout(data, root=path, workspace_id=key)
+            if source_id and source_id.startswith("legacy-"):
+                self._seed_legacy_knowledge(source_descriptor.parents[1], path, key)
+            self._isolate_review_queue(path, key)
+            self.descriptor(workspace)
+            from app.services.project_repository import _materials_if_available
+
+            materials = _materials_if_available()
+            if materials is not None and not selection:
+                materials.materialize(path)
+            self._publish_creation(data, workspace, session_id, selection)
+        except Exception:
+            # This random branch is private until the catalogue write succeeds.
+            self.repository._git(
+                self.root, "worktree", "remove", "--force", str(path), check=False,
+            )
+            self.repository._git(self.root, "branch", "-D", branch, check=False)
+            raise
+        return workspace
 
     def _isolate_review_queue(self, root: Path, workspace_id: str) -> None:
         """A fork inherits research, never open reviews or skill activation rights."""

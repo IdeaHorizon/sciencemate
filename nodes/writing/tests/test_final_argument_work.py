@@ -69,10 +69,18 @@ async def test_new_objection_after_revision_gets_author_repair_and_only_requeste
             work = json.loads((state.root / "writing_execution.json").read_text())
             stage = work["stage"]
             if stage in {"author_revision", "final_repair"} and stage not in sections:
+                if stage == "final_repair":
+                    editorial = [m.content for m in messages
+                                 if (m.context_slot or "").startswith("writing-article-edit:final_repair:")]
+                    assert len(editorial) == 1 and "Every count changed." in editorial[0]
+                    assert "inference_checks" in editorial[0]
                 sections.append(stage)
                 path = manuscript_dir(state) / "sections" / "results.tex"
-                passage = "The final fixture count is four." if stage == "final_repair" else "The count changed."
+                passage = "The final fixture count is four." if stage == "final_repair" else "Every count changed."
                 return response("write_file", {"path": str(path), "content": passage}, call_id=stage)
+            if stage == "author_revision":
+                views = [m.content for m in messages if m.context_slot == "writing_current_context"]
+                assert len(views) == 1 and "Live manuscript comparisons" in views[0]
             return response(text="Finished the requested work.")
 
     monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: Provider())

@@ -1,4 +1,6 @@
-import { EXECUTION_EVENT_KINDS, type ExecutionEventKind } from "./execution-event.ts";
+import { nodeDispatchOf } from "./dispatch-presentation.ts";
+import { sameRun } from "./run-scope.ts";
+import { EXECUTION_EVENT_KINDS, type ExecutionEvent, type ExecutionEventKind } from "./execution-event.ts";
 
 /**
  * 每种事件**说给谁听** —— 声明出来的数据，不是各渲染点各猜一遍。
@@ -134,3 +136,17 @@ export function audienceOf(kind: string): EventAudience {
 /** 穷尽性自检的入口（测试用）。 */
 export const DECLARED_KINDS = Object.keys(AUDIENCE);
 export const ALL_KINDS: readonly string[] = EXECUTION_EVENT_KINDS;
+
+/**
+ * A root response and a child's note use the same event kind. Check the
+ * producing run first, including while a page lacks the child's start event.
+ * Old records may lack a run ID but still name their producing node.
+ */
+export function isCoordinatorStatement(event: ExecutionEvent, rootRunId?: string): boolean {
+  if (event.visibility === "trace" || event.parentRunId) return false;
+  if (event.runId && rootRunId && !sameRun(event.runId, rootRunId)) return false;
+  if (event.kind === "orchestrator.said") return !nodeDispatchOf(event);
+  if (event.kind !== "agent.message") return false;
+  const speaker = event.payload.nodeType;
+  return !speaker || speaker === "_orchestrator" || speaker === "orchestrator" || speaker === "project_chat";
+}

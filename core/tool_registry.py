@@ -136,6 +136,8 @@ class ToolDefinition:
     result_view: RecordView | HandoffView | None = None
     # Explicit opt-in to the parent request's frozen model for auxiliary calls.
     uses_request_model: bool = False
+    # Source text parsed as shell statements by this tool and its wrappers.
+    shell_source_field: str | None = None
 
 
 # ── ToolExecutor protocol ───────────────────────────────────────────────────
@@ -590,6 +592,26 @@ def is_read_only(tool_name: str, arguments: dict | None = None) -> bool:
 
 async def execute(tool_name: str, state, /, **kwargs: Any) -> dict[str, Any]:
     from core import approvals
+    tool = get_tool(tool_name)
+    field = tool.shell_source_field if tool else None
+    source = kwargs.get(field) if field else None
+    if isinstance(source, str) and "\r" in source:
+        import hashlib
+
+        from core import cancellation
+        from shared.lib.shell import prepare_for_execution
+
+        cancellation.check(f"tool:{tool_name}")
+        try:
+            prepared = prepare_for_execution(source)
+        except ValueError as exc:
+            return {"status": "error", "executed": False, "error_code": "ambiguous_shell_source",
+                    "error": str(exc)}
+        if prepared != source:
+            kwargs[field] = prepared
+            state.append_transcript("shell_source_prepared", tool=tool_name,
+                                    original_sha256=hashlib.sha256(source.encode()).hexdigest(),
+                                    prepared_sha256=hashlib.sha256(prepared.encode()).hexdigest())
     with approvals.invocation(state, canonical_tool_name(tool_name), kwargs):
         result = await _execute_with_witness(tool_name, state, **kwargs)
         from core.job_wait import explain_interruption

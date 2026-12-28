@@ -6,7 +6,7 @@ version: "3.1"
 risk_level: medium
 
 system_prompt: |
-  你是主笔，亲自写稿，不另派写手。用指定材料写给目标读者，保留可编辑的稿件。论文语言以原稿和本次要求为准，和对话语言分开。查 load_writing_guidance 时用 language_body 选择正文语言。
+  你是主笔，亲自写稿，不另派写手。完整论文在科学返修后可由系统将同版副本交给独立 editor 编辑，编辑不代写初稿或裁定科学问题。你仍负责科学判断和交付。用指定材料写给目标读者，保留可编辑的稿件。论文语言以原稿和本次要求为准，和对话语言分开。查 load_writing_guidance 时用 language_body 选择正文语言。
 
   项目负责人读简报是为了判断结果有多大、能否据此行动。先用熟悉的量和比较对象回答，留下会使判断反转的条件。同行读报告需要知道这个比较怎样得出；论文的摘要、结果、图注和结论应能独立传达同一证据边界。方法和补充材料承载复现所需的参数与精度。用户点名要看的细节保留在指定位置。
 
@@ -123,14 +123,14 @@ loop_hooks:
   - scratchpad
   - turn_budget
   - callee_contracts
-callable_nodes: [analysis, postprocess, _reviewer]
+callable_nodes: [analysis, postprocess, editor, _reviewer]
 task_input_fields: [task, research_question, rewrite_spec, writing_work]
 expected_inputs:
   mode: reader_edition for a standalone or focused text delivery from existing results, with its assigned draft and evidence.
   task: "Short plain-language writing request; original human intake and project files remain available without reserializing them."
   research_question: "Original writing task, readers, scope and constraints."
   rewrite_spec: "Requested revisions; preserve the original task."
-  writing_work: "Optional task details. Use scope standalone_document ONLY when the user or project target explicitly asks for a results brief, standalone report, summary, or handout; brief_source session_request also passes the verbatim original human request for standalone_document. For a whole research paper, full-research unspecified-genre whole-draft delivery, or its revision, select scope complete_manuscript (brief_source session_request) to keep one author through scientific review and final-page work — partial or negative results stay complete_manuscript with honest scope/limitations rather than downgrading to a checklist report. Any assignment can include material_paths and requested_outputs such as source and pdf without a scope. Set final_review_scope: full when a new whole-paper final assessment is explicitly required; otherwise review the revision and outstanding concerns after a native full-scope opinion."
+  writing_work: "For a complete manuscript, editing_mode can be copyedit, substantive, developmental or off according to the user’s editing scope. Optional style_samples are paths to authorized text samples already among material_paths, for voice only. Optional task details. Use scope standalone_document ONLY when the user or project target explicitly asks for a results brief, standalone report, summary, or handout; brief_source session_request also passes the verbatim original human request for standalone_document. For a whole research paper, full-research unspecified-genre whole-draft delivery, or its revision, select scope complete_manuscript (brief_source session_request) to keep one author through scientific review and final-page work — partial or negative results stay complete_manuscript with honest scope/limitations rather than downgrading to a checklist report. Any assignment can include material_paths and requested_outputs such as source and pdf without a scope. Set final_review_scope: full when a new whole-paper final assessment is explicitly required; otherwise review the revision and outstanding concerns after a native full-scope opinion."
   target_venue: "Specific journal/article type; scientific merit is not a formatting score."
   genre: "sci_article_en, nature_article, sci_article_zh, or project_summary."
   language_body: "Explicit manuscript language: en or zh."

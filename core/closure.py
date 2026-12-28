@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Any
 
 from core import run_history
+from core.paths import research_scope
 
 log = logging.getLogger(__name__)
 
@@ -297,12 +298,13 @@ def _scan_child_run_events(
     except OSError:
         return latest, started, seen_run_ids
 
+    scope = research_scope(state)
     for line in lines:
         try:
             event = json.loads(line)
         except (ValueError, TypeError):
             continue
-        if not isinstance(event, dict):
+        if not isinstance(event, dict) or event.get("research_scope") != scope:
             continue
         node_type = str(event.get("child_node_type") or "")
         if not node_type or node_type.startswith("_"):
@@ -408,7 +410,7 @@ def _reconcile_with_disk(
         # 派发与门禁类判定看不见它才是瞎。
         records = run_history.load_runs(
             Path(root).parent,
-            project_id=getattr(state, "project_id", None),
+            scope_state=state, project_id=getattr(state, "project_id", None),
             exclude_run_id=getattr(state, "run_id", None),
             include_in_flight=True,
             limit=0,
@@ -575,7 +577,7 @@ def session_evidence(state):
     if any(not attempt.resolved for attempt in latest.values()):
         records = {r.run_id: r for r in run_history.load_runs(
             state.root.parent, project_id=state.project_id, session_id=state.session_id,
-            exclude_run_id=state.run_id, limit=0,
+            scope_state=state, exclude_run_id=state.run_id, limit=0,
         )}
     result = []
     for attempt in latest.values():

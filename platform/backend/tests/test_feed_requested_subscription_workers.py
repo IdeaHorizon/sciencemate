@@ -548,3 +548,66 @@ async def test_cancelled_field_fetch_does_not_restart_stopped_workers(subscriber
     await harvester.stop()
     assert collector._subscription_asset_task is None
     assert collector._translation_task is None
+
+
+@pytest.mark.asyncio
+async def test_opt_out_revokes_current_assets_and_prevents_new_batches(subscriber, monkeypatch):
+    from app.api.v1 import feed
+    from app.schemas.feed import CurationWrite
+    from app.services.feed import abstract_backfill
+    from nodes.literature.tools import archive_papers
+
+    async with get_session_factory()() as db:
+        user = await db.get(User, subscriber)
+        user.preferences = {"feed": {"auto_curation": True}}
+        await db.commit()
+
+    async def disable(*args, **kwargs):
+        assert kwargs["project_only"]
+        async with get_session_factory()() as db:
+            user = await db.get(User, subscriber)
+            await feed.put_curation(CurationWrite(enabled=False), user=user, db=db)
+        return {"found": 1, "candidates": 1}
+
+    abstracts = AsyncMock(side_effect=disable)
+    monkeypatch.setattr(abstract_backfill, "backfill_subscription_abstracts", abstracts)
+    monkeypatch.setattr(feed, "_curation_state", AsyncMock())
+    monkeypatch.setattr(archive_papers, "complete_missing_figures",
+                        lambda *a, **k: pytest.fail("disabled project fetched an image"))
+    for _ in range(2):
+        assert (await discovery.run_project_asset_round())["users"] == 0
+    abstracts.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_project_progress_cannot_restore_an_old_opt_in(subscriber):
+    from app.services.feed import project_work
+
+    factory = get_session_factory()
+    async with factory() as worker:
+        user = await worker.get(User, subscriber)
+        user.preferences = {"feed": {"auto_curation": True}}
+        await worker.commit()
+        with project_work.batch(subscriber) as stop:
+            async with factory() as writer:
+                changed = await writer.get(User, subscriber)
+                changed.preferences = {"feed": {"auto_curation": False, "domains": ["a"]}}
+                await writer.commit()
+            await discovery._mark_project_searched(worker, user)
+            await worker.commit()
+            assert stop.is_set()
+    async with factory() as reader:
+        saved = await reader.get(User, subscriber)
+        assert saved.preferences == {"feed": {"auto_curation": False, "domains": ["a"]}}
+
+
+@pytest.mark.asyncio
+async def test_disabled_user_cannot_reuse_cached_project_queries(subscriber, monkeypatch):
+    search = AsyncMock()
+    monkeypatch.setattr(discovery, "_targeted_search", search)
+    async with get_session_factory()() as db:
+        user = await db.get(User, subscriber)
+        user.preferences = {"feed": {"auto_curation": False, "inferred_queries": ["old"]}}
+        await db.commit()
+        assert (await discovery.curate_one(None, db, user=user, force=True))["found"] == 0
+    search.assert_not_awaited()

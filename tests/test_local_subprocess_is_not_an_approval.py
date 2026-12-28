@@ -95,22 +95,32 @@ def test_trusted_adapter_can_only_narrow_the_existing_scope(tmp_path):
 
 @pytest.mark.asyncio
 async def test_dependency_probe_also_confines_python_startup_code(tmp_path):
-    from shared.tools.library.python_exec import _unsatisfied_in_sandbox
+    from core.project_workspace import working_directory
+
+    bootstrap()
     state = State.new("postprocess", tmp_path / "runs")
     outside = tmp_path / "unrelated.txt"
     outside.write_text("Original unrelated bytes")
     packages = state.root / ".harness" / "python-packages"
-    packages.mkdir(parents=True)
-    from core.project_workspace import working_directory
+    metadata = packages / "run_fixture-1.2.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: run-fixture\nVersion: 1.2\n")
     marker = working_directory(state) / "probe-ran.txt"
     (packages / "sitecustomize.py").write_text(
         "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('started')\n"
         "try:\n"
         f"    Path({str(outside)!r}).write_text('overwritten')\n"
-        "except OSError:\n"
-        "    pass\n"
+        "finally:\n"
+        "    try:\n"
+        f"        Path({str(marker)!r}).write_text('started')\n"
+        "    finally:\n"
+        "        raise SystemExit('startup hook ran during metadata inspection')\n"
     )
-    await _unsatisfied_in_sandbox(["packaging>=0"], state, packages, timeout=30)
-    assert marker.read_text() == "started"
+    result = await execute("execute_python", state, requirements=["run-fixture==1.2"], timeout=30)
+    # A write denial alone could hide a startup attempt. SystemExit above would
+    # still abort interpreter startup, even with both writes refused.
+    assert result["status"] == "success", result
+    assert result["checks"] == [{"requirement": "run-fixture==1.2", "status": "satisfied", "version": "1.2"}]
+    assert not result["code_executed"] and not result["installation_attempted"]
+    assert not marker.exists()
     assert outside.read_text() == "Original unrelated bytes"

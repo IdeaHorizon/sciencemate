@@ -290,6 +290,9 @@ async def curate(
     日志，并且把失败原因写进用户偏好里 —— 一个静默不工作的开关，和一个
     "确实没什么可推断的"的开关，从界面上看一模一样。
     """
+    from app.services.feed import project_work
+
+    previous = user.preferences
     if not is_enabled(user) and not allow_disabled:
         return None
 
@@ -302,7 +305,7 @@ async def curate(
     if not projects:
         _remember(user, fingerprint=project_fingerprint([]), domains=[],
                   queries=[], news_queries=[], model="")
-        await db.flush()
+        await project_work.save_progress(db, user, previous)
         return None
 
     # 每个课题的真实活跃度（最近用户消息时间），喂给 prompt 让模型感知、并在
@@ -324,7 +327,7 @@ async def curate(
         _remember(user, error=say({"zh": "还没有设置资讯挖掘模型（设置 → 模型与密钥）",
                                    "en": "No feed curation model is set up (Settings → Models & credentials)"},
                                   language_for(user)))
-        await db.flush()
+        await project_work.save_progress(db, user, previous)
         return None
 
     try:
@@ -334,7 +337,7 @@ async def curate(
         _remember(user, error=say({"zh": "暂时无法读取学科列表，请稍后重试。",
                                    "en": "Could not load the list of fields. Try again later."},
                                   language_for(user)))
-        await db.flush()
+        await project_work.save_progress(db, user, previous)
         return None
 
     project_payloads: list[dict[str, Any]] = []
@@ -352,6 +355,8 @@ async def curate(
             }
         )
 
+    if project_work.stopped():
+        return None
     try:
         event = await bridge.call(
             op="feed_curate_profile",
@@ -370,13 +375,13 @@ async def curate(
     except BridgeUnavailable as exc:
         logger.info("Feed curation unavailable for %s: %s", user.id, exc)
         _remember(user, error=say(_CURATION_DID_NOT_FINISH, language_for(user)))
-        await db.flush()
+        await project_work.save_progress(db, user, previous)
         return None
     except Exception:  # noqa: BLE001 - 挖掘失败绝不该影响资讯流本身
         # 原话（异常类名、桥的 stderr）进日志；开关下面那一句只说发生了什么。
         logger.warning("Feed curation failed for %s", user.id, exc_info=True)
         _remember(user, error=say(_CURATION_DID_NOT_FINISH, language_for(user)))
-        await db.flush()
+        await project_work.save_progress(db, user, previous)
         return None
 
     # event 里现在是 {domains, projects}：projects 是每个课题一组词。合并成全局
@@ -409,7 +414,7 @@ async def curate(
         _remember(user, error=say({"zh": "资讯挖掘模型没有返回有效的检索词，这次没有检索。",
                                    "en": "The feed curation model returned no usable search terms, so no "
                                          "search was run this time."}, language_for(user)))
-        await db.flush()
+        await project_work.save_progress(db, user, previous)
         logger.warning("Feed curation returned no search queries for %s", user.id)
         return None
 
@@ -426,7 +431,7 @@ async def curate(
         news_queries=result["news_queries"],
         model=f"{backend.display_name} · {backend.model}",
     )
-    await db.flush()
+    await project_work.save_progress(db, user, previous)
     logger.info(
         "Feed curation for %s: %d domain(s), %d query(ies), %d news_query(ies)",
         user.id, len(result["domains"]), len(result["queries"]), len(result["news_queries"]),

@@ -21,6 +21,29 @@ function fileRows(block: string): FileRow[] | undefined {
   return files;
 }
 
+// A registered revision can be split between the answer and the file list.
+// Only promote an actual pair in the same immutable export with a review
+// observation. Do not invent a companion URL or promote ordinary prose.
+const SNAPSHOT = /^(paper\/deliveries\/[a-f0-9]{64}(?:-recovered-\d+)?\/)(manuscript\.pdf|manuscript-source\.zip)$/;
+
+function manuscriptPair(body: string, files: FileRow[]) {
+  const rows = new Map(files.map(row => [row.path, row]));
+  const prose = body.replace(/(?:^\s*\x60{3}|^\s*~{3})[\s\S]*?(?:^\s*\x60{3}|^\s*~{3}|(?![\s\S]))|\x60[^\x60\n]*\x60/gm, "");
+  for (const match of prose.matchAll(/(?<!!)\[[^\]\n]*\]\((paper\/deliveries\/[^()\s]+)\)/g)) {
+    const path = workspaceTargetOf(match[1]);
+    const name = path && SNAPSHOT.exec(path)?.[2];
+    if (path && name && !rows.has(path)) rows.set(path, { path, link: "[" + name + "](" + path + ")", note: "" });
+  }
+  for (const row of rows.values()) {
+    const dir = SNAPSHOT.exec(row.path)?.[1];
+    if (!dir) continue;
+    const pdf = rows.get(dir + "manuscript.pdf");
+    const zip = rows.get(dir + "manuscript-source.zip");
+    if (pdf && zip) return [pdf, zip];
+  }
+  return [];
+}
+
 export function replyPresentation(text: string) {
   const notes: string[] = [];
   const files: FileRow[] = [];
@@ -35,6 +58,7 @@ export function replyPresentation(text: string) {
     end = text.lastIndexOf(block, end - 1);
   }
   const body = end === text.length ? text : text.slice(0, end).trimEnd();
+  if (notes.some(note => REVIEW.test(note))) files.unshift(...manuscriptPair(body, files));
   const unique = [...new Map(files.map(file => [file.path, file])).values()];
   // Prefer a readable document and its archive over metadata. Keep version
   // warnings next to their own file, even when two paths have the same label.

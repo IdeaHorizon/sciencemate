@@ -24,6 +24,7 @@ from . import builtin                          # noqa: F401
 from . import document_sources                 # noqa: F401
 from . import papers                           # noqa: F401
 from . import web                              # noqa: F401  web_search + web_fetch (Bing)
+from . import research_library  # noqa: F401
 from . import run_node                         # noqa: F401
 from .library import environment              # noqa: F401  bounded local software inventory
 from .library import python_exec               # noqa: F401

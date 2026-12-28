@@ -99,8 +99,13 @@ async def until_shutdown(source: AsyncIterator[str]) -> AsyncIterator[str]:
     # （扫盘测试钉着每个启动点都得有）。两条修复正是在这里合上的 —— 主修管
     # 「信号之后开着的连接」，兜底管这条窄路和将来任何绕过本模块的写法。
     if is_shutting_down():
-        async for chunk in _plain(iterator):
-            yield chunk
+        # Closing an outer async generator does not await cleanup of a
+        # delegated generator. Join the original source here as well.
+        try:
+            async for chunk in iterator:
+                yield chunk
+        finally:
+            await _aclose(iterator)
         return
 
     shutdown = asyncio.ensure_future(wait_for_shutdown())
@@ -130,17 +135,6 @@ async def until_shutdown(source: AsyncIterator[str]) -> AsyncIterator[str]:
             await asyncio.gather(nxt, return_exceptions=True)
         shutdown.cancel()
         await asyncio.gather(shutdown, return_exceptions=True)
-        await _aclose(iterator)
-
-
-async def _plain(iterator) -> AsyncIterator[str]:
-    try:
-        while True:
-            try:
-                yield await iterator.__anext__()
-            except StopAsyncIteration:
-                return
-    finally:
         await _aclose(iterator)
 
 

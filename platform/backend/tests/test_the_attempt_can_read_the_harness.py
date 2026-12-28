@@ -78,6 +78,25 @@ async def test_the_harness_root_is_frozen_as_readable(db_session, monkeypatch, t
 
 
 @pytest.mark.asyncio
+async def test_grants_track_directory_replacement_but_allow_normal_changes(db_session, monkeypatch, tmp_path):
+    from app.services.harness_contract import sandbox_module
+
+    sandbox = sandbox_module()
+    root = tmp_path / "harness"
+    root.mkdir()
+    monkeypatch.setattr(settings, "harness_root", str(root))
+    payload, _ = await _a_frozen_attempt(db_session, root)
+    original = sandbox.parse_manifest(payload)
+    assert all(mount.get("identity") for mount in payload["mounts"])
+    (root / "new_file").write_bytes(b"normal edit")
+    assert sandbox.parse_manifest(payload).sha256 == original.sha256
+    root.rename(tmp_path / "unmounted")
+    root.mkdir()
+    with pytest.raises(sandbox.SandboxContractError, match="replaced"):
+        sandbox.parse_manifest(payload)
+
+
+@pytest.mark.asyncio
 async def test_only_the_attached_workspace_and_own_runtime_are_writable(db_session, monkeypatch, tmp_path) -> None:
     """给读权限不等于放宽写边界。
 

@@ -86,7 +86,8 @@ def _complete_actual_opinion(ctx):
     notice = after_evidence(ctx)
     if notice or ctx.state.hook_state.get("_loop_terminal"):
         return notice
-    return _finalize_budget_nudge(ctx)
+    from .comparisons import after_calculation
+    return _finalize_budget_nudge(ctx) or after_calculation(ctx)
 
 
 def _observe_unsaved_opinion_response(ctx, response):
@@ -394,6 +395,64 @@ def _finish_review(ctx, result):
         record_task_outcome(ctx.state, "partial", detail="The reviewer ended without submitting an opinion on this manuscript. Any saved observations remain available.", reported_by=owner)
 
 
+def _reviewer_orientation(ctx):
+    """Open a full article at its frozen text. Never log this as a completed check."""
+    state = ctx.state
+    inputs = state.hook_state.get("node_inputs") or {}
+    if ctx.turn != 1 or inputs.get("source_node_type") != "writing" or not inputs.get("artifact_id"):
+        return None
+    key = [inputs["artifact_id"], inputs.get("subject_version")]
+    if state.hook_state.get("_review_reader_subject") == key:
+        return None
+    from nodes.writing.tools.w_argument_context import argument_revision, frozen_review_subject
+
+    try:
+        record, path, raw, _ = frozen_review_subject(state)
+    except (ValueError, OSError):
+        # Do not substitute a live manuscript for an unavailable assignment.
+        return None
+    request = (record.get("metadata") or {}).get("review_request") or {}
+    if request.get("kind") != "full":
+        return None
+
+    from core.secrets import redact
+    from shared.lib.external_content import render_frame
+
+    body = record["content"]
+    revision = argument_revision([(path, body, raw)])
+    window = int(getattr(ctx.harness, "max_context_tokens", 120000) or 120000)
+    page = body[:min(24000, max(1000, window // 5))]
+    more = len(page) < len(body)
+    cursor = (f'Continue with read_argument_context(offset={len(page)}, expected_revision="{revision}"). '
+              if more else "")
+    from .comparisons import opening
+    context, counts = opening(body, window)
+    notice = framework_notice(
+        "Read this frozen manuscript as a peer encountering it for the first time. "
+        + cursor +
+        "What would the reader conclude from the title and abstract? Reconstruct the comparison "
+        "from the method, table headings and original evidence, including which operation came first "
+        "and which direction a difference favors. If these readings diverge, locate the passages and "
+        "explain what inference changes. Do not use the project history to supply a missing premise. "
+        "This view supplies text only. Verify the underlying evidence and page layout separately.\n"
+        + render_frame(redact(page), via="resources", source="assigned manuscript") + context)
+    state.hook_state["_review_comparison_revision"] = revision if counts else None
+    state.hook_state["_review_reader_subject"] = key
+    state.append_transcript("review_reader_context", artifact_id=record["id"], version=record["version"],
+                            revision=revision, source_chars=len(page), total_chars=len(body),
+                            next_offset=len(page) if more else None, **counts)
+    from core.coordinator_update import full_review_started
+    full_review_started(state)
+    return [notice]
+
+
+register_loop_hook(LoopHook(
+    name="reviewer_orientation",
+    description="Open full Writing reviews on the assigned text before project orientation.",
+    on_turn_start=_reviewer_orientation, emits=("review_reader_context",),
+))
+
+
 register_loop_hook(
     LoopHook(
         name="reviewer_critique_lands",
@@ -408,6 +467,7 @@ register_loop_hook(
         on_before_finish=_missing_actual_opinion,
         on_end=_finish_review,
         emits=(
+            "review_calculation_context",
             "review_critique_budget_nudge",
             "review_critique_landed_partial",
         ),

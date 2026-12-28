@@ -5,6 +5,7 @@ running platform database. Run with --noconftest to avoid integration fixtures.
 """
 import asyncio
 import io
+import sqlite3
 import sys
 import zipfile
 from datetime import timedelta
@@ -13,7 +14,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI, Header, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.cnki import router
@@ -1638,6 +1639,239 @@ async def test_exhausted_index_checkpoint_does_not_reopen_or_replay_browser_page
     result=(await client.get('/cnki/jobs/'+created['id'],headers=owner(users[0]))).json()
     assert result['phase']=='metadata'
     assert browser.searches==browser.exports==0
+
+
+@pytest.fixture
+async def sqlite_writer(rig, tmp_path, monkeypatch):
+    """Separate writer with a short lock wait on the test engine only."""
+    monkeypatch.setattr("app.services.cnki_worker.the_data_root", lambda: tmp_path)
+    engine = rig[1].kw["bind"].sync_engine
+    writer = sqlite3.connect(tmp_path / "cnki.db", timeout=0)
+
+    @event.listens_for(engine, "checkout")
+    def short_timeout(connection, *_):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA busy_timeout=100")
+        cursor.close()
+
+    try:
+        yield writer
+    finally:
+        writer.close()
+
+
+class SQLiteBrowser(ManagedBrowser):
+    def lane(self, slot):
+        return self
+
+
+@pytest.fixture
+def release_busy(rig, sqlite_writer):
+    @event.listens_for(rig[1].kw["bind"].sync_engine, "handle_error")
+    def release_after_contention(context):
+        if getattr(context.original_exception, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+            sqlite_writer.rollback()
+
+
+async def test_busy_claim_keeps_inflight_search_and_late_categories(rig, sqlite_writer, caplog):
+    """A busy second claim must not cancel the first tab or strand either request."""
+    from app.services import cnki_worker
+
+    client, sessions, users = rig
+    kinds = ["journal", "thesis", "conference", "book", "other"]
+    ids = []
+    search_id = str(uuid4())
+    for kind in kinds:
+        response = await client.post("/cnki/jobs", headers=owner(users[0]), json={
+            "query": "中文研究", "limit": 200, "document_kind": kind, "search_id": search_id,
+        })
+        ids.append(response.json()["id"])
+
+    # Hold a real SQLite writer until the worker encounters contention.
+    engine = sessions.kw["bind"].sync_engine
+    busy = asyncio.Event()
+    calls = []
+
+    @event.listens_for(engine, "handle_error")
+    def release_after_contention(context):
+        if getattr(context.original_exception, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+            sqlite_writer.rollback()
+            worker.start(*ids[2:])
+            busy.set()
+
+    class Browser(SQLiteBrowser):
+        async def search(self, *args, document_kind, **kwargs):
+            calls.append(document_kind)
+            if document_kind == "journal":
+                sqlite_writer.execute("BEGIN IMMEDIATE")
+                worker.start(ids[1])
+                await busy.wait()
+            return dict(page=1, rows=[], hasNext=False, total=0, emptyConfirmed=True)
+
+    browser = Browser()
+    worker = cnki_worker.Collector(sessions, browser)
+    try:
+        worker.start(ids[0])
+        await asyncio.wait_for(worker.task, 6)
+        assert busy.is_set()
+        assert "step=claim code=SQLITE_BUSY" in caplog.text
+        assert sorted(calls) == sorted(kinds)
+        assert browser.closes == 1
+        for identifier in ids:
+            result = await client.get("/cnki/jobs/" + identifier, headers=owner(users[0]))
+            assert result.json()["state"] == "completed"
+    finally:
+        await worker.stop()
+
+
+async def test_busy_read_before_claim_recovers_without_another_submit(rig, sqlite_writer, release_busy):
+    from app.services import cnki_worker
+
+    client, sessions, users = rig
+    job = await managed_job(client, users[0], limit=1)
+
+    browser = SQLiteBrowser()
+    worker = cnki_worker.Collector(sessions, browser)
+    sqlite_writer.execute("BEGIN EXCLUSIVE")
+    worker.start(job["id"])
+    await asyncio.wait_for(worker.task, 5)
+    view = (await client.get("/cnki/jobs/" + job["id"], headers=owner(users[0]))).json()
+    assert view["state"] == "completed"
+    assert browser.searches == browser.closes == 1
+
+
+async def test_no_write_lock_to_look_for_work_when_only_job_is_running(rig, sqlite_writer):
+    from app.services.cnki_worker import Collector
+
+    client, sessions, users = rig
+    job = await managed_job(client, users[0])
+    worker = Collector(sessions, ManagedBrowser())
+    device, _ = await worker.claim(job_ids={job["id"]})
+    sqlite_writer.execute("BEGIN IMMEDIATE")
+    assert await worker.claim(device.user_id, server_slots=2, job_ids={job["id"]}) is None
+
+
+async def test_busy_saving_search_progress_never_replays_browser(rig, sqlite_writer, release_busy):
+    from app.services.cnki_worker import Collector
+
+    client, sessions, users = rig
+    created = await managed_job(client, users[0], limit=1)
+
+    class Browser(SQLiteBrowser):
+        async def search(self, *args, **kwargs):
+            result = await super().search(*args, **kwargs)
+            sqlite_writer.execute("BEGIN IMMEDIATE")
+            return result
+
+    browser = Browser()
+    worker = Collector(sessions, browser)
+    await drain_managed(worker)
+    status = (await client.get("/cnki/jobs/" + created["id"], headers=owner(users[0]))).json()
+    assert status["state"] == "completed"
+    assert status["count"] == browser.searches == 1
+
+
+@pytest.mark.parametrize("read_only,code,attempts", [(False, "database_busy", 3), (True, "database_error", 1)])
+async def test_stopped_db_request_reports_error_until_explicit_retry(
+    rig, sqlite_writer, monkeypatch, caplog, read_only, code, attempts,
+):
+    from app.services import cnki_worker
+
+    client, sessions, users = rig
+    created = await managed_job(client, users[0], query="private search", limit=1)
+    other = await managed_job(client, users[0], query="untouched")
+    url = "/cnki/jobs/" + created["id"]
+    engine = sessions.kw["bind"].sync_engine
+    if read_only:
+        @event.listens_for(engine, "checkout")
+        def query_only(connection, *_):
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA query_only=ON" if read_only else "PRAGMA query_only=OFF")
+            cursor.close()
+    else:
+        sqlite_writer.execute("BEGIN IMMEDIATE")
+
+    browser = SQLiteBrowser()
+    worker = cnki_worker.Collector(sessions, browser)
+    monkeypatch.setattr(cnki_worker, "cnki_collector", worker)
+    worker.start(created["id"])
+    await asyncio.wait_for(worker.task, 5)
+    assert caplog.text.count("step=claim") == attempts
+    assert "private search" not in caplog.text and "UPDATE users" not in caplog.text
+    assert browser.searches == 0
+    view = (await client.get(url, headers=owner(users[0]), params={"page_size": 200})).json()
+    assert (view["state"], view["error_code"]) == ("error", code)
+    assert "重试知网" in view["detail"]
+    read_only = False
+    sqlite_writer.rollback()
+    assert (await client.get("/cnki/jobs/" + other["id"], headers=owner(users[0]))).json()["state"] == "queued"
+    response = await client.post(url + "/retry", headers=owner(users[0]))
+    assert response.json()["state"] == "queued"
+    await asyncio.wait_for(worker.task, 5)
+    assert (await client.get(url, headers=owner(users[0]))).json()["state"] == "completed"
+    assert browser.searches == 1
+
+
+async def test_busy_after_search_cannot_loop_on_an_unwritable_lease(rig, sqlite_writer, monkeypatch):
+    from app.services import cnki_worker
+
+    client, sessions, users = rig
+    job = await managed_job(client, users[0], limit=1)
+
+    class Browser(SQLiteBrowser):
+        async def search(self, *args, **kwargs):
+            result = await super().search(*args, **kwargs)
+            sqlite_writer.execute("BEGIN IMMEDIATE")
+            return result
+
+    browser = Browser()
+    worker = cnki_worker.Collector(sessions, browser)
+    monkeypatch.setattr(cnki_worker, "cnki_collector", worker)
+    worker.start(job["id"])
+    await asyncio.wait_for(worker.task, 4)
+    view = (await client.get("/cnki/jobs/" + job["id"], headers=owner(users[0]))).json()
+    assert view["state"] == "error" and view["error_code"] == "database_busy"
+    assert browser.searches == 1
+
+
+async def test_empty_poll_does_not_wait_for_writer_or_skip_uncommitted_page(rig, sqlite_writer):
+    from app.schemas.cnki import BatchIn
+    from app.services.cnki_worker import Collector
+
+    client, sessions, users = rig
+    created = await managed_job(client, users[0], limit=1)
+    url = "/cnki/jobs/" + created["id"]
+    worker = Collector(sessions, ManagedBrowser())
+    device, task = await worker.claim()
+    async with sessions.begin() as writing:
+        row = await writing.get(CnkiJob, created["id"])
+        batch = BatchIn(lease=task["lease"], page=1, papers=[paper()], total=1)
+        await service.receive_batch(writing, device, row, batch)
+        first = (await client.get(url, headers=owner(users[0]), params={"page_size": 20})).json()
+        assert first["count"] == 0
+    params = {"page_size": 20, "cursor": first.get("next_cursor", "")}
+    second = (await client.get(url, headers=owner(users[0]), params=params)).json()
+    assert len(second["result"]["papers"]) == 1
+
+
+async def test_busy_claim_keeps_existing_verification_in_same_search(rig, sqlite_writer):
+    from app.services.cnki_worker import Collector
+
+    client, sessions, users = rig
+    pending = await managed_job(client, users[0], query="pending")
+    browser = SQLiteBrowser(challenge=True)
+    worker = Collector(sessions, browser)
+    await worker.process(*(await worker.claim()))
+    later = await managed_job(client, users[0], query="later")
+    sqlite_writer.execute("BEGIN IMMEDIATE")
+    try:
+        worker.start(pending["id"], later["id"])
+        await asyncio.wait_for(worker.task, 4)
+        result = await client.get("/cnki/jobs/" + pending["id"], headers=owner(users[0]))
+        assert result.json()["state"] == "waiting_for_verification"
+        assert browser.closes == 0
+    finally:
+        await worker.stop()
 
 
 async def test_collector_runs_two_lanes_together_and_cleans_up_on_stop(rig,monkeypatch,tmp_path):

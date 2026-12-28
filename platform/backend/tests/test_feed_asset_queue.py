@@ -237,3 +237,40 @@ async def test_ready_project_catalog_repairs_pending_feed_projection(db_session,
     await db_session.flush()
     assert await discovery._subscription_asset_keys(db_session, SimpleNamespace(id='u')) == []
     assert projected.call_args.kwargs['catalog_keys'] == [key]
+
+
+@pytest.mark.asyncio
+async def test_project_only_work_cannot_leak_into_independent_subscription_queue(
+    db_session, monkeypatch, tmp_path,
+):
+    selected = profiles.Profile(
+        user_id="u", projects=(profiles.ProjectSignal("p", "Study", frozenset({"fluid"})),),
+        journals=frozenset({"waterresearch"}),
+    )
+    monkeypatch.setattr(profiles, "build_profile", AsyncMock(return_value=selected))
+    monkeypatch.setattr(literature_projection, "literature_papers_root", lambda: tmp_path)
+    records = []
+    for key, venue in [("10.1/own", "Other Journal"), ("10.1/both", "Water Research")]:
+        extra = {"catalog_key": key, "literature_eligible": True,
+                 "feed_acquisition_routes": ["project_profile"], "profile_user_ids": ["u"],
+                 "literature_preparation": "pending"}
+        db_session.add(FeedItem(canonical_key=key, title="Fluid particle study", kind="paper",
+                                venue=venue, published_at=just_now(), extra=extra))
+        records.append({**extra, "doi": key, "title": "Fluid particle study",
+                        "article_dir": str(tmp_path / key)})
+    literature_catalog.upsert_papers(tmp_path, records)
+    await db_session.flush()
+    keys = await discovery._subscription_asset_keys(db_session, SimpleNamespace(id="u"))
+    assert keys == ["10.1/both"]
+
+
+def test_revoked_figure_batch_drains_only_already_started_work(monkeypatch, tmp_path):
+    records = [{"title": f"Study {i}", "doi": f"10.1/{i}"} for i in range(4)]
+    started = []
+    monkeypatch.setattr(archive_papers, "retry_asset_records", lambda *a, **k: records)
+    monkeypatch.setattr(archive_papers, "archive_index_and_figure",
+                        lambda record, root: started.append(record["doi"]))
+    result = archive_papers.complete_missing_figures(
+        str(tmp_path), concurrency=1, cancelled=lambda: bool(started),
+    )
+    assert started == ["10.1/0"] and result["deferred"] == 3

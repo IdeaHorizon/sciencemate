@@ -17,12 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.project import AUTOMATIC_MODES, Project, ProjectConfig, ProjectMembership
 from app.models.resource import ProjectResource
 from app.models.user import User
-from app.services.user_interface import language_for, said_of
 from app.services.project_repository import (
     ProjectRepositoryError,
     get_project_repository,
     run_in_repository_thread,
 )
+from app.services.user_interface import language_for, said_of
 
 
 def _dump(payload: dict) -> str:
@@ -44,14 +44,22 @@ async def commit_project_record(
     那一行是投影，而投影和事实分叉时不报错（RFC X1）。
     """
     repository = get_project_repository()
-    status = await run_in_repository_thread(
-        repository.initialize_project,
-        project_id=str(project.id),
-        name=project.name,
-        description=project.description,
-        research_domain=project.research_domain,
-        owner_id=project.owner_id,
-    )
+    from app.services.project_locations import ProjectLocationError
+
+    try:
+        status = await run_in_repository_thread(
+            repository.initialize_project,
+            project_id=str(project.id),
+            name=project.name,
+            description=project.description,
+            research_domain=project.research_domain,
+            owner_id=project.owner_id,
+        )
+    except (ProjectLocationError, ProjectRepositoryError) as exc:
+        raise HTTPException(status_code=409, detail=said_of(exc, language_for(user), otherwise={
+            "zh": "项目目录身份无法确认，请先恢复原项目目录。",
+            "en": "The project folder could not be verified. Restore its original location first.",
+        })) from exc
     # initialize_project 可能刚把老仓迁到 Project v2 —— 提交必须落在**真实的**
     # git head 上。从前这里要提醒自己"别用库里那份陈旧投影"；现在没有第二份
     # 投影可用错了。

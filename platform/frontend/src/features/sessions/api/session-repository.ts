@@ -115,7 +115,7 @@ export async function listSessionMessages(
 export async function createProjectSession(projectId: string, title: string, researchWorkspaceId?: string) {
   return requestJson<CanonicalSessionPayload>(
     projectSessionsCollectionPath(projectId),
-    { method: "POST", body: JSON.stringify({ title, researchWorkspaceId }) },
+    { method: "POST", body: JSON.stringify({ title, researchWorkspaceId, automaticWorkspace: true }) },
   );
 }
 
@@ -325,6 +325,8 @@ export type AddedFile = {
   commitSha: string | null;
   /** false = 同名同内容重传，没有产生新提交。 */
   committed: boolean;
+  staged?: boolean;
+  uploadId?: string;
 };
 
 export class MaterialNameConflict extends ApiError {}
@@ -450,7 +452,10 @@ export async function getSessionProjectTree(
 export function getSessionMaterials(projectId: string, sessionId: string, signal: AbortSignal) {
   // Older servers ignore view but still return the same receipt fields from sources.
   const query = new URLSearchParams({ sessionId, path: "sources", view: "materials" });
-  return requestJson<{ entries: { name: string; path: string; sha256?: string; missing?: boolean }[] }>(
+  return requestJson<{ entries: {
+    name: string; path: string; sha256?: string; missing?: boolean;
+    staged?: boolean; uploadId?: string; retryOf?: string;
+  }[] }>(
     `/projects/${encodeURIComponent(projectId)}/repository/tree?${query}`, { signal },
   );
 }

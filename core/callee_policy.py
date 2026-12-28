@@ -137,6 +137,7 @@ def available(state: State) -> list[str]:
     excluded = set(task_constraints.load(state).effective_disallowed_callees())
     return [name for name in list_harnesses()
             if name != state.node_type and name not in excluded
+            and (name != "editor" or state.node_type == "writing")
             and ("*" in allowed or name in allowed)]
 
 

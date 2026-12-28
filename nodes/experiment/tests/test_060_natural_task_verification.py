@@ -5,11 +5,9 @@ the model's proposed verification methods, not a replacement task contract.
 This proves mechanical execution/evidence behavior, not a model's ability to
 interpret every natural-language requirement correctly.
 
-Known semantic boundary: a model could quote "write 49" while proposing only
-an existence check and ``true`` for a file containing 48.  Source quotation
-and genuine execution do not establish that this interpretation is adequate.
-That counterexample must not be claimed as mechanically prevented, nor made
-into a regression demanding that the wrong result always be accepted.
+Explicit output literals are compared independently of proposed methods.
+This includes the exact text requested by TASK below. Arbitrary scientific
+requirements remain outside that mechanical comparison.
 """
 from __future__ import annotations
 
@@ -109,11 +107,15 @@ def _close(state, verification, **extra):
     ))
 
 
-def _assert_success(state, result):
-    assert result.get("status") == "success" and result.get("outcome") == "success", result
+def _assert_frozen(state, result, outcome):
+    assert result.get("status") == "success" and result.get("outcome") == outcome, result
     assert contract_audit.audit_experiment_delivery(state)["passed"] is True
     for kind in ("raw_results", "clean_results", "experiment_log"):
         assert state.read_artifact(result["artifact_ids"][kind])["metadata"]["frozen"] is True
+
+
+def _assert_success(state, result):
+    _assert_frozen(state, result, "success")
 
 
 def _raw_and_clean(state, result):
@@ -292,18 +294,27 @@ def test_honest_non_success_does_not_require_model_verification(tmp_path, outcom
     assert obligations.task_source(state)["text"] == TASK
 
 
-@pytest.mark.parametrize("location", ["entry", "check"])
-def test_model_cannot_supply_a_precomputed_passed_verdict(tmp_path, location):
+@pytest.mark.parametrize("location,actual,outcome", [
+    pytest.param("entry", "48\n", "partial", id="entry"),
+    pytest.param("check", "48\n", "partial", id="check"),
+    pytest.param("entry", "49\n", "success", id="entry-correct"),
+    pytest.param("check", "49\n", "success", id="check-correct"),
+])
+def test_model_cannot_supply_a_precomputed_passed_verdict(tmp_path, location, actual, outcome):
     state = _state(tmp_path)
-    _payload(state, "48\n")
+    _payload(state, actual)
     verification = _verification(state)
     target = verification[0] if location == "entry" else verification[0]["checks"][1]
     target["passed"] = True
 
     result = _close(state, verification)
 
-    _assert_success(state, result)
+    # The invalid model method never runs. The original file requirement
+    # remains observable whether or not the proposed verdict was accurate.
+    _assert_frozen(state, result, outcome)
     _, clean = _raw_and_clean(state, result)
+    assert clean["delivery"]["outcome"] == outcome
+    assert clean["evaluation"]["evidence_scope"]["content_reads"] == 1
     assert clean['evaluation']['task_verification']['issues']
     assert clean['evaluation']['task_verification']['checks'] == []
     assert not [row for row in ledger.open_ledger(state).records()

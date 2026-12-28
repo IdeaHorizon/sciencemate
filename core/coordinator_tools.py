@@ -1,6 +1,6 @@
 """Select coordinator wire schemas from the capabilities granted to this session."""
 
-CORE = {"read_file", "list_files", "run_bash", "run_node", "runtime_control",
+CORE = {"research_library", "read_file", "list_files", "run_bash", "run_node", "runtime_control",
         "request_human_input", "write_file", "edit_file", "discover_tools", "web_search"}
 REMOTE = {"resource", "remote_exec", "remote_file", "remote_job"}
 GROUPS = {
@@ -35,7 +35,7 @@ def _brief_inputs(fields):
             "complete_manuscript": {"type": "boolean", "description": "Writing owns the whole article and revisions."},
             "writing_work": {"type": "object", "properties": {
                 key: fields["writing_work"]["properties"][key]
-                for key in ("final_review_scope", "requested_outputs")
+                for key in ("final_review_scope", "requested_outputs", "editing_mode", "style_samples")
             }, "additionalProperties": True},
             "review_sequence": fields["review_sequence"],
             "revision_items": fields["revision_items"],
@@ -128,8 +128,11 @@ def mounted(schemas, groups, resources):
                 "For ordinary file work, supply workspace.inputs and "
                 "workspace.outputs and use only project-relative filenames in the command. Its current directory "
                 "contains the selected files. Use a fresh directory in $TMPDIR for disposable builds from read-only inputs. "
-                "Publish named outputs on success. Example: run_bash(cmd=\"python clean.py\", workspace={\"inputs\": [\"clean.py\", \"samples.csv\"], \"outputs\": [\"clean.csv\"]}). "
-                "Without workspace the command is a read-only probe. No external network or package acquisition; "
+                "Use workspace.mode=regenerate to recompute, create for new files, edit (default) to keep prior outputs. "
+                "For a saved workspace_revision, select inputs by name and from_revision={id, files} "
+                "(inputs, outputs or previous), with new output paths in create mode. "
+                "Without workspace the command is a read-only probe. No external network authorization. "
+                "Check installed dependencies via execute_python(requirements=[\"torch\"]) in group workspace. "
                 "SSH and downloads require their separately authorized tools."
             )}
         if name in REMOTE and resources:

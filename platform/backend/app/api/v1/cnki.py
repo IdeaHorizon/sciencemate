@@ -64,9 +64,10 @@ async def pair(payload: PairIn, db=Depends(get_db), lang: Language = Depends(lan
 @router.get("/status")
 async def status(include_jobs: bool = True, user=Depends(get_current_user), db=Depends(get_db)):
     from app.services.cnki_browser import availability
+    from app.services.cnki_worker import cnki_collector
     devices = (await db.scalars(select(CnkiDevice).where(CnkiDevice.user_id==user.id, CnkiDevice.claimed_at.is_not(None)))).all()
     jobs = (await db.scalars(select(CnkiJob).where(CnkiJob.user_id==user.id, CnkiJob.recurring.is_(False)).order_by(CnkiJob.created_at.desc()).limit(100))).all() if include_jobs else []
-    return {"collector": availability(), "devices":[service.device_view(d) for d in devices], "jobs":[await service.job_view(db,j) for j in jobs]}
+    return {"collector": availability(), "devices":[service.device_view(d) for d in devices], "jobs":[await cnki_collector.read_job(db,j) for j in jobs]}
 
 
 @router.delete("/devices/{device_id}")
@@ -122,7 +123,8 @@ async def get_job(job_id: str, page_size: int | None = Query(default=None, ge=1,
     job = await db.scalar(select(CnkiJob).where(CnkiJob.id==job_id, CnkiJob.user_id==user.id))
     if not job:
         raise HTTPException(404, say({"zh": "采集任务不存在", "en": "The collection task does not exist."}, lang))
-    return await service.job_view(db,job,papers=True,page_size=page_size,cursor=cursor)
+    from app.services.cnki_worker import cnki_collector
+    return await cnki_collector.read_job(db, job, papers=True, page_size=page_size, cursor=cursor)
 
 
 @router.delete("/jobs/{job_id}")

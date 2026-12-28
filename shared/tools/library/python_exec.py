@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import shutil
+import sys
 
 from uuid import uuid4
 from contextlib import contextmanager
@@ -72,11 +74,13 @@ def _python_binding(dependency_root: Path, interpreter=None, pythonpath=None):
     return interpreter, ({"PYTHONPATH": separator.join(paths)} if paths else {})
 
 
-def _invalid_requirements(requirements):
+def _requirements_error(requirements) -> dict | None:
     from packaging.requirements import InvalidRequirement, Requirement
-    invalid = []
+
+    invalid, extras = [], []
     if not isinstance(requirements, list):
-        return [repr(requirements)[:120]]
+        return {"status": "error", "error": "requirements 需要包名或版本约束列表。",
+                "invalid": [repr(requirements)[:120]]}
     for item in requirements:
         if not isinstance(item, str) or not item.strip() or item.lstrip().startswith("-") or "\x00" in item:
             invalid.append(str(item)[:120])
@@ -88,7 +92,16 @@ def _invalid_requirements(requirements):
             continue
         if parsed.url is not None:
             invalid.append(item[:120])
-    return invalid
+        elif parsed.extras:
+            extras.append(item[:120])
+    if invalid:
+        return {"status": "error", "error": "requirements 只能包含包名/版本约束，不能传 pip 参数、URL 或本地路径",
+                "invalid": invalid}
+    if extras:
+        return {"status": "error", "reason": "unsupported_requirement_extras", "invalid": extras,
+                "error": "当前只检查基础发行包的版本，无法验证 extras。请分别列出基础包和额外依赖，"
+                         "例如将 httpx[http2] 写成 ['httpx', 'h2']。"}
+    return None
 
 
 async def _probe_python_environment(
@@ -102,46 +115,45 @@ async def _probe_python_environment(
     that every requested package is missing.
     """
 
+    # Ask the selected interpreter for metadata. Run-local paths participate in
+    # the lookup, never in startup imports (e.g. a project's sitecustomize.py).
     probe = (
-        "import json,sys\n"
+        "import json,os,sys\n"
         "from importlib.metadata import distributions\n"
-        "from packaging.requirements import Requirement, InvalidRequirement\n"
+        "from importlib.util import find_spec\n"
+        "from packaging.requirements import Requirement\n"
         "from packaging.utils import canonicalize_name\n"
         "have={}\n"
-        "for d in distributions():\n"
+        "paths=[p for p in os.environ.get('PYTHONPATH','').split(os.pathsep) if p]\n"
+        "for d in distributions(path=paths+sys.path):\n"
         "    n=(d.metadata or {}).get('Name'); v=getattr(d,'version',None)\n"
         "    if n and v: have.setdefault(canonicalize_name(n), v)\n"
-        "miss=[]; observed=[]\n"
+        "miss=[]; observed=[]; checks=[]\n"
         f"for item in {requirements!r}:\n"
-        "    try: r=Requirement(item)\n"
-        "    except InvalidRequirement: miss.append(item); continue\n"
-        "    if r.marker is not None and not r.marker.evaluate(): continue\n"
+        "    r=Requirement(item)\n"
+        "    if r.marker is not None and not r.marker.evaluate():\n"
+        "        checks.append({'requirement':item, 'status':'not_applicable'}); continue\n"
         "    got=have.get(canonicalize_name(r.name))\n"
-        "    if got is None or not r.specifier.contains(got, prereleases=True):\n"
-        "        miss.append(item)\n"
+        "    status='missing' if got is None else ('satisfied' if r.specifier.contains(got, prereleases=True) else 'version_mismatch')\n"
+        "    if status!='satisfied': miss.append(item)\n"
+        "    checks.append({'requirement':item, 'status':status, 'version':got})\n"
         "    observed.append({'name': canonicalize_name(r.name), 'version': got})\n"
-        "print(json.dumps({'missing': miss, 'observed_distributions': observed,\n"
+        "exe=os.stat(sys.executable)\n"
+        "print(json.dumps({'missing': miss, 'observed_distributions': observed, 'checks': checks,\n"
+        "                  'interpreter_identity': [exe.st_dev,exe.st_ino,exe.st_size,exe.st_mtime_ns],\n"
+        "                  'pip_discoverable': find_spec('pip') is not None,\n"
         "                  'interpreter': sys.executable, 'python_version': sys.version.split()[0]}))\n"
     )
     try:
-        from core.project_workspace import working_directory
-        from core.sandbox import limits_for_profile, model_tool_wall
+        from core.sandbox import limits_for_profile, readonly_overrides_for
 
-        workspace = working_directory(state)
-        workspace.mkdir(parents=True, exist_ok=True)
-        wall = model_tool_wall(state)
-        scope = _trusted_scope.get()
-        writable, readonly = (
-            (scope["writable"], scope["readonly"])
-            if scope is not None and scope["run_id"] == state.run_id and not wall.ephemeral
-            else (wall.writable_roots, wall.readonly_roots)
-        )
+        root = Path(state.root).resolve()
         interpreter, environment = _python_binding(dependency_root, interpreter, pythonpath)
         status, rc, out_b, err_b = await spawn_and_wait(
-            interpreter, "-c", probe, state=state,
+            interpreter, "-IBc", probe, state=state,
             timeout=min(timeout, 60),
-            cwd=str(workspace), writable_roots=writable, readonly_roots=readonly,
-            sandbox_ephemeral=wall.ephemeral,
+            cwd=str(root), writable_roots=[], readonly_roots=[*readonly_overrides_for(state), root],
+            sandbox_ephemeral=True, network_access=False,
             sandbox_limits=limits_for_profile(None, walltime_seconds=min(timeout, 60)),
             sandbox_environment=environment or None,
         )
@@ -164,26 +176,78 @@ async def _probe_python_environment(
                 "probe_error": f"{type(exc).__name__}: {exc}"[:1200]}
 
 
-async def _unsatisfied_in_sandbox(
-    requirements: list[str], state: State, dependency_root: Path, *, timeout: int
-) -> list[str]:
-    """Compatibility reader; ordinary execution consumes the precise probe."""
-    probe = await _probe_python_environment(requirements, state, dependency_root, timeout=timeout)
-    return probe["missing"] if probe["status"] == "success" else list(requirements)
+def _installation_denial(state: State, missing: list[str]) -> dict | None:
+    """The installer downloads wheels. The payload's network policy is separate."""
+    from core.runtime_capabilities import EXTERNAL_DOWNLOAD_CAPABILITY, has_runtime_capability
+    from core.sandbox import shell_is_read_only
+    from core.side_effect_contract import promised_read_only
+
+    probe_only = shell_is_read_only(state)
+    read_only = probe_only or promised_read_only(state) is not None
+    if not read_only and has_runtime_capability(state, EXTERNAL_DOWNLOAD_CAPABILITY):
+        return None
+    return {
+        "status": "error", "reason": "dependency_install_not_authorized",
+        "error": ("只读任务不能安装缺失的依赖。" if read_only else
+                  "当前任务约束禁止外部检索或下载，不能下载缺失的依赖。"),
+        "missing": missing, "installation_attempted": False, "code_executed": False,
+        "read_only_shell": read_only,
+        **({"write_boundary": "none" if probe_only else "scratch"} if read_only else {}),
+    }
+
+
+def _pip_failure(stderr: str, phase: str) -> tuple[str, str]:
+    # Pip can end a series of connection failures with "no matching
+    # distribution". A failed index lookup cannot establish availability.
+    detail = stderr.lower()
+    if phase == "download":
+        if any(marker in detail for marker in ("timed out", "connecttimeout", "readtimeout",
+                                               "connection timeout", "timeouterror")):
+            return "dependency_connection_timeout", "连接或读取软件包索引、下载文件时超时"
+        if any(marker in detail for marker in ("could not fetch url", "retrying (retry",
+                                               "connectionerror", "failed to establish a new connection",
+                                               "nameresolutionerror", "certificate_verify_failed")):
+            return "dependency_connection_failed", "访问软件包索引或下载文件失败，包是否可用仍未确认"
+    if ("resolutionimpossible" in detail or "requires a different python" in detail
+            or "require a different python version" in detail
+            or re.search(r"\(from versions:\s*\d", detail)):
+        return "dependency_version_mismatch", "可见版本与依赖约束或 Python 版本不兼容"
+    if "no matching distribution found" in detail or "(from versions: none)" in detail:
+        return "dependency_no_matching_distribution", "当前来源未找到适用的预编译包"
+    return "dependency_install_failed", "依赖准备失败，原因尚未确认"
 
 
 async def _install_requirements(requirements: list[str], state: State, target: Path,
                                 *, interpreter=None, constraints=None) -> dict | None:
     """Install run-local dependencies without ever mutating the trusted image."""
-    invalid = _invalid_requirements(requirements)
-    if invalid:
-        return {"status": "error", "error": "requirements 只能包含包名/版本约束，不能传 pip 参数、URL 或本地路径",
-                "invalid": [str(item)[:120] for item in invalid]}
+    if invalid := _requirements_error(requirements):
+        return invalid
 
+    denial = _installation_denial(state, requirements)
+    if denial:
+        return denial
     target.mkdir(parents=True, exist_ok=True)
+    directory = _directory_identity(target)
     interpreter, _ = _python_binding(target, interpreter)
+    from core.execution_target import current
     from core.sandbox import SandboxLimits
 
+    # Isolate both Python startup and pip configuration. Pip still honors an
+    # explicit PIP_CONFIG_FILE under --isolated, including in the offline phase.
+    target_spec = current()
+    execution_target = target_spec.spec
+    installer_env = {"PIP_CONFIG_FILE": "/dev/null" if target_spec.kind == "wsl" else os.devnull}
+    if sys.platform.startswith("linux") or target_spec.kind == "wsl":
+        # Even offline, pip builds a User-Agent via distro. Landlock lets it
+        # stat /etc/debian_version but denies open(). Use the already readable
+        # vendor os-release directory for pip only, without granting /etc.
+        installer_env["UNIXCONFDIR"] = "/usr/lib"
+    pip = (interpreter, "-I", "-m", "pip")
+    installer = {
+        "sandbox_home": "own", "sandbox_private_cache": True,
+        "sandbox_restricted_reads": True,
+        "sandbox_environment": installer_env,
+    }
     install_limits = SandboxLimits(
         memory_bytes=2 * 1024**3,
         cpus=2,
@@ -193,12 +257,11 @@ async def _install_requirements(requirements: list[str], state: State, target: P
         output_bytes=4 * 1024**2,
     )
     # Keep the transient wheelhouse inside the run's already-frozen mount.
-    # The networked downloader still sees only this empty directory; the
-    # subsequent offline install can read it without widening the Attempt.
     from shared.lib.private_files import mkdir_private
     wheelhouse = target.parent.resolve() / f"harness-wheelhouse-{uuid4().hex}"
     mkdir_private(wheelhouse, exist_ok=False)
     status = "spawn_failed"
+    phase = "download"
     try:
         constraint_args = []
         if constraints:
@@ -213,11 +276,9 @@ async def _install_requirements(requirements: list[str], state: State, target: P
             constraint_file = wheelhouse / "declared-constraints.txt"
             constraint_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
             constraint_args = ["--constraint", _runtime_path(constraint_file)]
-        # The only networked sandbox sees an empty wheelhouse.  It cannot read
-        # project/run data, so a compromised package index has nothing to
-        # exfiltrate.  Only binary wheels are accepted; no source build hooks.
+        # Only the wheel download requests network access. No source build hooks.
         status, rc, _, stderr_b = await spawn_and_wait(
-            interpreter, "-m", "pip", "download", "--quiet", "--no-cache-dir",
+            *pip, "download", "--isolated", "--quiet", "--no-cache-dir",
             "--index-url", "https://pypi.org/simple", "--only-binary=:all:",
             "--dest", _runtime_path(wheelhouse), *constraint_args, *requirements,
             state=state,
@@ -226,12 +287,19 @@ async def _install_requirements(requirements: list[str], state: State, target: P
             writable_roots=[wheelhouse],
             readonly_roots=[],
             sandbox_limits=install_limits,
-            network_access=True,
+            network_access=True, **installer,
         )
         stderr = stderr_b.decode("utf-8", errors="replace")
         if status == "done" and rc == 0:
+            phase = "install"
+            if (current().spec != execution_target or not _check_dependency_root(target)
+                    or _directory_identity(target) != directory):
+                return _environment_changed()
+            # An interrupted pip upgrade may leave the old versions in METADATA
+            # alongside partially replaced modules. Invalidate before writing.
+            _environment_receipt(state).unlink(missing_ok=True)
             status, rc, _, stderr_b = await spawn_and_wait(
-                interpreter, "-m", "pip", "install", "--quiet", "--upgrade",
+                *pip, "install", "--isolated", "--quiet", "--upgrade",
                 "--no-index", "--find-links", _runtime_path(wheelhouse),
                 "--target", _runtime_path(target), *constraint_args, *requirements,
                 state=state,
@@ -239,8 +307,9 @@ async def _install_requirements(requirements: list[str], state: State, target: P
                 cwd=str(target),
                 writable_roots=[target],
                 readonly_roots=[wheelhouse],
+                sandbox_read_grants=[wheelhouse],
                 sandbox_limits=install_limits,
-                network_access=False,
+                network_access=False, **installer,
             )
             stderr = stderr_b.decode("utf-8", errors="replace")
     finally:
@@ -251,7 +320,9 @@ async def _install_requirements(requirements: list[str], state: State, target: P
                 "installer_error": stderr[-1500:], "missing": requirements,
                 "staging_path": str(wheelhouse)}
     if status == "timeout":
-        return {"status": "error", "error": "依赖安装超过 5 分钟", "missing": requirements}
+        return {"status": "error", "error": "依赖准备阶段超过 5 分钟", "missing": requirements,
+                "reason": "dependency_process_timeout", "installer_stage": phase,
+                "installer_error": stderr[-1200:]}
     if status == "cancelled":
         return {"status": "cancelled", "error": "依赖环境准备已取消", "missing": requirements}
     if status == "spawn_failed":
@@ -259,17 +330,85 @@ async def _install_requirements(requirements: list[str], state: State, target: P
                 "missing": requirements}
     if rc == 0:
         return None
+    reason, detail = _pip_failure(stderr, phase)
     return {
         "status": "error",
-        "error": f"装不上这些依赖：{', '.join(requirements)}。",
+        "reason": reason, "installer_stage": phase,
+        "error": f"{', '.join(requirements)}：{detail}。",
         "missing": requirements,
         "installer_error": stderr[-1200:],
     }
 
 
+def _dependency_root(state: State) -> Path:
+    return Path(state.root).resolve() / ".harness" / "python-packages"
+
+
+def _check_dependency_root(root: Path) -> bool:
+    # A path-list separator would also expose an unrelated directory to Python.
+    from core.execution_target import current
+    separator = ":" if current().kind == "wsl" else os.pathsep
+    return (root.resolve(strict=False) == root and (not root.exists() or root.is_dir())
+            and separator not in _runtime_path(root))
+
+
+def _directory_identity(root: Path) -> list[int] | None:
+    if not root.is_dir():
+        return None
+    stat = root.stat()
+    return [stat.st_dev, stat.st_ino]
+
+
+def _environment_changed() -> dict:
+    return {"status": "error", "reason": "python_environment_changed",
+            "error": "本次运行的 Python 环境已变化或记录无效。请用 execute_python 重新准备所需依赖。"}
+
+
+def _environment_receipt(state: State) -> Path:
+    # Outside the package installer's sole writable directory.
+    return Path(state.root) / "python_environment.json"
+
+
+async def managed_python_environment(state: State, *, timeout: int) -> dict:
+    """Recheck a run-owned receipt without granting installation or executing its paths."""
+    from core.execution_target import current
+    from shared.lib.json_file import read_object
+
+    path = _environment_receipt(state)
+    changed = dict(_environment_changed(), installation_attempted=False, code_executed=False)
+    try:
+        if path.is_symlink():
+            return changed
+        if not path.exists():
+            return {"status": "success"}
+        saved = read_object(path)
+        root = _dependency_root(state)
+        if (saved.get("run_id") != state.run_id or saved.get("execution_target") != current().spec
+                or saved.get("dependency_root") != str(root) or not _check_dependency_root(root)
+                or not saved.get("requirements") or _requirements_error(saved["requirements"])):
+            return changed
+        # Never pass executable paths, additional search paths or installer
+        # arguments from a receipt back to the OS.
+        interpreter, _ = _python_binding(root)
+        if interpreter != saved.get("launcher"):
+            return changed
+        checked = await prepare_python_environment(state, saved["requirements"], timeout=timeout,
+                                                   check_only=True)
+        if checked["status"] != "success":
+            return {**checked, "installation_attempted": False, "code_executed": False}
+        verified = checked["environment"]
+        if (checked["missing"] or {**verified, "status": "installed"} != saved
+                or path.is_symlink() or read_object(path) != saved):
+            return {**changed, "checks": checked["checks"]}
+        return {"status": "success", "environment": verified}
+    except (OSError, ValueError):
+        return changed
+
+
 async def prepare_python_environment(
     state: State, requirements: list[str] | None = None, *, timeout: int = 300,
     interpreter: str | None = None, pythonpath: str | None = None,
+    check_only: bool = False,
 ) -> dict:
     """Runtime-owned environment preparation reused by ordinary Python adapters.
 
@@ -278,58 +417,103 @@ async def prepare_python_environment(
     The optional interpreter/path arguments belong to trusted adapters, which
     must use this same binding for their subsequent execution.
     """
+    from core.execution_target import current
+    from core.sandbox import shell_is_read_only
+    from core.side_effect_contract import promised_read_only
+
     requested = [] if requirements is None else requirements
-    dependency_root = Path(state.root) / ".harness" / "python-packages"
+    dependency_root = _dependency_root(state)
     environment = {"status": "unavailable", "dependency_root": str(dependency_root),
+                   "run_id": state.run_id, "execution_target": current().spec,
                    "requirements": requested,
                    "verification": "declared_distribution_versions" if requested else "not_requested",
                    "runtime_ref_kind": "binding_and_declared_distributions" if requested else "binding_only"}
-    invalid = _invalid_requirements(requested)
-    if invalid:
-        return {"status": "error", "error": "requirements 只能包含包名/版本约束，不能传 pip 参数、URL 或本地路径",
-                "invalid": invalid, "environment": environment}
-    if dependency_root.resolve(strict=False) != Path(state.root).resolve() / ".harness" / "python-packages":
+    if invalid := _requirements_error(requested):
+        return {**invalid, "environment": environment, "installation_attempted": False,
+                "code_executed": False}
+    if not _check_dependency_root(dependency_root):
         return {"status": "error", "reason": "dependency_root_unavailable",
                 "error": "The run-local dependency directory redirects outside its runtime allocation.",
                 "environment": environment}
+    ordinary = interpreter is None and pythonpath is None
     interpreter, execution_env = _python_binding(dependency_root, interpreter, pythonpath)
-    probe = {"status": "success", "missing": [], "observed_distributions": []}
+    directory = _directory_identity(dependency_root)
+    probe = {"status": "success", "missing": [], "observed_distributions": [], "checks": []}
     if requested:
         probe = await _probe_python_environment(requested, state, dependency_root, timeout=timeout,
                                                 interpreter=interpreter, pythonpath=pythonpath)
     if probe["status"] != "success":
         return {**probe, "environment": environment}
+    if (current().spec != environment["execution_target"] or not _check_dependency_root(dependency_root)
+            or _directory_identity(dependency_root) != directory):
+        return {**_environment_changed(), "environment": environment}
     missing = probe["missing"]
-    if missing:
-        from core.sandbox import model_tool_wall
-        if model_tool_wall(state).ephemeral:
-            return {"status": "error", "error": "只读探查不能安装缺失的依赖；已满足的依赖可直接使用。",
-                    "reason": "dependency_install_not_authorized", "missing": missing,
-                    "read_only_shell": True, "write_boundary": "none", "code_executed": False,
+    denial = _installation_denial(state, missing) if missing or check_only else None
+    if missing and not check_only:
+        if denial:
+            return {**denial,
                     "environment": {**environment, "observed_distributions": probe["observed_distributions"]}}
         try:
             failure = await _install_requirements(missing, state, dependency_root,
                                                    interpreter=interpreter, constraints=requested)
         except Exception as exc:
-            failure = {"status": "error", "error": "Run-local Python dependency installation failed",
+            failure = {"status": "error", "reason": "dependency_install_failed",
+                       "error": "Run-local Python dependency installation failed",
                        "installer_error": f"{type(exc).__name__}: {exc}"[:1200], "missing": missing}
         if failure is not None:
             return {**failure, "environment": {**environment, "observed_distributions": probe["observed_distributions"]}}
+        if current().spec != environment["execution_target"] or not _check_dependency_root(dependency_root):
+            return {**_environment_changed(), "environment": environment}
+        directory = _directory_identity(dependency_root)
+        previous = probe
         probe = await _probe_python_environment(requested, state, dependency_root, timeout=timeout,
                                                 interpreter=interpreter, pythonpath=pythonpath)
         if probe["status"] != "success":
             return {**probe, "environment": environment}
+        if (current().spec != environment["execution_target"] or not _check_dependency_root(dependency_root)
+                or _directory_identity(dependency_root) != directory
+                or any(previous.get(k) != probe.get(k) for k in ("interpreter", "interpreter_identity"))):
+            return {**_environment_changed(), "environment": environment}
         if probe["missing"]:
-            return {"status": "error", "error": "依赖安装结束后，实际执行环境仍不满足声明的版本。",
+            checks = probe.get("checks", [])
+            mismatch = any(item["status"] == "version_mismatch" for item in checks)
+            return {"status": "error", "error": "依赖安装后，实际执行环境仍不满足声明。",
+                    "reason": "dependency_version_mismatch" if mismatch else "dependency_missing_after_install",
+                    "installer_stage": "verification", "checks": checks,
                     "missing": probe["missing"], "environment": {**environment,
                     "observed_distributions": probe["observed_distributions"]}}
         interpreter, execution_env = _python_binding(dependency_root, interpreter, pythonpath)
-    environment.update({"status": "installed", "interpreter": probe.get("interpreter", interpreter),
+    environment.update({"launcher": interpreter, "interpreter": probe.get("interpreter", interpreter),
+                        "interpreter_identity": probe.get("interpreter_identity"),
+                        "dependency_root_identity": directory,
                         "python_version": probe.get("python_version"),
                         "pythonpath": execution_env.get("PYTHONPATH", ""),
                         "observed_distributions": probe["observed_distributions"]})
     environment["runtime_ref"] = "python:" + hashlib.sha256(json.dumps(
-        environment, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        {k: v for k, v in environment.items() if k != "status"},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if check_only:
+        pip = probe.get("pip_discoverable")
+        if denial:
+            guidance = denial["error"]
+        elif pip is False:
+            guidance = "策略允许准备依赖，但此解释器未发现安装器 pip。"
+        else:
+            guidance = "缺项可在执行代码时按策略尝试准备。"
+        return {
+            "status": "success",
+            "read_only_shell": bool(denial and denial["read_only_shell"]),
+            **({"write_boundary": denial["write_boundary"]} if denial and "write_boundary" in denial else {}),
+            "install_allowed_by_policy": denial is None, "pip_discoverable": pip,
+            "missing": missing, "checks": probe["checks"],
+            "environment": {**environment, "status": "missing" if missing else "satisfied"},
+            "note": "仅检查当前解释器的发行包版本，未验证导入或安装可行性。" + guidance,
+        }
+    environment["status"] = "installed"
+    if (requested and ordinary and not shell_is_read_only(state)
+            and promised_read_only(state) is None):
+        from shared.lib.json_file import write_object
+        write_object(_environment_receipt(state), environment)
     return {"status": "success", "interpreter": interpreter,
             "sandbox_environment": execution_env, "environment": environment}
 
@@ -381,15 +565,13 @@ def _with_matplotlib_font_preamble(code: str) -> str:
     return prepend(code, preamble)
 
 
-import re as _re
-
 # matplotlib 缺字形时打的两种话：
 #   "Glyph 20013 (\N{CJK UNIFIED IDEOGRAPH-4E2D}) missing from font(s) DejaVu Sans."
 #   "findfont: Font family 'X' not found."
-_MISSING_GLYPH_RE = _re.compile(
-    r"Glyph\s+\d+\b[^\n]*missing from (?:current )?font", _re.IGNORECASE)
-_FINDFONT_FALLBACK_RE = _re.compile(
-    r"findfont:[^\n]*(?:not found|Falling back)", _re.IGNORECASE)
+_MISSING_GLYPH_RE = re.compile(
+    r"Glyph\s+\d+\b[^\n]*missing from (?:current )?font", re.IGNORECASE)
+_FINDFONT_FALLBACK_RE = re.compile(
+    r"findfont:[^\n]*(?:not found|Falling back)", re.IGNORECASE)
 
 
 def _missing_glyph_summary(output: str) -> str | None:
@@ -420,18 +602,23 @@ def _missing_glyph_summary(output: str) -> str | None:
 
 async def _execute_python(
     state: State,
-    code: str,
+    code: str | None = None,
     timeout: int = 300,
     cwd: str | None = None,
     requirements: list[str] | None = None,
     **internal: Any,
 ) -> dict:
     resource_profile = internal.pop("resource_profile", None)
-    # code 非空这一处**保留在函数体**而不搬进 schema：本函数被
-    # nodes/experiment/tools/safe_bash._safe_execute_python 直调转发模型给的
-    # code（不经 execute_python 的 parameters_schema），共享检查只能留在这里一份。
-    if not code or not code.strip():
-        return {"status": "error", "error": "code 不能为空"}
+    # No mode switch: an unrecognised request to inspect must never run a payload.
+    has_check_flag = "inspect_only" in internal or "check_only" in internal
+    if code is None and requirements and cwd is None and not has_check_flag:
+        from core.execution_target import current
+        checked = await prepare_python_environment(state, requirements, timeout=timeout, check_only=True)
+        return {**checked, "execution_target": current().spec,
+                "code_executed": False, "installation_attempted": False}
+    if has_check_flag or not isinstance(code, str) or not code.strip():
+        return {"status": "error", "code_executed": False,
+                "error": "请提供非空 code 执行，或仅传 requirements 检查依赖并省略 code、cwd 和检查开关。"}
 
     # The ordinary executor already owns a mandatory OS execution boundary.
     # Code syntax does not request extra authority. Resource/remote actions
@@ -475,8 +662,12 @@ async def _execute_python(
         if scope is not None and scope["run_id"] == state.run_id and not wall.ephemeral
         else (wall.writable_roots, wall.readonly_roots)
     )
+    from core.sandbox import research_read_grants
+
+    grants = research_read_grants(state)
     status, rc, out_b, err_b = await spawn_and_wait(
         prepared["interpreter"], "-c", code_to_run, state=state, timeout=timeout,
+        sandbox_read_grants=list(grants), sandbox_private_cache=bool(grants),
         cwd=str(workspace), writable_roots=_writable, readonly_roots=_readonly,
         sandbox_ephemeral=wall.ephemeral,
         sandbox_environment=prepared["sandbox_environment"] or None,
@@ -577,8 +768,8 @@ register_tool(
     ToolDefinition(
         name="execute_python",
         description=(
-            "在强制 OS 沙盒里执行 Python 代码字符串；默认无网络，只能写本节点"
-            "工作区和 scratch，运行控制记录只读，并强制资源与时间上限。"
+            "在操作系统沙盒里执行 Python 代码。普通代码未获外网授权，"
+            "写入限于获准的工作区和临时路径。实际网络和资源限制见当前后端报告。"
             "SSH 连接请用 `resource(action='connect')`，远程命令用 `remote_exec` / "
             "`remote_job`；本工具的 socket 受限不能证明服务器不可达。"
             "默认 cwd 为节点工作目录，timeout=300s。"
@@ -586,8 +777,9 @@ register_tool(
             "不会继承上一条命令的 cwd、环境变量或后台进程。"
             "可选择初始 resource_profile，接近资源上限时框架自动扩容到冻结天花板；"
             "资源失败后不会盲目重跑可能已有部分写入的代码。"
-            "可传 requirements=['numpy', 'pandas']；实际环境已满足时直接复用，"
-            "缺项才准备 run-local 依赖；返回 installed/unavailable 与精确错误。"
+            "只传 requirements=['numpy', 'pandas']、省略 code 即只读检查当前解释器的包版本和安装权限，"
+            "不执行用户代码、不联网、不安装。缺包不代表不能安装。"
+            "同时传 code 和 requirements 时，已有依赖直接复用，缺项才按权限尝试准备 run-local 依赖。"
             "返回 stdout / stderr 的尾部 + returncode。"
             "适合：数值计算、画图（用 matplotlib 存到 workspace）、解析数据。"
         ),
@@ -609,10 +801,10 @@ register_tool(
                 "requirements": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "可选：实际环境需满足的包名/版本约束；已有依赖直接复用，缺项自动准备 run-local 环境。",
+                    "description": "包名/版本约束。请逐项列出额外依赖，不支持 extras 语法。省略 code 时仅离线检查，提供 code 时缺项按权限尝试安装。",
                 },
             },
-            "required": ["code"],
+            "required": [],
         },
         # P6-b（2026-08-08）：raw python 对 postprocess 放行 —— 它就是出图
         # renderer（模型写 matplotlib 是训练分布内能力）。防伪造靠铸造权而非

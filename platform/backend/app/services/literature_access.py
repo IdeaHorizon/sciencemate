@@ -117,7 +117,8 @@ class LiteratureAccess:
                 ))
                 if job is None:
                     raise PermissionError("source_job_not_found")
-                return await cnki.job_view(db, job, papers=True)
+                from app.services.cnki_worker import cnki_collector
+                return await cnki_collector.read_job(db, job, papers=True)
             query = str(payload.get("query") or "").strip()
             if not query or len(query) > 2000:
                 raise ValueError("invalid_query")

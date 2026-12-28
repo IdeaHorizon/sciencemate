@@ -71,6 +71,7 @@ def _recording_executor(observed: dict, result: dict | None = None):
         execution_route_binding=None,
         execution_params=None,
         input_observation=None,
+        prepared_cd=None,
     ):
         observed.update(
             cmd=cmd,

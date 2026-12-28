@@ -468,13 +468,13 @@ async def interrupt_run(
     """Interrupt one exact execution. The worker owns its terminal result."""
     from app.services.harness_sessions import HarnessSessionError
     from app.services.sessions import get_session, require_drive_access
-    from app.services.turn_stop import request_stop
+    from app.services.turn_stop import active_after_cancellation, request_stop
 
     run = await db.scalar(select(Run).where(Run.tenant_id == tenant_id, Run.id == run_id))
     if not run or not await _session_authorized(db, tenant_id=tenant_id,
                                                session_id=run.session_id, user=user):
         return _error(404, "not_found", "Run not found.")
-    if run.status not in {status.value for status in CANCELLABLE_RUN_STATUSES}:
+    if run.status not in CANCELLABLE_RUN_STATUSES and not active_after_cancellation(run):
         return {"runId": run.id, "status": run.status}
     project, session = await get_session(db, user, run.project_id, run.session_id)
     await require_drive_access(db, user=user, project=project, session_id=run.session_id)

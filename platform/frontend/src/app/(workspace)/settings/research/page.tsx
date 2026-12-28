@@ -13,7 +13,7 @@ import {
 } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { Button, Empty, Skeleton } from "@/shared/ui";
-import { pushError, pushSuccess } from "@/stores/notification";
+import { pushError } from "@/stores/notification";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { PersonalInstructionsEditor } from "@/features/instructions";
 import { useT, type Phrase } from "@/shared/i18n";
@@ -23,7 +23,6 @@ const EMPTY_SETTINGS: SaveResearchSettingsRequest = {
   citation_style: "author_year",
   evidence_standard: "balanced",
   memory_enabled: true,
-  background_curation: false,
   instructions: [],
 };
 
@@ -41,7 +40,6 @@ function editableSettings(settings: SaveResearchSettingsRequest): SaveResearchSe
     citation_style: settings.citation_style,
     evidence_standard: settings.evidence_standard,
     memory_enabled: settings.memory_enabled,
-    background_curation: settings.background_curation ?? false,
     instructions: settings.instructions.map((instruction) => ({ ...instruction })),
   };
 }
@@ -176,19 +174,6 @@ export default function ResearchSettingsPage() {
             {user && (
               <PersonalInstructionsEditor />
             )}
-
-            <section className="settings-section">
-              <label className="research-instruction-activation">
-                <span>
-                  <strong>{t({ zh: "后台整理项目知识库", en: "Curate project knowledge in the background" })}</strong>
-                  <small>{t({
-                    zh: "下次发送消息时生效，适用于所有项目。调度器可按需让 Curator 在后台索引已登记的证据和分歧线索。结果只写入来源项目，不改研究结论。",
-                    en: "Applies across projects starting with your next message. Curator can index selected evidence and possible disagreements in the source project while research continues. Conclusions stay unchanged.",
-                  })}</small>
-                </span>
-                <input type="checkbox" checked={current.background_curation ?? false} onChange={(event) => setDraft({ ...current, background_curation: event.target.checked })} />
-              </label>
-            </section>
 
             <section className="settings-section">
               <div className="settings-section-heading">

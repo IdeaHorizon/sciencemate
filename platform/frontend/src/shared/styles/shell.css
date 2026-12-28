@@ -17,8 +17,10 @@
  * 声明一直没生效。这里把界补上。
  */
 .app-shell {
+  --sidebar-width: 252px;
   display: grid;
-  grid-template-columns: 252px minmax(0, 1fr);
+  position: relative;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
   background: var(--color-bg);
@@ -459,10 +461,29 @@
 .project-tree-search { width: calc(100% - 12px); margin: 0 6px 10px; padding: 6px 10px; border: 1px solid var(--color-hairline); border-radius: 8px; background: var(--color-surface-card); color: var(--color-fg); font-size: 12.5px; outline: none; }
 .project-tree-search:focus { border-color: var(--color-border-strong); }
 .project-tree-archived-label { display: block; margin: 12px 9px 4px; color: var(--color-fg-subtle); font-size: 11px; }
+.workspace-sidebar-divider {
+  position: absolute;
+  left: calc(var(--sidebar-width) - 4px);
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.workspace-sidebar-divider:is(:hover, :focus-visible, :active)::after {
+  content: "";
+  position: absolute;
+  inset: 0 3px;
+  background: var(--color-fg-subtle);
+}
+.app-shell:has(.workspace-sidebar-divider:active) { user-select: none; }
 .workspace-sidebar-toggle, .workspace-sidebar-scrim { display: none; }
 @media (hover: none) { .project-tree-actions, .project-tree .project-tree-session-menu { opacity: 1; } }
 @media (max-width: 800px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
+  .workspace-sidebar-divider { display: none; }
   .app-sidebar { position: fixed; z-index: 81; inset: 0 auto 0 0; width: 260px; transform: translateX(-100%); padding: 54px 12px 12px; transition: transform 160ms ease; }
   .app-sidebar.is-open { transform: translateX(0); }
   .app-sidebar .app-brand { justify-content: flex-start; }

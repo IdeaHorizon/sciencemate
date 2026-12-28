@@ -30,6 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.project_workspace import checked_output_path
+
 try:
     from .run_contract import sha256_file
     from .path_roles import experiment_output_dir
@@ -218,7 +220,8 @@ def _q(path: str | Path) -> str:
 
 def _safe_slug(path: str | Path) -> str:
     p = str(Path(path).expanduser())
-    return p.strip("/").replace("/", "__").replace(" ", "_")[:180] or "root"
+    slug = p.strip("/").replace("/", "__").replace("\\", "__").replace(":", "_").replace(" ", "_")
+    return slug[:180] if slug not in {"", ".", ".."} else "root"
 
 
 def _clean_path_token(token: str) -> str:
@@ -625,8 +628,8 @@ def _copy_or_reference(src: Path, dest_dir: Path, label: str,
             "copied": False,
         }
         if size <= max_bytes:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dst = dest_dir / _safe_slug(src)
+            checked_output_path(dest_dir).mkdir(parents=True, exist_ok=True)
+            dst = checked_output_path(dest_dir / _safe_slug(src))
             shutil.copy2(src, dst)
             rec["copied"] = True
             rec["bundle_path"] = str(dst)
@@ -678,7 +681,7 @@ def _read_min_run_evidence(state: Any) -> list[dict[str, Any]]:
 
 
 def _git_source_state(repo: str, dest: Path) -> dict[str, Any]:
-    dest.mkdir(parents=True, exist_ok=True)
+    checked_output_path(dest).mkdir(parents=True, exist_ok=True)
     status_porcelain = _git(repo, "status", "--porcelain", timeout=30)
     untracked = _git(repo, "ls-files", "--others", "--exclude-standard", timeout=30)
     info = {
@@ -699,11 +702,11 @@ def _git_source_state(repo: str, dest: Path) -> dict[str, Any]:
     }
     for name, args in files.items():
         try:
-            (dest / name).write_text(_git(repo, *args, timeout=30), encoding="utf-8")
+            checked_output_path(dest / name).write_text(_git(repo, *args, timeout=30), encoding="utf-8")
         except Exception:
             pass
     try:
-        (dest / "untracked_files.txt").write_text(untracked, encoding="utf-8")
+        checked_output_path(dest / "untracked_files.txt").write_text(untracked, encoding="utf-8")
     except Exception:
         pass
 
@@ -719,7 +722,7 @@ def _git_source_state(repo: str, dest: Path) -> dict[str, Any]:
             submodules.append({"path": str(sp), "status": parts[0], "present": False})
             continue
         sdest = dest / "submodules" / _safe_slug(rel)
-        sdest.mkdir(parents=True, exist_ok=True)
+        checked_output_path(sdest).mkdir(parents=True, exist_ok=True)
         sporcelain = _git(sp, "status", "--porcelain", timeout=30)
         suntracked = _git(sp, "ls-files", "--others", "--exclude-standard", timeout=30)
         sinfo = {
@@ -741,14 +744,14 @@ def _git_source_state(repo: str, dest: Path) -> dict[str, Any]:
             "remote.txt": ("remote", "-v"),
         }.items():
             try:
-                (sdest / name).write_text(_git(sp, *args, timeout=30), encoding="utf-8")
+                checked_output_path(sdest / name).write_text(_git(sp, *args, timeout=30), encoding="utf-8")
             except Exception:
                 pass
-        (sdest / "git_info.json").write_text(json.dumps(sinfo, ensure_ascii=False, indent=2),
+        checked_output_path(sdest / "git_info.json").write_text(json.dumps(sinfo, ensure_ascii=False, indent=2),
                                              encoding="utf-8")
         submodules.append(sinfo)
     info["submodules"] = submodules
-    (dest / "git_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2),
+    checked_output_path(dest / "git_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2),
                                         encoding="utf-8")
     return info
 
@@ -1559,7 +1562,7 @@ def _write_rerun_script(path: Path, source_paths: list[str], commands: list[dict
         if n >= 80:
             lines.append("# ... truncated; see commands.jsonl for the full command stream")
             break
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    checked_output_path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
     try:
         path.chmod(0o755)
     except Exception:
@@ -1614,7 +1617,7 @@ def create_repro_bundle(state: Any, snap: dict[str, Any], result_info: dict,
     if not root:
         return None
     run_id = getattr(state, "run_id", root.name)
-    repro_dir = experiment_output_dir(state, "repro", create=True)
+    repro_dir = experiment_output_dir(state, "repro", create=True).resolve()
 
     min_evidence = _read_min_run_evidence(state)
     min_success = any(bool(e.get("milestone")) for e in min_evidence)
@@ -1639,20 +1642,20 @@ def create_repro_bundle(state: Any, snap: dict[str, Any], result_info: dict,
     ]
 
     # Core records.
-    (repro_dir / "commands.jsonl").write_text(
+    checked_output_path(repro_dir / "commands.jsonl").write_text(
         "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in commands),
         encoding="utf-8",
     )
-    (repro_dir / "min_run_evidence.jsonl").write_text(
+    checked_output_path(repro_dir / "min_run_evidence.jsonl").write_text(
         "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in min_evidence),
         encoding="utf-8",
     )
-    (repro_dir / "environment_snapshot.json").write_text(
+    checked_output_path(repro_dir / "environment_snapshot.json").write_text(
         json.dumps(snap, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     if experiment_log_path and Path(experiment_log_path).exists():
-        shutil.copy2(experiment_log_path, repro_dir / Path(experiment_log_path).name)
+        shutil.copy2(experiment_log_path, checked_output_path(repro_dir / Path(experiment_log_path).name))
     try:
         # 复现包是**自包含的导出**：把本 run 的记录（正文 + 账本上的事实）写成一份
         # JSON 放进去。研究记录本身是原生文件 + 账本（core/ledger），这里只是抄件。
@@ -1664,7 +1667,7 @@ def create_repro_bundle(state: Any, snap: dict[str, Any], result_info: dict,
                 continue
             blob = json.dumps({"id": entry["id"], **rec}, ensure_ascii=False, indent=2)
             if len(blob.encode("utf-8")) <= _REPRO_MAX_COPY_BYTES:
-                (art_dst / f"{entry['id']}.json").write_text(blob, encoding="utf-8")
+                checked_output_path(art_dst / f"{entry['id']}.json").write_text(blob, encoding="utf-8")
     except Exception:
         pass
 
@@ -1799,10 +1802,10 @@ def create_repro_bundle(state: Any, snap: dict[str, Any], result_info: dict,
     env_dir.mkdir(exist_ok=True)
     conda_explicit = _run("conda list --explicit 2>/dev/null", timeout=60)
     if conda_explicit:
-        (env_dir / "conda-list-explicit.txt").write_text(conda_explicit, encoding="utf-8")
+        checked_output_path(env_dir / "conda-list-explicit.txt").write_text(conda_explicit, encoding="utf-8")
     conda_export = _run("conda env export --no-builds 2>/dev/null", timeout=60)
     if conda_export:
-        (env_dir / "conda-env-no-builds.yml").write_text(conda_export, encoding="utf-8")
+        checked_output_path(env_dir / "conda-env-no-builds.yml").write_text(conda_export, encoding="utf-8")
 
     _write_rerun_script(repro_dir / "rerun.sh", source_paths, commands)
     primary_runtime_config = next(
@@ -1835,7 +1838,7 @@ def create_repro_bundle(state: Any, snap: dict[str, Any], result_info: dict,
         "result_info": result_info,
     }
     manifest_path = repro_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    checked_output_path(manifest_path).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest["manifest_sha256"] = sha256_file(manifest_path)
 
     try:

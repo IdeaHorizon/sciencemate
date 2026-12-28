@@ -26,10 +26,7 @@ test("personal research settings explain scope, audience, and activation time", 
   assert.match(page, /只对之后新建的会话生效/);
   assert.match(page, /已有会话不变/);
   assert.match(page, /启用分场景指令/);
-  assert.match(page, /后台整理项目知识库/);
-  assert.match(page, /下次发送消息时生效/);
-  assert.match(page, /background_curation: settings\.background_curation \?\? false/);
-  assert.match(page, /background_curation: event\.target\.checked/);
+  assert.doesNotMatch(page, /后台整理项目知识库|background_curation/);
   assert.match(page, /关闭后，新会话不再使用下面的指令/);
   assert.match(page, /memory_enabled: settings\.memory_enabled/);
   assert.match(page, /memory_enabled: event\.target\.checked/);
@@ -44,6 +41,22 @@ test("personal research settings explain scope, audience, and activation time", 
   // 那两层早就没有文件、没有写入口 —— 不许回来。
   assert.doesNotMatch(page, /zh: "机构"|zh: "研究组"|zh: "[^"]*由管理员维护/);
   assert.match(page, /zh: "项目", en: "Project"/);
+});
+
+test("knowledge base settings are searchable in both settings views and save separately", () => {
+  const page = source("../../../app/(workspace)/settings/knowledge/page.tsx");
+  const shell = source("../components/SettingsShell.tsx");
+  const modal = source("../components/SettingsModal.tsx");
+  assert.match(shell, /href: "\/settings\/knowledge".*知识库.*curator/);
+  assert.match(modal, /id: "knowledge".*知识库.*curator/);
+  assert.match(modal, /case "knowledge":\s+return <KnowledgeSettingsPage/);
+  assert.match(page, /后台整理项目知识库/);
+  assert.match(page, /下次发送消息时生效/);
+  assert.match(page, /本机和各台远程服务器分别保存/);
+  assert.match(page, /qk\.backgroundCuration\(useProjectId\(\)\)/);
+  assert.match(page, /api\.getResearchSettings\(\)\)\.background_curation/);
+  assert.match(page, /api\.setBackgroundCuration/);
+  assert.doesNotMatch(page, /saveResearchSettings/);
 });
 
 test("settings center has one searchable shell and dedicated personal, research, and governance routes", () => {

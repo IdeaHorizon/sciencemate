@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from core.tool_registry import ToolDefinition, register_tool
-from .w_common import (paper_dir, read_json, worktree_root, write_json,
+from .w_common import (paper_dir, render_dir, read_json, worktree_root, write_json,
                        checked_write_path, ensure_directory)
 
 _DESCRIPTOR = "manuscript_project.json"
@@ -260,7 +260,7 @@ def review_source_freshness(state: Any, manifest: dict) -> list[str]:
 def _stored_dependencies(state: Any) -> dict:
     # This is a derived recorder observation, not the selected project or its
     # source. Preserve a bad old file and inspect the conservative actual tree.
-    path = paper_dir(state) / _DEPENDENCIES
+    path = render_dir(state) / _DEPENDENCIES
     try:
         stored = read_json(path)
     except (OSError, ValueError, TypeError) as exc:
@@ -353,7 +353,7 @@ def capture_compilation_inputs(state: Any, compile_result: dict, before_snapshot
               "lookup_basenames": observed.get("lookup_basenames") or [],
               "generated_paths": observed.get("generated_paths") or [],
               "limitations": observed.get("limitations") or ["Compiler recorder unavailable; conservative source-tree observation"]}
-    write_json(state, paper_dir(state) / _DEPENDENCIES, stored)
+    write_json(state, render_dir(state) / _DEPENDENCIES, stored)
     manifest = compilation_manifest(state)
     return {"source_manifest": manifest, "source_revision": manifest["revision"],
             "compilation_input_errors": errors, "manuscript_project": project_spec(state)}

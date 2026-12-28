@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -210,6 +210,7 @@ class AppRunBinding:
     sandbox_manifest: dict | None = None
     sandbox_manifest_hash: str = ""
     research_deadline: dict | None = None
+    research_context: dict | None = None
 
     @property
     def identity(self) -> tuple[str, str, str, str]:
@@ -893,6 +894,7 @@ async def reattach_session(
     session.legacy_approval_worker = row.get("supports_review_pending") is not True
     session.legacy_research_worker = row.get("supports_continuous_research") is not True
     session.supports_science_goal = row.get("supports_science_goal") is True
+    session.supports_mount_identity = row.get("supports_mount_identity") is True
     activity = read_worker_activity(project_id, session_id)
     if activity is None:
         # 老 worker（不写活动文件）：退回 status 探针。它跑轮中答不上来，
@@ -926,13 +928,14 @@ async def reattach_session(
 
 
 async def _replay_worker_events(
-    db: AsyncSession, *, run: Run, owner_user_id: str, terminal_result: dict | None = None,
+    db: AsyncSession, *, run: Run, owner_user_id: str, request_id: str,
+    terminal_result: dict | None = None,
 ) -> None:
     """把这条 run 在"后端不在"那段时间里产生的持久事实补进库（P0-3）。
 
-    补齐是**幂等**的（水位现算），所以这里不需要判断"到底断了多久" ——
-    该补的自然会补，不该补的自然被挡住。
+    只补本次 RPC。会话日志还包含其他 run 未入库的记录，不能靠去重判归属。
     """
+    from app.services.attempts import latest_attempt_no
     from app.services.execution_ingest import (
         DecisionAuthoritySnapshot,
         ExecutionIngestService,
@@ -953,6 +956,7 @@ async def _replay_worker_events(
         project_id=run.project_id,
         session_id=run.session_id,
         run_id=run.id,
+        attempt_no=await latest_attempt_no(db, run.id) or 1,
         actor_user_id=owner_user_id,
         decision_authority=DecisionAuthoritySnapshot(
             authority_type="initiating_user",
@@ -967,12 +971,15 @@ async def _replay_worker_events(
         service=ExecutionIngestService(),
         context=context,
         events_path=events_path,
+        request_id=request_id,
+        run_created_at=run.created_at,
     )
     if report.worth_logging:
         logger.warning(
-            "Replayed worker events for run %s: %d ingested, %d already known, "
+            "Replayed worker events for run %s: %d ingested, %d already known, %d skipped, "
             "%d malformed line(s), %d failed",
-            run.id, report.ingested, report.already_known, report.malformed, report.failed,
+            run.id, report.ingested, report.already_known, report.skipped,
+            report.malformed, report.failed,
         )
     if report.failed:
         # A matching worker result is independent proof of cancellation.
@@ -1006,7 +1013,12 @@ def terminal_result_on_disk(run: Run) -> tuple[dict | None, str]:
 
 def terminal_event_on_disk(run: Run, *, request_id: str = "") -> dict | None:
     """Only a known RPC may claim an error, which could belong to a control call."""
-    from app.services.session_event_log import read_events, registry_row
+    from app.services.session_event_log import (
+        emitted_since,
+        names_another_run,
+        registry_row,
+        reverse_control_events,
+    )
 
     lock_path = _session_lock_path(run.project_id, run.session_id)
     if lock_path is None:
@@ -1014,38 +1026,23 @@ def terminal_event_on_disk(run: Run, *, request_id: str = "") -> dict | None:
     events_path = str(registry_row(lock_path).get("events_path") or "").strip()
     if not events_path or not Path(events_path).is_file():
         return None
-    last: dict | None = None
-    offset = 0
-    while True:
-        batch = read_events(Path(events_path), offset=offset)
-        if batch.truncated:
-            offset = 0
-            last = None
+    for _, record in reverse_control_events(Path(events_path)):
+        rpc = record.get("request_id")
+        if request_id and rpc != request_id:
             continue
-        if not batch.events:
-            break
-        offset = batch.offset
-        for record in batch.events:
-            if request_id and record.get("request_id") != request_id:
+        kind = record.get("type")
+        if kind == "started" and request_id:
+            # The matching RPC is still open. Its terminal must follow its start.
+            return None
+        if kind == "result" and isinstance(record.get("data"), dict):
+            if names_another_run(rpc, run.id):
                 continue
-            if record.get("type") == "result" and isinstance(record.get("data"), dict):
-                last = record
-            elif request_id and record.get("type") == "error":
-                last = record
-    if last is None:
-        return None
-    created = run.created_at
-    if created is not None and created.tzinfo is None:
-        created = created.replace(tzinfo=UTC)
-    try:
-        emitted_at = datetime.fromisoformat(str(last.get("at") or ""))
-    except ValueError:
-        return None
-    if emitted_at.tzinfo is None:
-        emitted_at = emitted_at.replace(tzinfo=UTC)
-    if created is not None and emitted_at < created:
-        return None
-    return _materialize_event_blobs(last)
+        elif not (request_id and kind == "error"):
+            continue
+        if not emitted_since(record.get("at"), run.created_at):
+            return None
+        return _materialize_event_blobs(record)
+    return None
 
 
 def _materialize_event_blobs(value: Any) -> Any:
@@ -1095,6 +1092,7 @@ async def _probe_worker_status(session: _ProjectHarnessSession) -> dict | None:
         session.legacy_approval_worker = status.get("supports_review_pending") is not True
         session.legacy_research_worker = status.get("supports_continuous_research") is not True
         session.supports_science_goal = status.get("supports_science_goal") is True
+        session.supports_mount_identity = status.get("supports_mount_identity") is True
         return status
     except (HarnessSessionError, OSError, asyncio.IncompleteReadError):
         return None
@@ -1365,6 +1363,9 @@ class _ProjectHarnessSession:
         #: 只走 `_pending` 那条路，不进摄取。
         self._conversation_sink: tuple[ProtocolCallback, ProtocolCallback] | None = None
         self._conversation_request_id: str = ""
+        self._journal_cursor: dict | None = None
+        self.recording_since: float | None = None
+        self.pending_write_since: float | None = None
         #: 接回来时 worker 正在跑的那次 RPC 的 request_id（activity.turn_id）。
         #: 空 = 接回时它闲着。非空 = 有一轮在飞而**本进程没有发起它**：它的事件
         #: 与终止 result 会从 socket 送来，得有人按这个 id 接（`rejoin`）。
@@ -1390,6 +1391,7 @@ class _ProjectHarnessSession:
         self.legacy_approval_worker = False
         self.legacy_research_worker = False
         self.supports_science_goal = False
+        self.supports_mount_identity = False
         self.science_goal: dict | None = None
         #: 模型命令在哪里跑（`project_configs.execution_target`），随每条请求送到 worker。
         self.execution_target: str = "local"
@@ -1562,6 +1564,22 @@ class _ProjectHarnessSession:
         if self._reader is None or self._reader.done():
             self._reader = asyncio.create_task(self._read_forever())
 
+    @contextmanager
+    def _recording_activity(self):
+        if self.recording_since is not None:
+            yield
+            return
+        self.recording_since = time.monotonic()
+        warning = asyncio.get_running_loop().call_later(
+            10, logger.warning, "Worker history still syncing after 10s (session=%s request=%s)",
+            self.session_id, self._conversation_request_id,
+        )
+        try:
+            yield
+        finally:
+            warning.cancel()
+            self.recording_since = None
+
     async def _observe_conversation_event(self, event: dict) -> None:
         sink = self._conversation_sink
         if sink is None:
@@ -1569,7 +1587,11 @@ class _ProjectHarnessSession:
         on_progress, on_protocol_event = sink
         request_id = str(self._conversation_request_id or event.get("request_id") or "")
         try:
-            await on_protocol_event(event)
+            if event.get("type") == "transcript":
+                with self._recording_activity():
+                    await on_protocol_event(event)
+            else:
+                await on_protocol_event(event)
             await self._emit_progress(event, on_progress)
         except Exception as exc:
             # The worker still owns the result. Preserve the first recording
@@ -1610,6 +1632,10 @@ class _ProjectHarnessSession:
                         self.binding.run_id, event["experiment_notice_until"]
                     )
                 if self._conversation_sink is not None and request_id not in self._management_ids():
+                    # A previous RPC may drain after the next reader registers. Never
+                    # send its transcript to the new run's writer, even transiently.
+                    if request_id and request_id != self._conversation_request_id:
+                        continue
                     if event.get("type") == "token_delta":
                         await self._observe_conversation_event(event)
                     else:
@@ -1704,12 +1730,23 @@ class _ProjectHarnessSession:
                 "sandbox_attempt_id": self.binding.sandbox_attempt_id,
                 "sandbox_manifest": self.binding.sandbox_manifest,
                 "sandbox_manifest_hash": self.binding.sandbox_manifest_hash,
+                **({"research_context": self.binding.research_context} if self.binding.research_context else {}),
                 **({"research_deadline": self.binding.research_deadline} if self.binding.research_deadline else {}),
             }
 
         async with self._awaiting(
             request_id, on_progress, on_protocol_event, conversation=conversation
         ) as queue:
+            if conversation and getattr(self, "spawn_token", ""):
+                # A newly dispatched RPC cannot own any bytes already on disk.
+                from app.services.session_event_log import journal_cursor, registry_row
+
+                lock = _session_lock_path(self.project_id, self.session_id)
+                row = registry_row(lock) if lock else {}
+                if row.get("spawn_token") == self.spawn_token and row.get("events_path"):
+                    path = Path(row["events_path"])
+                    with suppress(OSError):
+                        self._journal_cursor = journal_cursor(path, request_id, path.stat().st_size)
             try:
                 await self.channel.send_line(json.dumps(payload, ensure_ascii=False) + "\n")
             except ConnectionError as exc:
@@ -1748,6 +1785,7 @@ class _ProjectHarnessSession:
         self._pending[request_id] = queue
         if conversation:
             self._conversation_request_id = request_id
+            self._journal_cursor = None
             self._conversation_sink = (on_progress, on_protocol_event)
         self._ensure_reader()
         try:
@@ -1932,8 +1970,10 @@ class _ProjectHarnessSession:
         # Do not chase an actively growing journal indefinitely.
         journal = Path(path)
         end = (await asyncio.to_thread(journal.stat)).st_size
-        if offset > end:
-            offset = 0
+        if not offset or offset > end:
+            from app.services.session_event_log import resume_offset
+
+            offset = resume_offset(journal, request_id, self._journal_cursor)
         while offset < end:
             batch = await asyncio.to_thread(read_events, journal, offset=offset)
             if batch.offset <= offset:
@@ -1961,11 +2001,20 @@ class _ProjectHarnessSession:
     async def _replay_conversation(
         self, queue: asyncio.Queue, path: Path, *, terminal_only: bool = False,
     ) -> None:
-        from app.services.session_event_log import read_events
+        from app.services.session_event_log import (
+            EVENT_BATCH_BYTES,
+            journal_cursor,
+            read_events,
+            resume_offset,
+        )
 
-        offset = 0
-        while True:
-            batch = await asyncio.to_thread(read_events, path, offset=offset)
+        request = self._conversation_request_id
+        offset = resume_offset(path, request, self._journal_cursor)
+        end = path.stat().st_size
+        while offset < end:
+            batch = await asyncio.to_thread(
+                read_events, path, offset=offset, max_bytes=min(end - offset, EVENT_BATCH_BYTES),
+            )
             if batch.offset <= offset:
                 break
             offset = batch.offset
@@ -1980,6 +2029,59 @@ class _ProjectHarnessSession:
                     # Replay source records through the existing idempotent
                     # writer. Do not duplicate live token/progress callbacks.
                     await self._observe_conversation_event(event)
+
+            if request not in self._ingest_errors:
+                self._journal_cursor = journal_cursor(path, request, offset)
+
+    async def _catch_up(self, queue: asyncio.Queue, replay: Callable[[], Awaitable[dict | None]]):
+        """Let newly dispatched children report while older files catch up.
+
+        A child that starts at byte zero carries its own identity and adapter
+        state. Keep the root, continuations, EOF and settlement in FIFO order
+        behind the gap. Only this coroutine touches the live fact writer.
+        """
+        from app.services.execution_ingest import child_run_identity
+
+        children: set[str] = set()
+        buffered = []
+        recovery = asyncio.create_task(replay())
+        receive = None
+        try:
+            while not recovery.done():
+                receive = asyncio.create_task(queue.get())
+                await asyncio.wait((receive, recovery), return_when=asyncio.FIRST_COMPLETED)
+                if not receive.done():
+                    await self._cancel(receive)
+                    break
+                event = receive.result()
+                if event is self._EOF or event.get("type") in {"result", "error"}:
+                    buffered.append(event)
+                    break
+                if event.get("type") == "progress":
+                    await self._observe_conversation_event(event)
+                    continue
+                if (event.get("type") == "transcript"
+                        and event.get("request_id") == self._conversation_request_id):
+                    path = event.get("transcript_path")
+                    raw = event.get("event")
+                    if (isinstance(path, str) and path and event.get("byte_start") == 0
+                            and isinstance(raw, dict) and child_run_identity(raw)):
+                        children.add(path)
+                    if isinstance(path, str) and path in children:
+                        await self._observe_conversation_event(event)
+                        continue
+                buffered.append(event)
+            result = await recovery
+            # Rebuild the queue synchronously, before the reader can append.
+            if buffered:
+                while not queue.empty():
+                    buffered.append(queue.get_nowait())
+                for event in buffered:
+                    queue.put_nowait(event)
+            return result
+        finally:
+            await self._cancel(receive)
+            await self._cancel(recovery)
 
     async def rejoin(
         self,
@@ -2015,7 +2117,10 @@ class _ProjectHarnessSession:
         async with self._awaiting(
             request_id, on_progress, on_protocol_event, conversation=True
         ) as queue:
-            recovered = await before_wait() if before_wait is not None else None
+            recovered = None
+            if before_wait is not None:
+                with self._recording_activity():
+                    recovered = await self._catch_up(queue, before_wait)
             if recovered is not None:
                 queue.put_nowait(recovered)
             terminal = await self._await_terminal(queue, terminal_types={"result"}, timeout_seconds=None)
@@ -2070,6 +2175,7 @@ class _ProjectHarnessSession:
             self.legacy_approval_worker = ready.get("supports_review_pending") is not True
             self.legacy_research_worker = ready.get("supports_continuous_research") is not True
             self.supports_science_goal = ready.get("supports_science_goal") is True
+            self.supports_mount_identity = ready.get("supports_mount_identity") is True
             if int(ready.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
                 await self._kill()
                 raise HarnessSessionError(
@@ -2686,6 +2792,7 @@ class HarnessSessionManager:
         platform_context_snapshot: dict | None,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
+        require_mount_identity: bool = False,
     ) -> _ProjectHarnessSession:
         key = self._key(project_id, session_id)
         reasoning_backend(role_bindings)  # 缺主模型立刻报，别拖到 spawn
@@ -2704,10 +2811,21 @@ class HarnessSessionManager:
                 self._sessions.pop(key, None)
                 existing = None
             if existing:
+                # Older protocol-v2 workers cannot hash identity-bearing mounts.
+                # Finish their own operation, then recycle them before a new turn.
+                upgrade = require_mount_identity and not getattr(
+                    existing, "supports_mount_identity", False
+                )
+                if upgrade and existing.paused:
+                    raise HarnessSessionError("The project is waiting for an answer",
+                                              code="pause_pending")
                 decision = worker_context_decision(
                     same_context=existing.platform_context_hash == platform_context_hash,
-                    runtime_compatible=getattr(existing, "model_binding_scope", "worker") == "request",
-                    conversation_in_flight=self._occupied(existing, project_id, session_id),
+                    runtime_compatible=not upgrade and (
+                        getattr(existing, "model_binding_scope", "worker") == "request"
+                    ),
+                    conversation_in_flight=bool(getattr(existing, "inflight_request_id", ""))
+                    or self._occupied(existing, project_id, session_id),
                 )
                 if decision == "respawn":
                     # 停靠中的 pause 随旧进程退场：立刻把那条 run 标成可恢复，
@@ -3066,10 +3184,20 @@ class HarnessSessionManager:
             sorted(set(getattr(autonomy, "authorized_risk_classes", ()) or ()))
         )
         active: dict[str, bool] = {}
-        binding_updates: list[tuple[_ProjectHarnessSession, RunAttempt]] = []
+        binding_updates: list[tuple[_ProjectHarnessSession, AppRunBinding, RunAttempt]] = []
         from app.services.harness_contract import sandbox_module
 
         sandbox = sandbox_module()
+        invalid = {}
+
+        def checked(attempt, binding):
+            manifest = sandbox.parse_manifest(attempt.sandbox_manifest)
+            if (manifest.sha256 != attempt.sandbox_manifest_hash
+                    or manifest.attempt_id != str(attempt.id)
+                    or manifest.run_id != binding.run_id
+                    or attempt.project_id != project_id or attempt.session_id != binding.session_id):
+                raise sandbox.SandboxContractError("Inconsistent worker capability")
+            return manifest
 
         # Authorization is part of the frozen capability. Active/paused work
         # gets a new authoritative Attempt row before the sync RPC; idle
@@ -3078,17 +3206,25 @@ class HarnessSessionManager:
         for session in list(self._sessions.values()):
             if session.project_id != project_id or not session.alive:
                 continue
-            is_active = session.paused or self.is_occupied(
-                session.project_id, session.session_id
+            is_active = (
+                session.paused or bool(getattr(session, "inflight_request_id", ""))
+                or self.is_occupied(session.project_id, session.session_id)
             )
             active[session.session_id] = is_active
             binding = session.binding
             if not is_active or binding is None or not binding.sandbox_attempt_id:
                 continue
             current = await db.get(RunAttempt, binding.sandbox_attempt_id)
-            if current is None or not isinstance(current.sandbox_manifest, dict):
+            if (current is None or not isinstance(current.sandbox_manifest, dict)
+                    or session.session_id != binding.session_id
+                    or current.sandbox_manifest_hash != binding.sandbox_manifest_hash):
+                invalid[session.session_id] = binding
                 continue
-            parsed = sandbox.parse_manifest(current.sandbox_manifest)
+            try:
+                parsed = checked(current, binding)
+            except (ValueError, TypeError):
+                invalid[session.session_id] = binding
+                continue
             if parsed.authorized_risk_classes == authorized:
                 continue
             latest = await db.scalar(
@@ -3103,11 +3239,17 @@ class HarnessSessionManager:
             )
             if latest is None:
                 continue
-            if not isinstance(latest.sandbox_manifest, dict):
+            try:
+                # An old answer path may have left a newer, empty lease.
+                source = checked(latest, binding) if latest.sandbox_manifest else parsed
+            except (ValueError, TypeError):
+                invalid[session.session_id] = binding
                 continue
-            source = sandbox.parse_manifest(latest.sandbox_manifest)
+            if source.mounts != parsed.mounts or source.mount_ids != parsed.mount_ids:
+                invalid[session.session_id] = binding
+                continue
             if source.authorized_risk_classes == authorized:
-                binding_updates.append((session, latest))
+                binding_updates.append((session, binding, latest))
                 continue
             replacement = RunAttempt(
                 tenant_id=latest.tenant_id,
@@ -3126,6 +3268,7 @@ class HarnessSessionManager:
                 run_id=source.run_id,
                 mounts=source.mounts,
                 resource_writes=source.resource_writes,
+                mount_ids=source.mount_ids,
                 image_id=source.image_id,
                 ceiling=source.ceiling,
                 network_mode=source.network_mode,
@@ -3143,14 +3286,14 @@ class HarnessSessionManager:
             replacement.lease_until = now + timedelta(
                 seconds=_liveness.ACTIVITY_LEASE_SECONDS
             )
-            latest.status = AttemptStatus.RELEASED
-            latest.exit_reason = "sandbox_authorization_changed"
-            latest.ended_at = now
-            binding_updates.append((session, replacement))
+            for superseded in (current, latest):
+                superseded.status = AttemptStatus.RELEASED
+                superseded.exit_reason = "sandbox_authorization_changed"
+                superseded.ended_at = now
+            binding_updates.append((session, binding, replacement))
         await db.commit()
-        for session, replacement in binding_updates:
-            binding = session.binding
-            if binding is None:
+        for session, binding, replacement in binding_updates:
+            if session.binding is not binding:
                 continue
             session.binding = replace(
                 binding,
@@ -3163,6 +3306,16 @@ class HarnessSessionManager:
         # 漏掉全部会话（而"没推成"和"没有活会话"长得一模一样）。
         for session in list(self._sessions.values()):
             if session.project_id != project_id or not session.alive:
+                continue
+            if session.session_id in invalid:
+                # A missing drive must never keep other sessions from receiving
+                # revocations. Stop only the affected run, without rebinding it.
+                logger.warning("Invalid frozen mounts for session %s", session.session_id)
+                session.supports_review_pending = False
+                if session.binding is invalid[session.session_id]:
+                    with suppress(HarnessSessionError, OSError, TimeoutError):
+                        await session.deliver(kind="stop", text="sandbox_mount_changed",
+                                              run_id=session.binding.run_id)
                 continue
             session._authorize(autonomy)
             try:
@@ -3245,6 +3398,7 @@ class HarnessSessionManager:
         science_goal: dict | None = None,
         sandbox_attempt: RunAttempt | None = None,
         research_deadline: dict | None = None,
+        research_context: dict | None = None,
         system_continuation: bool = False,
         cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
@@ -3252,7 +3406,12 @@ class HarnessSessionManager:
         # 因为它们来自**同一次**配置读取。拆成两个参数就会出现"模式开着、
         # 授权范围丢了"这种半开状态，而两边都不报错。
         continue_turns = bool(getattr(autonomy, "unattended", False))
+        manifest = sandbox_attempt.sandbox_manifest if sandbox_attempt else None
+        require_identity = bool(manifest and any(
+            "identity" in mount for mount in manifest.get("mounts", ())
+        ))
         session = await self._get_or_create(
+            require_mount_identity=require_identity,
             user=user,
             project_id=project_id,
             session_id=session_id,
@@ -3261,6 +3420,11 @@ class HarnessSessionManager:
             on_progress=on_progress,
             on_protocol_event=on_protocol_event,
         )
+        if require_identity and not session.supports_mount_identity:
+            raise HarnessSessionError(
+                "This worker cannot verify mount identity. Finish pending work and restart it.",
+                code="runtime_environment_broken",
+            )
         session._authorize(autonomy)
         if science_goal:
             session.apply_science_goal(science_goal)
@@ -3276,6 +3440,7 @@ class HarnessSessionManager:
                     dict(sandbox_attempt.sandbox_manifest or {}) if sandbox_attempt else None,
                     str(sandbox_attempt.sandbox_manifest_hash or "") if sandbox_attempt else "",
                     research_deadline,
+                    research_context,
                 ),
                 message=message,
                 on_progress=on_progress,
@@ -3660,7 +3825,11 @@ async def mark_orphaned_harness_runs(
                     harness_session_manager._key(candidate.project_id, candidate.session_id)
                 )
                 if live is not None and live.binding is None:
-                    finished, _request_id = terminal_result_on_disk(candidate)
+                    finished, _request_id = await asyncio.to_thread(
+                        terminal_result_on_disk, candidate,
+                    )
+                    if live.binding is not None or not live.alive:
+                        continue
                     if finished is not None:
                         live.binding = AppRunBinding(
                             owner, candidate.session_id, candidate.id, candidate.session_id
@@ -3910,6 +4079,20 @@ def _session_lock_path(project_id: str, session_id: str) -> Path | None:
     return None if runtime_dir is None else runtime_dir / _LOCK_FILENAME
 
 
+def _session_lock_held(path: Path) -> bool | None:
+    """The registry survives worker exit. Probe the existing lock without rewriting it."""
+    filelock = harness_module("shared.lib.filelock")
+    try:
+        with path.open("r+b") as handle:
+            filelock.acquire(handle, blocking=False)
+            filelock.release(handle)
+    except filelock.LockHeld:
+        return True
+    except OSError:
+        return None  # No evidence of either ownership or release.
+    return False
+
+
 def _session_activity_path(project_id: str, session_id: str) -> Path | None:
     """worker 的活动自报文件在哪（D10）。"""
     runtime_dir = _session_runtime_dir(project_id, session_id)
@@ -4001,6 +4184,10 @@ def reap_orphaned_session_worker(project_id: str, session_id: str) -> str | None
     if not _process_is_a_runtime_worker(pid):
         # 进程已经没了（锁本来就自动释放了），或者这个号被别人用了。
         return None
+    # Another session's worker can reuse this PID too. A matching ledger entry
+    # describes the original spawn and cannot turn a released lock into ownership.
+    if _session_lock_held(lock_path) is not True:
+        return None
     # 认亲（窄单 D #1219）：命令行像 worker 不等于是我们派的。对不上就不杀 —— 抛出来，
     # 调用方把这句原因记进那条 run 的 staleReapError，循环继续。
     from app.services.spawn_ledger import recognise
@@ -4048,7 +4235,8 @@ async def assert_conversation_runtime_available(
     if (repository.project_path(project_id) / ".git").exists():
         catalogue = repository.workspace_catalogue(project_id)
         data = catalogue.read()
-        if data and catalogue.workspace(conversation_id)["id"] == "primary" and data["migration"]["conflicts"]:
+        if (data and not catalogue.pending(data, conversation_id)
+                and catalogue.workspace(conversation_id)["id"] == "primary" and data["migration"]["conflicts"]):
             from fastapi import HTTPException
             from app.services.say import say
             from app.services.user_interface import language_for

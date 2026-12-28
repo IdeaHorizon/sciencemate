@@ -18,7 +18,7 @@ from shared.lib.external_content import frame_payload
 from . import revision_progress
 from .tools.w_brief import load_brief
 from .tools.w_claims import _read_selector, build_final_claim_targets
-from .tools.w_common import paper_dir, read_json
+from .tools.w_common import paper_dir, render_dir, read_json
 from .tools.w_project import author_project_navigation, manuscript_openings, project_spec
 from .source_context import remember_source_reads, project_source_context, project_live_source_duplicates
 
@@ -121,7 +121,7 @@ def _current_working_context(ctx: HookContext):
             "recorded_subject", "recorded_subject_unchanged", "pages_observed",
             "pages_unobserved", "whole_document_observed", "inspection_path")}
     from .tools.w_deliver import read_report_observation, render_freshness
-    render = read_report_observation(paper / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     try:
         stale = render_freshness(state, render)
         snapshot["render_navigation"] = {
@@ -162,7 +162,8 @@ def _current_working_context(ctx: HookContext):
                     "denominator_questions": _bounded_navigation(denominators[:6]),
                     "possible_sample_byline_on_page_one": byline[:3],
                     "possible_internal_process_prose": _bounded_navigation(workflow[:6]),
-                    "report": "paper/render_report.json",
+                    "report": ("paper/render_report.json" if render_dir(state) == paper else
+                               str(render_dir(state) / "render_report.json")),
                     "action": "Inspect the identified pages, source tables and artwork. For a suspect equality "
                               "check the intended quantity in the original evidence. Apply supported corrections "
                               "wherever the same item is printed, then inspect the resulting PDF. For workflow passages, "
@@ -335,6 +336,17 @@ def _current_working_context(ctx: HookContext):
         rendered += "\nNumerical comparisons in the current manuscript (quoted sources):\n" + json.dumps(
             frame_payload(numerical, via="resources", source="current comparison passages and Analysis-observed files"),
             ensure_ascii=False)
+    if snapshot.get("native_work_phase") and state.hook_state.get("writing_editorial_context"):
+        from .article_edit import current_comparisons
+        try:
+            current = current_comparisons(state)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            state.append_transcript("writing_comparison_unavailable", turn=ctx.turn, reason=type(exc).__name__)
+        else:
+            if current:
+                rendered += "\nLive manuscript comparisons after edits. Recheck these against the original data.\n" + json.dumps(
+                    frame_payload(current, via="resources", source="current selected manuscript"),
+                    ensure_ascii=False)
     result = snapshot.get("current_result_excerpt")
     if result:
         rendered += (

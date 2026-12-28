@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { projectRunActivity } from "../../execution/lib/run-activity-detail.ts";
 import { unrecoveredFailedTools } from "../../execution/lib/failure-surface.ts";
+import { buildChildTimeline } from "../../execution/lib/run-activity-timeline.ts";
 import { summarizeChildStep } from "../../execution/lib/child-step-summary.ts";
 import { projectSessionLiveBanner } from "../lib/session-live-banner.ts";
 import { sessionInputPlan } from "../lib/answer-affordance.ts";
@@ -39,8 +40,10 @@ test("live child showcase projects completed + running children, quiet prep batc
       lang,
     );
     assert.ok(activeSummary.headline);
-    assert.ok(activeSummary.liveAction);
-    assert.ok(activeSummary.recentMilestones.length >= 2);
+    assert.equal(activeSummary.headline, childSteps[1].currentStatus);
+    assert.ok(activeSummary.hasDetails);
+    const notes = buildChildTimeline(childSteps[1], activity.narration).filter(item => item.kind === "narration");
+    assert.ok(notes.length >= 2);
 
     const banner = projectSessionLiveBanner({
       turnRunning: true,

@@ -9,7 +9,8 @@ import { TurnQueue } from "./TurnQueue";
 import { recordQueueReceipt, restoreDraft, splitSessionInputs } from "../lib/turn-queue";
 import { InputReceipt } from "./InputReceipt";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { useStore } from "zustand";
+import { createStore, useStore } from "zustand";
+import { addUpload, submissionFiles, uploadGroups, uploadIssue, type DraftUpload, type UploadGroup } from "../lib/draft-uploads";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -97,7 +98,7 @@ import { WorkspaceFileOpenerProvider } from "@/features/file-preview/components/
 import { sessionDraftKey } from "../lib/session-draft";
 import { nextMaterialName } from "../lib/material-name";
 import { useSeededDraft, useDraftEditor } from "../hooks/useSeededDraft";
-import { RESEARCH_TAB_ID, useWorkspacePanel } from "@/stores/workspace-panel";
+import { fileTabId, RESEARCH_TAB_ID, useWorkspacePanel } from "@/stores/workspace-panel";
 import { SessionChangesPanel } from "./SessionChangesPanel";
 import { SessionFilesPanel } from "./SessionFilesPanel";
 import { SessionInspectorPanel } from "./SessionInspectorPanel";
@@ -268,11 +269,16 @@ function ObservationDetails({ data }: { data: NonNullable<ResearchSession["execu
   const state = Object.hasOwn(worker, data.workerState)
     ? worker[data.workerState] : t({ zh: "状态未知", en: "Unknown" });
   const pending = data.pendingStudy;
-  if (data.observer === "unknown" && !data.heartbeatAt && !pending && !data.disconnectCount) return null;
+  if (!data.recordingDelayed && data.observer === "unknown" && !data.heartbeatAt && !pending && !data.disconnectCount) return null;
   return (
     <details className="session-observation">
       <summary>
-        {connection}
+        {data.recordingDelayed ? (
+          <span role="status">
+            {t({ zh: "执行记录同步延迟", en: "Execution updates delayed" })} · {state}
+            {data.heartbeatAt && <> · {t({ zh: "最近心跳", en: "Last heartbeat" })} {stamp(data.heartbeatAt)}</>}
+          </span>
+        ) : connection}
         {pending && <> · {t({ zh: `待分析节点复核 ${pending.count} 项`, en: `${pending.count} awaiting analysis` })}</>}
       </summary>
       <div>{t({ zh: "工作进程", en: "Worker" })} · {state}</div>
@@ -400,6 +406,25 @@ export function SessionWorkspace({
   }, [liveRunId, liveView?.runId, mode, projectId, queryClient, sessionId]);
   const projectConfig = projectQuery.data?.config;
   const approval = projectApproval(projectConfig);
+  // The project may live on a different machine than the foreground page.
+  const canSetTarget = mode === "api" && !!sessionQuery.data?.capabilities?.includes("manage_settings");
+  const executionTargets = useQuery({
+    queryKey: qk.executionTargets(projectId),
+    queryFn: () => api.listExecutionTargets(projectId),
+    enabled: canSetTarget && !!projectConfig,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const storedTarget = typeof projectConfig?.execution_target === "string"
+    ? projectConfig.execution_target : "local";
+  const targetMutation = useMutation({
+    mutationFn: (value: string) => api.updateProjectConfig(projectId, { execution_target: value }),
+    onError: (error) => {
+      pushError(error instanceof Error ? error.message : t({ zh: "切换执行位置失败", en: "Could not switch execution target" }));
+      void executionTargets.refetch();
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: qk.project(projectId) }),
+  });
   const modeMutation = useMutation({
     // A mode-only PATCH revokes any wildcard server-side. Replaying cached grants
     // here could restore a specific permission another session has revoked.
@@ -576,13 +601,47 @@ export function SessionWorkspace({
   // 现在在项目设置的「知识库整理」里（ProjectDreamingPanel）。
   const session = sessionQuery.data;
   const science = useScienceGoal(projectId, sessionId, session);
+  const researchId = session?.researchWorkspace?.id;
+  const previousWorkspace = useRef<{ sessionId: string; id?: string } | null>(null);
+  useEffect(() => {
+    if (!session) return;
+    const previous = previousWorkspace.current;
+    previousWorkspace.current = { sessionId, id: researchId };
+    if (previous?.sessionId !== sessionId || previous.id === researchId) return;
+    // Run links stay pinned. Unpinned tabs and listings refer to the old research.
+    const panel = useWorkspacePanel.getState();
+    for (const tab of panel.files) {
+      if (tab.projectId === projectId && tab.sessionId === sessionId && !tab.runId) {
+        panel.closeTab(fileTabId(tab));
+      }
+    }
+    for (const queryKey of [qk.sessionProjectTreeRoot(projectId, sessionId),
+      qk.sessionMaterials(projectId, sessionId), ["research-workspaces", projectId],
+      ["projects", projectId, "file-preview", sessionId]]) {
+      void queryClient.resetQueries({ queryKey });
+    }
+  }, [session, projectId, sessionId, researchId, queryClient]);
   const materialsQuery = useQuery({
-    queryKey: qk.sessionMaterials(projectId, sessionId),
+    queryKey: qk.actorMaterials(projectId, sessionId, user?.id),
     queryFn: ({ signal }) => getSessionMaterials(projectId, sessionId, signal),
     enabled: mode === "api" && session?.source === "canonical",
     refetchOnWindowFocus: "always",
   });
-  const materials = (materialsQuery.data?.entries ?? []).filter((entry) => entry.sha256 && !entry.missing);
+  const entries = materialsQuery.data?.entries ?? [];
+  const materials = entries.filter(entry => !entry.staged && entry.sha256 && !entry.missing);
+  // Tab-local selection only. A fresh or reloaded tab can explicitly pick a
+  // staged receipt, never silently send another tab's pending uploads.
+  const scope = sessionDraftKey(user?.id, projectId, sessionId);
+  const uploadDraft = useMemo(() => createStore(() => ({ scope, picked: [] as UploadGroup[] })), [scope]);
+  const picked = useStore(uploadDraft, state => state.picked);
+  const parked = uploadGroups(entries).filter(row => !picked.some(group => group.key === row.key));
+  const selectUpload = (item: UploadGroup) => uploadDraft.setState(state => ({
+    picked: addUpload(state.picked, item),
+  }));
+  const includeNewFile = (file: DraftUpload) => {
+    const [group] = uploadGroups([file]);
+    if (group) selectUpload(group);
+  };
   const refreshSessionFiles = async () => {
     const queryKey = qk.sessionProjectTreeRoot(projectId, sessionId);
     // An in-flight listing may have read the tree before the upload committed.
@@ -600,9 +659,12 @@ export function SessionWorkspace({
     scope: { id: `session-file-upload:${projectId}:${sessionId}` },
     mutationFn: (file: File) => addFileToSession(projectId, sessionId, file, "", lang),
     onSuccess: (result) => {
+      includeNewFile(result);
       void refreshSessionFiles();
       pushSuccess(
-        result.committed
+        result.staged
+          ? t({ zh: "「{name}」已暂存。你可以只预览，或在消息中说明用于哪项研究。", en: "“{name}” is staged. You can preview it or say which study should use it." }, { name: result.name })
+          : result.committed
           ? t({ zh: "「{name}」已上传到 {path}，助手可以直接读取", en: "\"{name}\" was uploaded to {path}. The assistant can read it." }, { name: result.name, path: result.path })
           : t({ zh: "「{name}」已在工作区中，内容相同，未重复上传", en: "\"{name}\" is already in the workspace (same content, not uploaded twice)" }, { name: result.name }),
       );
@@ -647,6 +709,7 @@ export function SessionWorkspace({
     upload: async file => {
       const result = await addFileToSession(projectId, sessionId, file,
         t({ zh: "从输入框发送的长文本", en: "Long text sent from the message box" }), lang);
+      includeNewFile(result);
       void refreshSessionFiles();
       return result;
     },
@@ -672,8 +735,8 @@ export function SessionWorkspace({
   }, [openResearchTab]);
   // 会话里点一个产出文件（"Edited fig1.png"）→ 右栏打开它。会话自己的
   // worktree 就是这些路径的来源，所以 sessionId 直接给当前这个。
-  const openWorkspaceFile = useCallback((path: string) =>
-    openPanelFile({ projectId, sessionId, path }), [openPanelFile, projectId, sessionId]);
+  const openWorkspaceFile = useCallback((path: string, runId?: string) =>
+    openPanelFile({ projectId, sessionId, path, runId }), [openPanelFile, projectId, sessionId]);
   const loadedRef = useRef(false);
   const hydratedMessagesRef = useRef(messageQuery.data);
   // 这里曾有第二个手工维护的"在飞"标志 `answeringRef`：只在 sendText 返回 false
@@ -724,7 +787,10 @@ export function SessionWorkspace({
       messageQuery.updateMessages(rows =>
         recordQueueReceipt(rows, receipt, text, sessionId, user?.id ?? null));
     },
-    onSendError: text => restoreInput(text),
+    onSendError: text => {
+      restoreInput(text);
+      void materialsQuery.refetch();
+    },
   });
   // A run-start event can reach the browser before the session projection
   // commits. Keep looking for its owner until normal live polling takes over.
@@ -1073,7 +1139,8 @@ export function SessionWorkspace({
    * 返回类型非 void：每条分支都要交出一个结果，裸 `return;` 是编译错误；
    * 不是 `sent` 的结果都当场说出来，没有"点了没反应"这一种。
    */
-  const dispatch = async (answer: Answer, target?: InputTarget, budgetMinutes?: number): Promise<SubmitOutcome> => {
+  const dispatch = async (answer: Answer, target?: InputTarget, budgetMinutes?: number,
+    uploads?: UploadGroup[]): Promise<SubmitOutcome> => {
     if (!canCompose) return { kind: "locked" };
     // 「先拿驾驶权」这一步随租约一起删了（2026-09-05）：没有可拿的东西了。
     // `driver_unavailable` 这个结果因此不再产生 —— 它留在 SubmitOutcome 里
@@ -1081,7 +1148,7 @@ export function SessionWorkspace({
     // The displayed turn is part of the user's intent. The server admits
     // it under the session lock and returns its durable receipt.
     const budget = budgetMinutes ? { duration_minutes: budgetMinutes } : undefined;
-    return { kind: "sent", dispatch: chat.send(answer, target, budget) };
+    return { kind: "sent", dispatch: chat.send(answer, target, budget, submissionFiles(uploads ?? [])) };
   };
 
   const checkProgress = async (question: string) => {
@@ -1100,7 +1167,8 @@ export function SessionWorkspace({
   }: DraftEditor) => {
     const uploadingFiles = addingFiles || preparingDraft;
     const requestStop = view.phase === "alive" && !draftPasteAttachments && !draftWarning ? stopRequest(draft) : null;
-    const sendTarget = targets.queue && requestsNextTurn(draft) ? targets.queue : targets.send;
+    const withFiles = picked.length > 0 || Boolean(draftPasteAttachments);
+    const sendTarget = targets.queue && (withFiles || requestsNextTurn(draft)) ? targets.queue : targets.send;
     const minutes = !draftWarning && !turnRunning && !waitingForInput && !activeQuestion && !sendTarget
       ? taskMinutes(draft) : undefined;
     const typedStopId = requestStop && canCompose && !stopping && mode === "api" ? view.runId : null;
@@ -1137,7 +1205,23 @@ export function SessionWorkspace({
           pushError(t({ zh: "没有可发送的内容。", en: "There is nothing to send." }), t({ zh: "未发送", en: "Not sent" }));
           return false;
         }
-        const outcome = await dispatch(composed, target, minutes);
+        // Preparing long pastes may just have produced new receipt IDs.
+        const selected = uploadDraft.getState().picked;
+        const issue = uploadIssue(selected);
+        if (issue) {
+          pushError(issue === "duplicate"
+            ? t({ zh: "本次有同名附件，请移除其中一份或改名后重新上传。", en: "Remove a duplicate filename or rename and upload it again." })
+            : t({ zh: "每条消息最多可附带 32 份文件。", en: "Attach up to 32 files per message." }));
+          return false;
+        }
+        if (selected.length && waitingForInput) {
+          pushError(t({ zh: "请先回答当前问题，再发送附件。", en: "Answer the current question before sending attachments." }));
+          return false;
+        }
+        const outcome = await dispatch(composed, target, minutes, selected);
+        if (outcome.kind === "sent") {
+          uploadDraft.setState(state => ({ picked: state.picked.filter(row => !selected.includes(row)) }));
+        }
         if (outcome.kind === "locked") pushError(t({ zh: "当前无法向这个会话发送消息。", en: "This session can't receive messages right now." }), t({ zh: "未发送", en: "Not sent" }));
         return outcome.kind === "sent";
       });
@@ -1208,8 +1292,31 @@ export function SessionWorkspace({
           onQueue={canCompose && targets.queue && sendTarget?.mode === "steer" ? () => void send(targets.queue) : undefined}
           onLongPaste={mode === "api" && canCompose ? pasteAsFile : undefined}
           uploadingFiles={uploadingFiles}
-          attachments={(draftPasteAttachments || materials.length > 0) && <>
+          attachments={(draftPasteAttachments || materials.length + picked.length + parked.length > 0) && <>
             {draftPasteAttachments}
+            {picked.length > 0 && <ul aria-label={t({ zh: "本次发送的附件", en: "Attachments for this message" })}>
+              {picked.map(group => (
+                <li key={group.key}>
+                  <button type="button" disabled={uploadingFiles}
+                    onClick={() => uploadDraft.setState({ picked: picked.filter(row => row.key !== group.key) })}>
+                    <span>{t({ zh: "本次发送", en: "Sending" })} · {group.labels.join(", ")}</span>
+                    <X size={13} aria-label={t({ zh: "移除", en: "Remove" })} />
+                  </button>
+                </li>
+              ))}
+            </ul>}
+            {parked.length > 0 && canCompose && <ul aria-label={t({ zh: "未选中的暂存附件", en: "Unselected attachments" })}>
+              {parked.map(group => (
+                <li key={group.key}>
+                  <button type="button" disabled={uploadingFiles} onClick={() => selectUpload(group)}>
+                    <Paperclip size={13} aria-hidden="true" />
+                    <span>{group.retryOf
+                      ? t({ zh: "本次使用暂存原件", en: "Attach saved originals" })
+                      : t({ zh: "加入本次", en: "Attach" })} · {group.labels.join(", ")}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>}
             {materials.length > 0 && (
               <ul aria-label={t({ zh: "会话附件", en: "Session attachments" })}>
                 {materials.map((file) => (
@@ -1234,6 +1341,11 @@ export function SessionWorkspace({
             <SessionComposerBar
               science={science}
               contextWindow={contextWindow}
+              target={storedTarget}
+              targets={canSetTarget && !executionTargets.isError ? executionTargets.data?.targets : []}
+              targetBusy={targetMutation.isPending}
+              targetLocked={view.phase === "alive" || waitingForInput || stopping || chat.sending || !!pauseRecovery}
+              onTargetChange={canSetTarget ? (next) => targetMutation.mutate(next) : undefined}
               mode={approval.mode}
               wildcard={approval.wildcard}
               onModeChange={(next) => modeMutation.mutate(next)}
@@ -1508,6 +1620,7 @@ export function SessionWorkspace({
         researchTab={{
           render: () => (
             <SessionInspectorPanel
+              key={sessionId}
               projectId={projectId}
               sessionId={sessionId}
               rootRunIds={inspectorRootRunIds}

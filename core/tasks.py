@@ -1,8 +1,7 @@
 """v2.0：first-class TaskList 系统。
 
 把"agent 长任务该做啥"从 memory.jsonl 的 kind='todo' 剥出来作独立 system。
-学 Claude Code TodoWrite —— 显式 task 状态机，每轮 LLM call 看到完整 list，
-**强约束**：同 owner_node 同一时刻最多 1 个 in_progress。
+采用显式 task 状态机，每轮按当前会话和节点展示任务进度。
 
 跟 memory / scratchpad 的区别：
   task      —— 跨 run 项目级，结构化 plan，驱动行动
@@ -10,14 +9,14 @@
   memory    —— 跨 run，soft recall（pitfalls / workflows / prefs）
 
 存储：
-  ~/.harness-framework/projects/<id>/tasks/
+  ~/.harness-framework/projects/<id>/tasks/（受管研究按 workspaces/<研究摘要>/ 分隔）
     ├── tasks.jsonl     ← truth，append + last-state-wins per id
     ├── active.md       ← 自动 render 视图，agent 每轮注入
     └── completed.md    ← 自动 render audit view（on-demand 看）
 
 设计原则：
   - jsonl 是 truth，markdown 是视图（context_engine 注入 active.md 内容）
-  - 同 owner_node 每时刻 ≤ 1 个 in_progress（framework hard enforce）
+  - 同一节点可并行处理多条任务，创建者与实际接手者分开记录
   - task id 递增整数（T01 / T02 / ...），人类好读，jsonl 写时检查最大值
   - completed task 不删，保 audit trail
 """
@@ -36,6 +35,15 @@ log = logging.getLogger(__name__)
 
 
 _VALID_STATUSES = ("pending", "in_progress", "completed", "blocked")
+
+
+def task_directory(state: Any) -> Path:
+    """Tasks, contracts and dispatches share one namespace per managed study."""
+    from core.paths import research_scope
+
+    base = Path(state.project_root) / "tasks"
+    scope = research_scope(state)
+    return base / "workspaces" / scope if scope else base
 
 
 def _now_iso() -> str:
@@ -74,11 +82,15 @@ class Task:
     #: 不凭空补一个 uuid 假装它一直有。
     task_instance_uuid: str = ""
     notes: list[str] = field(default_factory=list)   # complete/update 时 append
+    # 最近一次显式 start 的执行者。老记录缺失时不以创建会话猜测。
+    started_in_session_id: str = ""
+    started_by_node: str = ""
 
     def __post_init__(self) -> None:
         from core.naming import canonical_node_type
 
         self.owner_node = canonical_node_type(self.owner_node)
+        self.started_by_node = canonical_node_type(self.started_by_node)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -90,7 +102,7 @@ class Task:
 
 
 class TaskListError(Exception):
-    """task 操作违反约束（如 hard limit）。"""
+    """任务操作无效，例如找不到对应任务。"""
 
 
 class TaskList:
@@ -227,6 +239,9 @@ class TaskList:
                 # 判决拆除（tasks:160）：发现还有子活=父其实没完。如实重开并留痕，
                 # 见证不禁令（账本状态机如实迁移组）。
                 parent.status = "in_progress"
+                # 新增子任务只说明父任务仍有未完成的工作，没有人显式接手。
+                parent.started_at = parent.completed_at = None
+                parent.started_in_session_id = parent.started_by_node = ""
                 parent.notes.append(f"[{_now_iso()}] 因新增子 task 重开")
                 self._persist(parent)
         with self._creation_lock():
@@ -245,13 +260,19 @@ class TaskList:
             self._persist(t)
         return t
 
-    def start(self, task_id: str, owner_node: str) -> Task:
-        """开始 task。**hard limit**：同 owner_node ≤ 1 个 in_progress。"""
+    def start(self, task_id: str, owner_node: str, *, session_id: str = "") -> Task:
+        """记录实际开始或接手任务的会话和节点，保留任务创建者。"""
+        from core.naming import canonical_node_type
+
         t = self.get(task_id)
         if t is None:
             raise TaskListError(f"task_id={task_id!r} 不存在")
+        node = canonical_node_type(owner_node)
+        session_id = str(session_id or "")
         if t.status == "in_progress":
-            return t        # 幂等
+            # 相同执行者重复 start 幂等。旧调用没有会话身份，不覆盖已有归属。
+            if not session_id or (session_id, node) == (t.started_in_session_id, t.started_by_node):
+                return t
         if t.status == "completed":
             # 判决拆除（tasks:183）：「发现还有活要干」是正常科学修正，记 reopen。
             t.notes.append(f"[{_now_iso()}] reopen（曾 completed）")
@@ -264,6 +285,9 @@ class TaskList:
         # 推进两条 task 账仍真、可逆；要不要专注是模型能判的事。
         t.status = "in_progress"
         t.started_at = _now_iso()
+        t.completed_at = None
+        t.started_in_session_id = session_id
+        t.started_by_node = node
         self._persist(t)
         return t
 

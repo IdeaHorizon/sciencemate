@@ -163,3 +163,12 @@ async def test_stale_worker_sample_is_discarded(monkeypatch):
     finally:
         release.set()
     assert await observation is None
+
+
+@pytest.mark.parametrize("pid,attempt", [(123, "retry"), (456, "a")])
+async def test_resource_cache_does_not_cross_attempt_or_process(monkeypatch, pid, attempt):
+    watch = ResourceWatch()
+    samples = iter([Usage(90, 1, 100, 5), Usage(2, 1, 100, 80)])
+    monkeypatch.setattr(run_resources, "measure", lambda *_: next(samples))
+    assert (await watch.notice(123, "run", "a", "en"))["kind"] == "pressure"
+    assert await watch.notice(pid, "run", attempt, "en") is None

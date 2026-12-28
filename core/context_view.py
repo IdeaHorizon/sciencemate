@@ -13,6 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .conversation_store import conversation_path, conversation_workspace
 from .tool_call_recovery import parse_tool_arguments
 
 #: 墓碑前缀 —— 机械可辨，别用来做语义判断以外的事。
@@ -112,6 +113,7 @@ class ContextView:
 
     def __init__(self, state: Any) -> None:
         self.state = state
+        self._workspace = conversation_workspace(state)
         #: key -> tool_call_id，当前持有完整副本的那一条
         self.live: dict[str, str] = {}
         #: tool_call_id -> {key, size, turn, evicted}
@@ -136,7 +138,9 @@ class ContextView:
     # ── 磁盘：全保真 run log ────────────────────────────────────────────
 
     def _log(self) -> Path | None:
-        if self._log_path is not None:
+        if self._workspace != conversation_workspace(self.state):
+            raise ValueError("Tool result view belongs to a different study")
+        if self._log_path is not None and not self._workspace:
             return self._log_path
         # ⚠️ 用 State 真有的属性。第一版写的是 `run_dir` / `base_dir` —— 两个
         # 都不存在于 State 上，于是 run log **一次都没落过盘**，而单元测试全绿：
@@ -148,7 +152,13 @@ class ContextView:
         if base is None:
             return None
         try:
+            if self._workspace:
+                # An older session-wide log can mix several studies. Keep it
+                # intact for audit, never use it as a fallback for this view.
+                base = conversation_path(self.state).parent
             p = Path(base) / "tool_results.jsonl"
+            if self._workspace and (p.is_symlink() or (p.exists() and p.stat().st_nlink != 1)):
+                raise ValueError("Research receipt log was redirected")
             p.parent.mkdir(parents=True, exist_ok=True)
             self._log_path = p
             return p
@@ -159,11 +169,11 @@ class ContextView:
         if version == "v1":
             identity = str(self._log().resolve())
         elif version == "v2" and getattr(self.state, "run_id", None):
-            identity = json.dumps(
-                {key: str(getattr(self.state, key, None) or "")
-                 for key in ("tenant_id", "project_id", "session_id", "run_id")},
-                sort_keys=True,
-            )
+            keys = {key: str(getattr(self.state, key, None) or "")
+                    for key in ("tenant_id", "project_id", "session_id", "run_id")}
+            if self._workspace:
+                keys["workspace_id"] = self._workspace
+            identity = json.dumps(keys, sort_keys=True)
         else:
             raise ValueError("Unsupported tool result reference scope")
         return hashlib.sha256(identity.encode()).hexdigest()[:24]
@@ -820,7 +830,7 @@ def get(state: Any) -> ContextView | None:
     if hs is None:
         return None
     view = hs.get(_VIEW_KEY)
-    if view is None:
+    if not isinstance(view, ContextView) or view._workspace != conversation_workspace(state):
         view = ContextView(state)
         hs[_VIEW_KEY] = view
     return view

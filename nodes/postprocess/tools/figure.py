@@ -98,6 +98,22 @@ FIGURE_SCHEMA_VERSION = "3.0"
 RENDERED_FIGURE_RECORD = "rendered_figure"
 
 
+def _store_frozen_source(state: State, target: Path, data: bytes) -> None:
+    """A replay source is immutable. An identical second mint can reuse it."""
+    from core.sandbox import model_path_is_writable
+
+    if target.resolve() != target or not model_path_is_writable(state, target):
+        raise VisualContractError("Figure source target is redirected or outside the model work scope")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("xb") as stream:
+            stream.write(data)
+    except FileExistsError:
+        if (target.is_symlink() or not target.is_file()
+                or target.stat().st_size != len(data) or target.read_bytes() != data):
+            raise VisualContractError(f"Frozen figure source already exists with different bytes: {target}")
+
+
 def reject_verdict_fields(metadata: dict[str, Any]) -> None:
     """A 刀防复发 B 墙：判决词表不许被铸进 figure 记录。"""
 
@@ -1018,7 +1034,6 @@ async def _render_figure(
             # A contract observes authored code; it must not change its rcParams,
             # output dimensions or pixels merely because a declaration is present.
             script_dir = workspace / "figure_src"
-            script_dir.mkdir(parents=True, exist_ok=True)
             # hash 的就是落盘的那几个字节：同一份 bytes 既写盘又算 hash。
             # write_text 在 Windows 上会把 \n 写成 \r\n，盘上的冻结脚本就不再是
             # 记录里 content_hash 说的那份，referee 拿文件对 hash 必然对不上。
@@ -1028,9 +1043,7 @@ async def _render_figure(
             # 不再覆写上一版的冻结证据 —— 旧记录的 replay 与 content_hash 永远
             # 指得到自己那一份字节。内容相同的重铸落到同一文件名，幂等无害。
             frozen_script = script_dir / f"{slug(output_name)}_{render_code_hash[7:15]}_render.py"
-            if not model_path_is_writable(state, frozen_script):
-                raise VisualContractError("Figure source target is outside the model work scope")
-            frozen_script.write_bytes(code_bytes)
+            _store_frozen_source(state, frozen_script, code_bytes)
 
             # ── 沙箱执行（复用 execute_python 的强制沙箱；不自建执行器）─────────
             from shared.tools.library import python_exec

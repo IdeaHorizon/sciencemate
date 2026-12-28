@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { RecordHead } from "../../../lib/api.ts";
+import { nodeDisplayName } from "./display-names.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
 import { projectResearchFlow } from "./research-flow.ts";
 
@@ -52,6 +53,25 @@ function childEnd(
     payload: { status: kind === "run.completed" ? "completed" : "incomplete", owningRun: false, ...extra },
   });
 }
+
+test("the independent editor stays a writing service in both languages", () => {
+  reset();
+  const events = [
+    ev({ kind: "run.started", runId: ROOT, payload: { nodeType: "project_chat", owningRun: true } }),
+    childStart("_orchestrator", "writing", 1),
+    childStart("writing", "editor", 2),
+  ];
+  for (const lang of ["zh", "en"] as const) {
+    const flow = projectResearchFlow([events], { records: [], lang });
+    assert.equal(nodeDisplayName("editor", lang), lang === "zh" ? "学术编辑" : "Editor");
+    assert.equal(flow.calls.find(call => call.nodeType === "editor")?.stage, "writing");
+    assert.equal(flow.stages.find(stage => stage.key === "analysis")?.status, "upcoming");
+    assert.deepEqual(flow.calls.find(call => call.nodeType === "writing")?.services, [
+      { nodeType: "editor", count: 1, running: true },
+    ]);
+    assert.equal(flow.counts.totalSteps, 1);
+  }
+});
 
 test("top-level literature kickoff appears as first-class step with intent and clickable artifact", () => {
   reset();

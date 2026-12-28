@@ -6,16 +6,18 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import timedelta
+from datetime import datetime, timedelta
+from functools import wraps
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.exc import OperationalError
 from websockets.exceptions import ConnectionClosed
 
 from app.config import settings, the_data_root
-from app.database import get_session_factory
+from app.database import get_session_factory, is_sqlite_busy
 from app.models.cnki import CnkiJob, CnkiPaper, CnkiJobPaper
 from app.models.user import User
 from app.schemas.cnki import BatchIn, IndexIn
@@ -23,10 +25,13 @@ from app.services import cnki as store
 from app.services.cnki_browser import Browser, CollectionError
 
 logger = logging.getLogger(__name__)
+SQLITE_RETRY_DELAYS = (0.1, 0.3)
 RETRY_WINDOW_SECONDS = 60
 LOCAL_INTERRUPTS = {"browser_connect_failed", "browser_disconnected", "browser_command_failed"}
 VERIFICATION_CODES = {"waiting_for_verification", "verification_result_pending", "search_http_417"}
 MESSAGES = {
+    "database_busy": "本地数据库持续繁忙，知网采集已暂停。请稍后点击“重试知网”。",
+    "database_error": "无法读写采集任务，请检查数据库状态后点击“重试知网”。",
     "waiting_for_verification": "知网要求人工验证，平台已保留进度；请在运行平台的电脑上完成知网验证（远程部署请联系管理员），之后点击“重试知网”。",
     "rate_limited": "知网暂时限制请求，已保留进度，可稍后点击“重试知网”。",
     "access_denied": "知网拒绝当前访问（HTTP 403），已暂停该会话的检索和摘要请求；已取得的题录仍可使用。可在运行平台的电脑上检查知网访问，再点击“重试知网”。",
@@ -52,6 +57,25 @@ MESSAGES = {
     "search_http_417": "知网题录接口拒绝本次请求（HTTP 417），该来源尚未完成，已保留进度；可先查看其他来源结果。",
     "verification_result_pending": "正在等待知网载入验证后的结果，已保留进度，不会重复提交查询。",
 }
+
+
+def _database_step(step):
+    """Retry only a rolled-back transaction, never a browser action or an entire search."""
+    @wraps(step)
+    async def run(*args, **kwargs):
+        for attempt in range(len(SQLITE_RETRY_DELAYS) + 1):
+            try:
+                return await step(*args, **kwargs)
+            except OperationalError as exc:
+                retry = is_sqlite_busy(exc) and attempt < len(SQLITE_RETRY_DELAYS)
+                # Exception text can contain SQL parameters, including the user's query.
+                logger.warning("CNKI database step=%s code=%s attempt=%d retry=%s",
+                               step.__name__, getattr(exc.orig, "sqlite_errorname", "OperationalError"),
+                               attempt + 1, retry)
+                if not retry:
+                    raise
+                await asyncio.sleep(SQLITE_RETRY_DELAYS[attempt])
+    return run
 
 
 def clean(row: dict) -> dict:
@@ -84,11 +108,23 @@ class Collector:
         self._requested: set[str] = set()
         self._verification_jobs: set[str] = set()
         self._retry_wakeup: asyncio.Event | None = None
+        # A database that refused the claim may also refuse a failure report.
+        # Keep a bounded, display-only fallback for polls in this process.
+        self._interrupted: dict[str, tuple[datetime, str]] = {}
+
+    async def read_job(self, db, job, **kwargs):
+        failure = self._interrupted.get(job.id)
+        if failure and (not job.last_report_at or job.last_report_at <= failure[0]):
+            code = failure[1]
+            kwargs["interruption"] = (code, MESSAGES[code])
+        return await store.job_view(db, job, **kwargs)
 
     def start(self, *job_ids: str):
         """Called only after committing a user request, including explicit retries."""
         if not settings.cnki_server_enabled or not job_ids:
             return
+        for job_id in job_ids:
+            self._interrupted.pop(job_id, None)
         self._requested.update(job_ids)
         if self._retry_wakeup is not None:
             self._retry_wakeup.set()
@@ -115,11 +151,15 @@ class Collector:
             await self.browser.close()
             self._verification_jobs.clear()
 
+    @_database_step
     async def claim(self, user_id=None, *, server_slots=1, job_ids=None):
         async with self.sessions.begin() as db:
             statement = select(CnkiJob.user_id).join(User, User.id==CnkiJob.user_id).where(
                 CnkiJob.enabled.is_(True), CnkiJob.recurring.is_(False),
-                CnkiJob.last_completed_at.is_(None), User.is_active.is_(True))
+                CnkiJob.last_completed_at.is_(None), User.is_active.is_(True),
+                # Polling for a spare lane must not take a writer lock just to
+                # rediscover the current lease. claim_job rechecks under lock.
+                or_(CnkiJob.lease_until.is_(None), CnkiJob.lease_until <= store.now()))
             if job_ids is not None:
                 statement = statement.where(CnkiJob.id.in_(job_ids))
             ids = (await db.scalars(statement.order_by(
@@ -138,6 +178,7 @@ class Collector:
                     return device, job
         return None
 
+    @_database_step
     async def report(self, device, task, state="working", detail="", *, metrics=None, code=None,
                      http_status=None, endpoint=None):
         async with self.sessions.begin() as db:
@@ -153,12 +194,16 @@ class Collector:
             if state == "paused" and code == "access_denied" and http_status == 403:
                 await store.request_session_reset(db, device.user_id, {job.id}, automatic=True)
 
-    async def batch(self, device, task, **values):
+    @_database_step
+    async def batch(self, device, task, *, metadata_seconds=None, **values):
         async with self.sessions.begin() as db:
             await store.lock_user(db, device.user_id)
             job = await store.leased_job(db, device, task["id"], task["lease"])
+            if metadata_seconds is not None:
+                job.checkpoint = {**job.checkpoint, "metadata_seconds": metadata_seconds}
             return await store.receive_batch(db, device, job, BatchIn(lease=task["lease"], page=task["page"], **values))
 
+    @_database_step
     async def cache(self, user_id, rows):
         keys = [store.identity(p) for p in rows]
         async with self.sessions() as db:
@@ -198,6 +243,7 @@ class Collector:
         paper["metadata_attempted"] = True
         return paper
 
+    @_database_step
     async def finish_index(self, device, task, elapsed):
         async with self.sessions.begin() as db:
             await store.lock_user(db, device.user_id)
@@ -209,12 +255,16 @@ class Collector:
             job.last_report_at, job.last_report = store.now(), {
                 "state":"queued", "detail":"中文题录已获取，等待读取知网摘要"}
 
-    async def enrich(self, device, task):
-        started = time.monotonic()
+    @_database_step
+    async def _index_rows(self, device, task):
         async with self.sessions() as db:
-            rows = [clean(p.metadata_json) for p in (await db.scalars(select(CnkiPaper)
+            return [clean(p.metadata_json) for p in (await db.scalars(select(CnkiPaper)
                 .join(CnkiJobPaper, CnkiJobPaper.paper_id==CnkiPaper.id)
                 .where(CnkiJobPaper.job_id==task["id"], CnkiPaper.user_id==device.user_id))).all()]
+
+    async def enrich(self, device, task):
+        started = time.monotonic()
+        rows = await self._index_rows(device, task)
         cached = await self.cache(device.user_id, rows)
         pending = [row for row in rows if store.identity(row) not in cached]
         if pending:
@@ -233,11 +283,8 @@ class Collector:
                     isinstance(exc, CollectionError) and str(exc) in VERIFICATION_CODES,
                     isinstance(exc, CollectionError) and exc.http_status is not None,
                 ))
-        async with self.sessions.begin() as db:
-            await store.lock_user(db, device.user_id)
-            job = await store.leased_job(db, device, task["id"], task["lease"])
-            job.checkpoint = {**job.checkpoint, "metadata_seconds":round(time.monotonic()-started, 3)}
-        await self.batch(device, task, papers=[], total=task["total"], finished=True)
+        await self.batch(device, task, papers=[], total=task["total"], finished=True,
+                         metadata_seconds=round(time.monotonic()-started, 3))
 
     async def collect(self, device, task):
         if task.get("phase") == "metadata":
@@ -290,16 +337,20 @@ class Collector:
             task = {**task, "page":task["page"]+1, "accepted":[]}
             state = await self.browser.execute("next")
 
+    @_database_step
+    async def _renew_lease(self, device, task):
+        # Renewal must preserve the current progress text.
+        async with self.sessions.begin() as db:
+            await store.lock_user(db, device.user_id)
+            job = await store.leased_job(db, device, task["id"], task["lease"])
+            job.lease_until = store.now()+timedelta(seconds=90)
+
     async def process(self, device, task):
         started = time.monotonic()
         async def heartbeat():
             while True:
                 await asyncio.sleep(20)
-                # Renewal must preserve the current progress text.
-                async with self.sessions.begin() as db:
-                    await store.lock_user(db, device.user_id)
-                    job = await store.leased_job(db, device, task["id"], task["lease"])
-                    job.lease_until = store.now()+timedelta(seconds=90)
+                await self._renew_lease(device, task)
         pulse = asyncio.create_task(heartbeat())
         try:
             if task.get("recover_session") or task.get("check_session"):
@@ -318,6 +369,10 @@ class Collector:
             except Exception:
                 pass  # Another worker may already own an expired lease.
             raise
+        except OperationalError:
+            # The transaction already exhausted its retries. Reporting to the
+            # same unavailable database would leave a live lease with no worker.
+            raise
         except Exception as exc:
             code = str(exc) if isinstance(exc, CollectionError) else type(exc).__name__
             if isinstance(exc, httpx.TransportError):
@@ -335,6 +390,8 @@ class Collector:
                                   code=code, http_status=http_status, endpoint=endpoint,
                                   metrics={f"{task.get('phase', 'index')}_seconds":round(time.monotonic()-started, 3),
                                            **({"resume_verification": True} if waiting and task.get("phase", "index") == "index" else {})})
+            except OperationalError:
+                raise
             except Exception:
                 pass  # Cancelled/expired leases must not be overwritten.
             logger.info("CNKI collection job=%s kind=%s phase=%s state=%s code=%s endpoint=%s http_status=%s cause=%s",
@@ -344,9 +401,8 @@ class Collector:
             pulse.cancel()
             await asyncio.gather(pulse, return_exceptions=True)
 
-    async def reset_requested_session(self, active, *, job_ids=None):
-        """One recovery for all affected categories, serialized by the worker lock."""
-        owner = next((owner for owner, _ in active.values()), None)
+    @_database_step
+    async def _pending_reset(self, owner, job_ids):
         async with self.sessions.begin() as db:
             statement = select(CnkiJob).join(User, User.id == CnkiJob.user_id).where(
                 CnkiJob.enabled.is_(True), CnkiJob.recurring.is_(False), User.is_active.is_(True),
@@ -357,9 +413,17 @@ class Collector:
             if owner is not None:
                 statement = statement.where(CnkiJob.user_id == owner)
             request = await db.scalar(statement.limit(1))
-            if request is None:
-                return False
-            owner, request_id = request.user_id, request.checkpoint["reset_session"]
+            if request is not None:
+                return request.user_id, request.checkpoint["reset_session"]
+        return None
+
+    async def reset_requested_session(self, active, *, job_ids=None):
+        """One recovery for all affected categories, serialized by the worker lock."""
+        owner = next((owner for owner, _ in active.values()), None)
+        request = await self._pending_reset(owner, job_ids)
+        if not request:
+            return False
+        owner, request_id = request
         # Cancellation reports preserve acknowledged pages and stored papers.
         # A lane must never close the shared browser under its sibling's request.
         for _, work in active.values():
@@ -370,12 +434,7 @@ class Collector:
         statement = select(CnkiJob).where(CnkiJob.user_id == owner, CnkiJob.recurring.is_(False))
         if job_ids is not None:
             statement = statement.where(CnkiJob.id.in_(job_ids))
-        async with self.sessions.begin() as db:
-            await store.lock_user(db, owner)
-            jobs = list((await db.scalars(statement)).all())
-            selected = [job for job in jobs if (job.checkpoint or {}).get("reset_session") == request_id]
-            needed = any(job.enabled and store.job_state(job) != "completed" for job in selected)
-            automatic = any((job.checkpoint or {}).get("automatic_reset") for job in selected)
+        needed, automatic = await self._check_reset(statement, owner, request_id)
         if needed:
             # Browser shutdown can take seconds. Do not hold the database lock
             # while waiting; new requests join the same persisted reset ID.
@@ -385,6 +444,21 @@ class Collector:
                 await self.browser.reset_session(owner, request_id)
             except Exception as exc:
                 code = str(exc) if isinstance(exc, CollectionError) else "browser_profile_backup_failed"
+        await self._save_reset(statement, owner, request_id, needed, code)
+        return True
+
+    @_database_step
+    async def _check_reset(self, statement, owner, request_id):
+        async with self.sessions.begin() as db:
+            await store.lock_user(db, owner)
+            jobs = list((await db.scalars(statement)).all())
+            selected = [job for job in jobs if (job.checkpoint or {}).get("reset_session") == request_id]
+            needed = any(job.enabled and store.job_state(job) != "completed" for job in selected)
+            automatic = any((job.checkpoint or {}).get("automatic_reset") for job in selected)
+            return needed, automatic
+
+    @_database_step
+    async def _save_reset(self, statement, owner, request_id, needed, code):
         async with self.sessions.begin() as db:
             await store.lock_user(db, owner)
             jobs = list((await db.scalars(statement)).all())
@@ -418,7 +492,24 @@ class Collector:
                 logger.info("CNKI session reset user=%s request=%s code=%s", owner, request_id, code or "ok")
             for job in selected:
                 job.checkpoint = {key: value for key, value in job.checkpoint.items() if key != "reset_session"}
-        return True
+
+    async def _unfinished_jobs(self, scope):
+        async with self.sessions() as db:
+            jobs = (await db.scalars(select(CnkiJob).join(User, User.id == CnkiJob.user_id).where(
+                User.is_active.is_(True), CnkiJob.id.in_(scope | self._verification_jobs),
+                CnkiJob.enabled.is_(True), CnkiJob.recurring.is_(False),
+                CnkiJob.last_completed_at.is_(None)))).all()
+        return [job for job in jobs if (job.checkpoint or {}).get("executor", "server") == "server"]
+
+    def _waiting_for_verification(self, jobs):
+        owner = getattr(self.browser, "user_id", None)
+        return {job.id for job in jobs if (not owner or job.user_id == owner)
+                and store.job_state(job) == "waiting_for_verification"}
+
+    @_database_step
+    async def _poll_jobs(self, scope):
+        jobs = await self._unfinished_jobs(scope)
+        return jobs, [store.job_state(job) for job in jobs if job.id in scope]
 
     async def run(self):
         from app.services.project_repository import _the_file_lock
@@ -464,13 +555,7 @@ class Collector:
                 # after backend restart) may temporarily block an explicit request.
                 # A new trigger may only concern the journal tab. Check the
                 # sibling's outstanding challenge too, without claiming its job.
-                async with self.sessions() as db:
-                    jobs = (await db.scalars(select(CnkiJob).join(User, User.id == CnkiJob.user_id).where(
-                        User.is_active.is_(True), CnkiJob.id.in_(scope | self._verification_jobs),
-                        CnkiJob.enabled.is_(True), CnkiJob.recurring.is_(False),
-                        CnkiJob.last_completed_at.is_(None)))).all()
-                jobs = [job for job in jobs if (job.checkpoint or {}).get("executor", "server") == "server"]
-                states = [store.job_state(job) for job in jobs if job.id in scope]
+                jobs, states = await self._poll_jobs(scope)
                 if self._requested:
                     continue
                 if any(state in {"queued", "working"} for state in states):
@@ -478,9 +563,7 @@ class Collector:
                     continue
                 # Verification is manual: leave the challenge visible but stop
                 # polling. The search page's Retry submits the next wake-up.
-                owner = getattr(self.browser, "user_id", None)
-                waiting = {job.id for job in jobs if (not owner or job.user_id == owner)
-                           and store.job_state(job) == "waiting_for_verification"}
+                waiting = self._waiting_for_verification(jobs)
                 if waiting:
                     logger.info("CNKI browser action=keep_open reason=verification jobs=%d", len(waiting))
                     return
@@ -502,10 +585,27 @@ class Collector:
                     continue
                 close_reason = "search_idle"
                 return
+        except OperationalError as exc:
+            close_reason = "database_busy" if is_sqlite_busy(exc) else "database_error"
+            logger.warning("CNKI search worker stopped: %s code=%s jobs=%d active=%d",
+                           close_reason, getattr(exc.orig, "sqlite_errorname", "OperationalError"),
+                           len(scope), len(active))
+            # A failed write can coexist with a readable verification request.
+            # Make one final read, without starting another retry cycle.
+            waiting = self._verification_jobs
+            try:
+                waiting = self._waiting_for_verification(await self._unfinished_jobs(scope))
+            except OperationalError:
+                pass
         finally:
             for _, work in active.values():
                 work.cancel()
             await asyncio.gather(*(work for _, work in active.values()), return_exceptions=True)
+            if close_reason in {"database_busy", "database_error"}:
+                for job_id in scope - self._requested:
+                    self._interrupted[job_id] = (store.now(), close_reason)
+                while len(self._interrupted) > 256:
+                    self._interrupted.pop(next(iter(self._interrupted)))
             try:
                 if lock:
                     self._verification_jobs = waiting

@@ -76,6 +76,7 @@ def build_platform_context_snapshot(
     # 基线是**一个 git 提交**。从前这里是 project_revisions 的一行 id ——
     # 而那行自己也只是 git head 的一份拷贝（RFC X1）。
     workspace_context = None
+    automatic = False
     base_commit = session.git_head_commit_sha if session is not None else None
     if session is not None:
         from app.services.project_repository import get_project_repository
@@ -83,8 +84,9 @@ def build_platform_context_snapshot(
         if (repository.project_path(str(project.id)) / ".git").is_dir():
             data = repository.workspace_catalogue(str(project.id)).read()
             binding = data.get("sessions", {}).get(session.session_id, {})
-            workspace_id = binding.get("workspace_id", data.get("active", "primary"))
-            workspace_context = {"id": workspace_id, "branch": session.git_branch,
+            automatic = session.session_id in data.get("automatic", {})
+            workspace_id = binding.get("workspace_id") if automatic else binding.get("workspace_id", data.get("active", "primary"))
+            workspace_context = None if not workspace_id else {"id": workspace_id, "branch": session.git_branch,
                 "currentCommitSha": base_commit, "publishedCommitSha": session.git_base_commit_sha,
                 "migrationConflicts": [c["path"] for c in data.get("migration", {}).get("conflicts", [])]}
     return {
@@ -92,6 +94,7 @@ def build_platform_context_snapshot(
         "project": {"id": str(project.id), "name": project.name},
         "baseCommitSha": base_commit or None,
         "researchWorkspace": workspace_context,
+        **({"automaticWorkspace": True} if automatic else {}),
     }
 
 
@@ -257,6 +260,7 @@ async def create_session(
     summary: str | None,
     model_backend_id: str | None,
     research_workspace_id: str | None = None,
+    automatic_workspace: bool = False,
 ) -> SessionProjection:
     if not await has_project_capability(db, user, project, "drive_session"):
         raise HTTPException(status_code=403, detail=_say(_refusals.missing_capability("drive_session"), _language_for(user)))
@@ -333,6 +337,13 @@ async def create_session(
     )
     db.add(session)
     await db.flush()
+    if automatic_workspace:
+        await run_in_repository_thread(catalogue.register_automatic, session.session_id)
+    if automatic_workspace and not research_workspace_id:
+        session.platform_context_snapshot = build_platform_context_snapshot(project=project, session=session)
+        await db.flush()
+        await db.refresh(session)
+        return session
     # Conversation creation only attaches a stable project workspace. Its
     # original Git columns remain historical projections, never write authority.
     base_commit = repository_status.head_commit
@@ -423,6 +434,8 @@ async def fork_session(
         catalogue = repository.workspace_catalogue(str(project.id))
         data = await run_in_repository_thread(catalogue.ensure)
         source_binding = data.get("sessions", {}).get(source_session.session_id, {})
+        if catalogue.pending(data, source_session.session_id):
+            raise ProjectRepositoryError("This conversation has no research to fork yet")
         source_ws_id = source_binding.get("workspace_id") or data.get("active") or "primary"
         if fork_workspace:
             workspace = await run_in_repository_thread(
@@ -454,6 +467,7 @@ async def fork_session(
         summary=source_session.summary,
         model_backend_id=source_session.model_backend_id,
         research_workspace_id=target_workspace_id,
+        automatic_workspace=source_session.session_id in data.get("automatic", {}),
     )
 
     source_messages = list(
@@ -1294,9 +1308,14 @@ async def session_execution_view(
     # Earlier workers could persist a cancelled loop before releasing its
     # conversation. Keep the session in the stop phase only while that exact
     # owner still holds it. A parked process or an external job is insufficient.
-    draining = bool(live_owner and current_run.status == RunStatus.CANCELLED.value
-                    and harness_session_manager.is_occupied(*worker_key))
-    if draining:
+    from app.services.turn_stop import active_after_cancellation
+
+    contradicted = live_owner and active_after_cancellation(current_run)
+    draining = bool(
+        live_owner and not contradicted and current_run.status == RunStatus.CANCELLED.value
+        and harness_session_manager.is_occupied(*worker_key)
+    )
+    if draining or contradicted:
         observed[current_run.id] = RunStatus.RUNNING.value
     view = _view.build_session_view(
         current_run,
@@ -1334,6 +1353,21 @@ async def session_execution_view(
     return current_run, state, view
 
 
+async def _routing_usage(db: AsyncSession, project_id: str, sessions) -> dict[str, int]:
+    """Include the one-shot request exactly once, even when no worker was started."""
+    ids = [s.session_id for s in sessions
+           if (getattr(s, "platform_context_snapshot", None) or {}).get("automaticWorkspace")]
+    if not ids:
+        return {}
+    rows = await db.execute(
+        select(Command.session_id, func.sum(Command.payload["routeTokens"].as_integer()))
+        .where(Command.project_id == project_id, Command.session_id.in_(ids),
+               Command.idempotency_key.startswith("input:"))
+        .group_by(Command.session_id)
+    )
+    return {sid: int(count or 0) for sid, count in rows}
+
+
 async def session_navigation(
     db: AsyncSession, *, user: User, project: Project, sessions: list[SessionProjection]
 ) -> list[dict]:
@@ -1346,6 +1380,7 @@ async def session_navigation(
         .where(Run.project_id == str(project.id))
         .group_by(Run.session_id)
     )).all())
+    routing = await _routing_usage(db, str(project.id), sessions)
     items = []
     for session in sessions:
         _, _, view = await session_execution_view(db, user=user, project=project, session=session)
@@ -1357,7 +1392,7 @@ async def session_navigation(
             "capabilities": capabilities,
             "updatedAt": session.updated_at,
             "executionView": view,
-            "usage": {"totalTokens": int(tokens.get(session.session_id) or 0)},
+            "usage": {"totalTokens": int(tokens.get(session.session_id) or 0) + routing.get(session.session_id, 0)},
         })
     return items
 
@@ -1432,7 +1467,8 @@ async def session_response(
     workspace_data = (repository.workspace_catalogue(str(project.id)).read()
                       if (repository.project_path(str(project.id)) / ".git").exists() else {})
     binding = workspace_data.get("sessions", {}).get(session.session_id, {})
-    workspace_id = binding.get("workspace_id", workspace_data.get("active", "primary"))
+    pending = not binding and session.session_id in workspace_data.get("automatic", {})
+    workspace_id = None if pending else binding.get("workspace_id", workspace_data.get("active", "primary"))
     workspace_info = workspace_data.get("workspaces", {}).get(workspace_id, {})
     migration_conflicts = workspace_data.get("migration", {}).get("conflicts", [])
     conflicts = len(changes.conflicting_paths) + len(migration_conflicts)
@@ -1442,7 +1478,8 @@ async def session_response(
     # 前端已经会把 null 渲染成 "cost unavailable"（SessionIndex.tsx），
     # 这里只要别替它编一个数出来。
     unknown_cost_runs = int(run_stats[5] or 0)
-    cost_value = None if unknown_cost_runs else run_stats[2]
+    routing_tokens = (await _routing_usage(db, str(project.id), [session])).get(session.session_id, 0)
+    cost_value = None if unknown_cost_runs or routing_tokens else run_stats[2]
     capabilities = await effective_capabilities(db, user, project, api_names=True)
     return {
         "id": session.session_id,
@@ -1477,7 +1514,7 @@ async def session_response(
         "gitBranch": changes.branch,
         "gitBaseCommitSha": changes.base_commit,
         "gitHeadCommitSha": changes.head_commit,
-        "researchWorkspace": {"id": workspace_id, "title": workspace_info.get("title", "Current research"),
+        "researchWorkspace": None if pending else {"id": workspace_id, "title": workspace_info.get("title", "Current research"),
                               "shared": workspace_id == "primary", "migrationConflicts": migration_conflicts},
         "modelBackend": (
             {
@@ -1516,11 +1553,11 @@ async def session_response(
         "unpublishedChangeCount": int(unpublished),
         "conflictCount": int(conflicts),
         "usage": {
-            "totalTokens": int(run_stats[1] or 0),
+            "totalTokens": int(run_stats[1] or 0) + routing_tokens,
             "cost": float(cost_value) if isinstance(cost_value, Decimal) else cost_value,
             "currency": "USD" if cost_value is not None else None,
             "coverage": "complete"
-            if run_count and int(run_stats[4] or 0) == run_count
+            if run_count and not routing_tokens and int(run_stats[4] or 0) == run_count
             else "partial",
         },
         # 上一次请求的窗口占用（顶层 run 的 `context.updated` 最新一条）。

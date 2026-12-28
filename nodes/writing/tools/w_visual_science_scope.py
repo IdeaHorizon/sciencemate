@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from core.review_revision import _record, native_critique
-from .w_common import paper_dir, worktree_root
+from .w_common import paper_dir, render_dir, worktree_root
 from .w_deliver import manuscript_revision, read_report_observation, render_freshness, review_evidence_manifest
 from .w_project import review_source_manifest
 
@@ -14,7 +14,7 @@ def _printed_change(state, meta, exact):
         return "no reviewed PDF" if exact else None
     # The same source can render different text (e.g. generated statistics).
     # A matching text observation never vouches for the current page pixels.
-    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     if render_freshness(state, render):
         return "current printed content unavailable"
     if render["pdf_sha256"] == meta["render_binding"].get("pdf_sha256"):
@@ -23,7 +23,7 @@ def _printed_change(state, meta, exact):
         return "final PDF differs from the reviewed PDF"
     texts = []
     for path, binding in ((Path(meta["pages_path"]), meta["render_binding"]),
-                          (paper_dir(state) / "pages.txt", render)):
+                          (render_dir(state) / "pages.txt", render)):
         raw = path.read_bytes()
         if "sha256:" + hashlib.sha256(raw).hexdigest() != binding.get("pages_sha256"):
             return "printed text not bound to the compared PDF"

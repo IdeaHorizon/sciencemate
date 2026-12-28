@@ -351,3 +351,77 @@ def test_outline_reports_unsafe_custom_part_names(tmp_path, part):
     assert result["status"] == "success_with_issues"
     assert any("安全" in issue and part in issue for issue in result["issues"])
     assert not (tmp_path / "escape.tex").exists()
+
+
+def test_dossier_groups_references_but_keeps_versions_topics_and_source_locations(tmp_path):
+    state = _state(tmp_path)
+    manifest = {"schema_version": 1, "papers": [
+        {"title": "Example", "arxiv_id": "2501.90001v2", "reading_state": "metadata_only",
+         "claim_checks": [{"status": "unknown", "question": "Which cohort?"}],
+         "verified": True, "pdf_path": "../../outside.pdf"}],
+        "screening": [{"topic": topic, "identity": "10.48550/arxiv.2501.90001v2",
+                       "reason": "topic " + topic, "decision": "include"} for topic in ("A", "B")]}
+    manifest["screening"].append(manifest["screening"][0].copy())
+    source = _source(state, "sources/index.json", json.dumps(manifest))
+    _source(state, "sources/refs.md", "# References\n[1] Example, arXiv:2501.90001\n")
+    _source(state, "sources/list.tsv", "arxiv_id\ttitle\n2501.90001\tExample\n")
+    _source(state, "sources/table.md", "# References\n| arxiv_id | title |\n|---|---|\n|2501.90001v1|Example|")
+    first = w_dossier.build_dossier(state)
+    assert [d["refs"] for d in first["docs"]] == [1, 1, 1, 1]
+    assert len(first["reference_works"]["arxiv:2501.90001"]) == 4
+    index, tsv, numbered, table = first["refs"]
+    assert numbered["id"].endswith(".R1") and numbered["line"] == tsv["line"] == 2
+    assert first["entries"][table["table"]]["kind"] == "table" and table["line"] == 4
+    assert [r["version"] for r in first["refs"]] == ["v2", "", "", "v1"]
+    assert "verified" not in index and "verified" not in index["source_reported"]
+    assert index["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert index["source_reported"]["reading_state"] == "metadata_only"
+    assert [r["topic"] for r in index["source_reported"]["screening"]] == ["A", "B"]
+    assert not table["source_reported"] and not tsv["source_reported"]
+    result = asyncio.run(w_dossier._read_dossier(state, part="refs"))
+    assert result["work_count"] == 1 and result["count"] == 4
+    assert all(f"{r['path']}#{r['locator']}" in result["refs"] for r in first["refs"])
+    details = asyncio.run(w_dossier._read_dossier(state, part="entries", ids=[index["id"]]))
+    assert "Which cohort?" in details["entries"] and "papers[0]" in details["entries"]
+    assert all("outside.pdf" not in p for p in state.files_read)
+    assert w_dossier.build_dossier(state, force=True)["reference_works"] == first["reference_works"]
+
+    # A v2 cache with identical source bytes still needs the new navigation projection.
+    (paper_dir(state) / "dossier.json").write_text(json.dumps({**first, "index_version": 2, "refs": []}))
+    assert len(w_dossier.build_dossier(state)["refs"]) == 4
+    manifest["papers"][0].update(arxiv_id="2501.90001v3", claim_checks=[])
+    source.write_text(json.dumps(manifest))
+    edited = w_dossier.build_dossier(state)["refs"][0]
+    assert edited["version"] == "v3" and not edited["source_reported"]["claim_checks"]
+    assert "screening" not in edited["source_reported"]
+    source.unlink()
+    remaining = w_dossier.build_dossier(state)
+    assert remaining["refs"] == [tsv, numbered, table]
+    assert index["id"] not in remaining["entries"]
+
+
+def test_dossier_preserves_unrecognized_text_without_creating_evidence(tmp_path):
+    state = _state(tmp_path)
+    paper = {"title": "Example", "arxiv_id": "2501.90001", "verified": True}
+    sources = {"broken.json": '{"papers": [',
+               "unknown.json": json.dumps({"schema_version": 2, "papers": [paper]}),
+               "conflict.json": json.dumps({"schema_version": 1, "papers": [
+                   {**paper, "url": "https://arxiv.org/abs/2501.90002"}]}),
+               "duplicate.json": '{"schema_version":1,"papers":[{"doi":"10.5555/a","doi":"10.5555/b"}]}',
+               "bad.tsv": "arxiv_id\tarXiv\ttitle\n2501.90001\t2501.90002\tExample",
+               "experiment.md": "# Results\n|title|arxiv_id|\n|---|---|\n|Example|2501.90001|"}
+    for name, text in sources.items():
+        _source(state, "sources/" + name, text)
+    dossier = w_dossier.build_dossier(state)
+    assert not dossier["reference_works"] and not dossier["refs"]
+    assert len(dossier["unindexed"]) == 5
+    assert all(_document_entries(dossier, "sources/" + n) for n in sources)
+
+
+def test_dossier_does_not_join_conflicting_publications_through_a_preprint(tmp_path):
+    state = _state(tmp_path)
+    _source(state, "sources/list.tsv", 'arxiv_id\ttitle\tdoi\n2501.90001\t"Example\nline two"\t10.5555/a\n'
+                                      '2501.90001\tExample\t10.5555/b\n2501.90001\tExample\t\n')
+    dossier = w_dossier.build_dossier(state)
+    assert [r["line"] for r in dossier["refs"]] == [2, 4, 5]
+    assert sorted(dossier["reference_works"]) == ["arxiv:2501.90001", "doi:10.5555/a", "doi:10.5555/b"]

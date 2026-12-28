@@ -4,13 +4,8 @@
 全无），产品跑到 writing 出 PDF 那步就没工具可用。tectonic 单文件、非管理员、自带按需取包 +
 多轮 + BibTeX、bundle 版本锁定。
 
-它往哪儿写缓存不归这里管：tectonic 自成一体，住墙给的家（``CommandSpec.home="own"``，
-``core.isolation._native.payload_home``），按本平台约定写进那个家的缓存区（链到持久缓存）。
-所以 tectonic 这一支**不带任何专用环境变量** —— 曾经的 ``TECTONIC_CACHE_DIR`` 只盖住包缓存、
-没盖住 formats，干净的 Windows 上每编一次 os error 5。latexmk 是用户的 TeX Live，住用户的家。
-
-这套测试钉编译器选择与命令拼装（跨平台，mock shutil.which / _run_process）；缓存跨命令
-持久由 tests/test_the_wall_gives_a_home.py 真起进程钉。
+tectonic 的格式文件写入私有家目录，公开宏包单独跨命令保留。只有框架固定样本
+能写入宏包缓存。用户稿件离线编译。latexmk 继续使用宿主 TeX Live。
 """
 
 from __future__ import annotations
@@ -203,3 +198,39 @@ def test_texlive_symlink_finds_sibling_programs_without_replacing_engine(monkeyp
     assert tools.helper("bibtex") == str(dist / "bibtex")
     assert shutil.which("xdvipdfmx", path=tools.search_path) == str(dist / "xdvipdfmx")
     assert latex.select_host_tools(path_only=True).search_path == os.environ["PATH"] == str(links)
+
+
+@pytest.mark.asyncio
+async def test_public_tex_bundle_is_writable_only_for_acquisition(tmp_path, monkeypatch):
+    from core.isolation import _native
+    from shared.lib import cancellable_subprocess
+
+    monkeypatch.setattr(_native, "cache_root", lambda: tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    helper = tmp_path / "biber"
+    helper.touch()
+    seen = []
+
+    async def capture(*args, **options):
+        seen.append(options)
+        return "done", 0, b"", b""
+
+    monkeypatch.setattr(cancellable_subprocess, "spawn_and_wait", capture)
+    monkeypatch.setattr(latex.shutil, "which", lambda name, **kw: str(helper))
+    for online in (True, False):
+        await latex._run_process(None, ["tectonic"], work, 10, home="own", network=online)
+    download, compile_ = seen
+    cache = tmp_path / "sciencemate-tectonic"
+    assert download["writable_roots"] == [work, cache]
+    assert download["sandbox_read_grants"] == [helper]
+    assert compile_["writable_roots"] == [work]
+    assert compile_["readonly_roots"] == [cache]
+    for options in seen:
+        assert options["sandbox_private_cache"] is True
+        assert options["sandbox_environment"]["TECTONIC_CACHE_DIR"] == str(cache)
+    if os.name != "nt":
+        cache.rmdir()
+        cache.symlink_to(work, target_is_directory=True)
+        status, *_ = await latex._run_process(None, ["tectonic"], work, 10, home="own", network=True)
+        assert status == "spawn_failed" and len(seen) == 2

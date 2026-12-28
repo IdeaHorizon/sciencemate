@@ -141,6 +141,39 @@ def test_full_review_gap_is_scoped_and_repaired_in_place(owner, monkeypatch):
     assert followup.before_finish(owner) is None
 
 
+@pytest.mark.asyncio
+async def test_settled_answer_keeps_the_result_and_only_names_the_missing_check(owner):
+    from core.session_driver import present_reply
+
+    paper = dict(manuscript=dict(artifact_id="paper", version=9, content_hash="private-pin"),
+                 checks_complete=False, pdf_verified=True, gaps=["PRIVATE_REVIEW_NOTE"])
+    result = dict(child_run_id="author", current_delivery={"manuscript_evidence": [paper]})
+    request = {"writing_work": {"scope": "complete_manuscript", "requested_outputs": ["pdf"],
+                                "final_review_scope": "full"}}
+    assert followup.consider(owner, result, request)
+    followup.resolve(owner, "author", "No time to complete a second review.")
+    answer = "差异为 1.375 个百分点，未达到启动后续对照的条件。"
+
+    class Coordinator:
+        async def chat(self, messages, **kwargs):
+            return response(text=answer)
+
+    outcome = await run_loop(load_harness("_orchestrator"), owner,
+                             [LLMMessage(role="user", content=QUESTION)], Coordinator())
+    assert outcome.status == "incomplete" and outcome.terminal_cause == "research_unresolved"
+    assert outcome.final_text == answer
+    delivered = present_reply(owner, outcome.status, outcome.final_text)
+    assert delivered == answer + "\n\n论文第 9 版还缺全文独立审读记录。"
+    assert present_reply(owner, outcome.status, delivered) == delivered
+    # A later continuation may have another reason to stop. Only the current
+    # receipt can keep the old review gap visible.
+    paper["checks_complete"] = True
+    followup.consider(owner, result, request)
+    assert present_reply(owner, "incomplete", answer) == answer
+    record_human_input(owner, "只看新的任务。")
+    assert present_reply(owner, "incomplete", answer) == answer
+
+
 def test_no_receipt_or_author_calls_for_research(owner):
     result = {"child_run_id": "writer", "child_node_type": "writing"}
     assert not followup.consider(owner, result, {"writing_work": {"scope": "focused_edit"}})

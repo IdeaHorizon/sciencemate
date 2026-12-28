@@ -19,17 +19,18 @@ import { useT, useLanguage } from "@/shared/i18n";
  */
 
 export function FilePreview({
-  projectId, sessionId, path,
+  projectId, sessionId, runId, path,
 }: {
   projectId: string;
   sessionId: string;
+  runId?: string;
   path: string;
 }) {
   const t = useT();
   const lang = useLanguage();
   const query = useQuery({
-    queryKey: qk.projectFilePreview(projectId, sessionId, path),
-    queryFn: () => fetchFilePreview(projectId, path, sessionId || undefined, lang),
+    queryKey: qk.projectFilePreview(projectId, sessionId, path, runId),
+    queryFn: () => fetchFilePreview(projectId, path, sessionId || undefined, lang, runId),
     // 产出会被重跑覆盖，但**不轮询**：开着一份 PDF 不该每隔几秒重下一遍。
     // 想看新的就点刷新 —— 那是一个明确的意图，不该靠猜。
     staleTime: 30_000,

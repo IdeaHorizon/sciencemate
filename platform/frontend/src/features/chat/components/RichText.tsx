@@ -119,6 +119,7 @@ function WorkspaceReference({
       <InlineWorkspaceImage
         projectId={workspace.projectId}
         sessionId={workspace.sessionId}
+        runId={workspace.runId}
         path={path}
         alt={token.text}
         onOpen={workspace.openFile}

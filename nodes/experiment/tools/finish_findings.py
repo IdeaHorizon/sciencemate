@@ -8,6 +8,107 @@ from typing import Any
 from core import secrets
 
 
+# The counts describe claims affected, not the number of unreadable files
+# or the number of execution contradictions. Keep those axes independent.
+_SIGNALS = {
+    "claim_conflicts": "读数冲突涉及的主张",
+    "trigger_unknown": "条件待核",
+    "missing_branch_evidence": "缺补测依据",
+    "unverified": "字段依据不足",
+    "failed_checks": "未通过的适用核查",
+    "invalid_methods": "无效核查方法",
+    "unlocated_deliverables": "申报缺少路径",
+    "support_unavailable": "未取得可恢复版本的支撑材料",
+    "report_unavailable": "正文未收录",
+}
+
+
+def sealed_evaluation(manifest):
+    """Read the sealed revision, including on replay, never a mutable artifact head."""
+    try:
+        clean = json.loads(manifest["artifacts"]["clean_results"]["content"])
+        evaluation = clean.get("evaluation")
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return {}
+    return evaluation if isinstance(evaluation, dict) else {}
+
+
+def unresolved_claims(evaluation):
+    items = (evaluation.get("claim_evidence") or {}).get("items") or []
+    return Counter(item["status"] for item in items
+                   if item["status"] in {"conflicting", "trigger_unknown", "missing_branch_evidence", "unverified"})
+
+
+def verification_counts(evaluation):
+    """Group admission and individual observations are separate facts in the sealed revision."""
+    plan = evaluation.get("task_verification") or {}
+    submitted = plan.get("submitted_groups")
+    accepted = len(plan.get("requirements") or [])
+    if type(submitted) is not int or not 0 <= accepted <= submitted:
+        return {}  # Legacy errors did not record the number of submitted groups.
+    # File and glob evaluations produce rows directly, including condition reads.
+    # Command refusals and unknown launches produce rows too, without proving a run.
+    executed = 0
+    for row in evaluation.get("checks") or []:
+        if row.get("source") != "model_interpretation":
+            continue
+        evidence = row.get("evidence") or {}
+        if evidence.get("executed", "command" not in evidence) is True:
+            executed += 1
+    return {"submitted_groups": submitted, "accepted_groups": accepted,
+            "skipped_groups": submitted - accepted, "executed_checks": executed}
+
+
+def verification_notice(counts):
+    if not counts.get("skipped_groups"):
+        return ""
+    return (f"可选核验申报 {counts['submitted_groups']} 组，受理 {counts['accepted_groups']} 组，"
+            f"跳过 {counts['skipped_groups']} 组。确认执行的单项检查共 {counts['executed_checks']} 项")
+
+
+def evidence_counts(evaluation):
+    """Only project observed facts. Never decide success or order another action."""
+    states = unresolved_claims(evaluation)
+    counts = {
+        "claim_conflicts": states["conflicting"],
+        "trigger_unknown": states["trigger_unknown"],
+        "missing_branch_evidence": states["missing_branch_evidence"],
+        "unverified": states["unverified"],
+        "failed_checks": sum(c.get("source") == "model_interpretation" and not c.get("passed")
+                             and c.get("applicable") is not False for c in evaluation.get("checks") or []),
+        "invalid_methods": len((evaluation.get("task_verification") or {}).get("issues") or []),
+        "unlocated_deliverables": len(evaluation.get("unlocated_declarations") or []),
+        "support_unavailable": sum(x["status"] == "unavailable" for x in evaluation.get("support_files") or []),
+        "report_unavailable": int((evaluation.get("report_copy") or {}).get("status") == "not_included"),
+    }
+    findings = {k: v for k, v in counts.items() if v}
+    coverage = verification_counts(evaluation)
+    if coverage.get("skipped_groups"):
+        # Preserve meaningful zeroes (including zero checks run).
+        findings.update(coverage)
+    return findings
+
+
+def handoff_counts(delivery, observations, concerns):
+    """Keep group coverage intact within Core's 16-field projection."""
+    counts = {key: len(delivery.get(key) or []) for key in ("gaps", "contradictions", "limitations")}
+    counts.update(observations)
+    if concerns:
+        counts["verification_concerns"] = concerns
+        if len(counts) > 16 and counts.get("skipped_groups"):
+            # The method errors remain in the sealed plan and in the tool
+            # receipt. Parent summaries distinguish skipped groups from runs.
+            counts.pop("invalid_methods", None)
+    return counts
+
+
+def evidence_notice(counts):
+    coverage = verification_notice(counts)
+    other = "，".join(f"{label} {counts[key]} 项" for key, label in _SIGNALS.items()
+                     if counts.get(key) and not (coverage and key == "invalid_methods"))
+    return "。".join(filter(None, (coverage, other)))
+
+
 def _short(value, limit=180):
     text = str(value)
     if len(text) <= limit:
@@ -135,13 +236,11 @@ def sealed_findings_summary(delivery: dict) -> list[str]:
     return parts
 
 
-def declared_summary(manifest: dict) -> str:
+def declared_summary(manifest: dict, *, evaluation=None) -> str:
     """Count only distinct paths explicitly declared in this sealed revision."""
-    try:
-        clean = json.loads(manifest["artifacts"]["clean_results"]["content"])
-        checks = clean.get("evaluation", {}).get("checks") or []
-    except (KeyError, TypeError, AttributeError, ValueError):
-        return ""  # Older records do not have to supply this breakdown.
+    if evaluation is None:
+        evaluation = sealed_evaluation(manifest)
+    checks = evaluation.get("checks") or []
     declared = [row for row in checks if isinstance(row, dict) and row.get("assessment_kind") == "delivery_object"
                 and row.get("model_declared") is True]
     if not declared:

@@ -439,7 +439,7 @@ def _fill_prior_failed_checks(state, result, *, max_scan: int = 400) -> None:
     if root is None:
         return
     for r in run_history.load_runs(
-            root.parent, project_id=getattr(state, "project_id", None),
+            root.parent, scope_state=state, project_id=getattr(state, "project_id", None),
             exclude_run_id=getattr(state, "run_id", None),
             node_type=getattr(state, "node_type", None), limit=max_scan):
         if not r.missing_required_outputs:

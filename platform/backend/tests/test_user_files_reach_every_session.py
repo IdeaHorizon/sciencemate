@@ -148,7 +148,7 @@ def test_publishing_carries_the_file_to_a_brand_new_session(tmp_path: Path) -> N
 
 
 def test_one_copy_of_the_bytes_serves_every_session(tmp_path: Path) -> None:
-    """一份 800MB 的材料不该在每个会话里各占一份盘。"""
+    """同一工作区的会话共享文件，独立工作区和原件各有自己的文件。"""
     repository = _repository(tmp_path)
     _project(repository)
     repository.ensure_session_workspace(
@@ -166,9 +166,17 @@ def test_one_copy_of_the_bytes_serves_every_session(tmp_path: Path) -> None:
         project_id="p1", session_id="s2", base_commit=published,
         title="Second", created_by="owner",
     )
-    first_inode = (Path(repository.session_path("p1", "s1")) / reference.path).stat().st_ino
-    second_inode = (Path(second.path) / reference.path).stat().st_ino
-    assert first_inode == second_inode, "两个会话看到的应当是同一个 inode"
+    first = Path(repository.session_path("p1", "s1")) / reference.path
+    assert first.samefile(Path(second.path) / reference.path)
+    branch = repository.workspace_catalogue("p1").create(source_id="primary", title="Independent")
+    other = Path(branch["path"]) / reference.path
+    pool = _materials().pool_root(Path(second.path))
+    original = pool / reference.sha256[:2] / reference.sha256
+    first.chmod(0o600)
+    first.write_bytes(b"local edit")
+    for path in (other, original):
+        assert not first.samefile(path)
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == reference.sha256
 
 
 def test_the_commit_is_recognised_as_platform_made(tmp_path: Path) -> None:

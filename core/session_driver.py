@@ -279,9 +279,17 @@ async def run_turn(
 def present_reply(state, status: str, reply: str) -> str:
     """Append observations once, at the same boundary that owns settlement."""
     from core.closing_manifest import append_to_reply
+    from core.coordinator_turn import current
     from core.research_deadline import closing
     from core.side_effect_contract import append_statement
 
+    # A turn may have produced a usable document while a version-specific
+    # check is outstanding. Keep the answer and state the actual limitation.
+    if status == "incomplete" and current(state).get("cause") == "research_unresolved":
+        from core.research_followup import outstanding_work
+        note = outstanding_work(state)
+        if note and note not in reply:
+            reply = (reply.rstrip() + "\n\n" + note).strip()
     reply = append_statement(state, reply)
     if status == "incomplete" and closing(state):
         return reply  # The deadline closeout already includes its own observations.

@@ -7,6 +7,7 @@ import json
 import re
 import time
 from email.utils import parsedate_to_datetime
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,9 @@ from typing import Any
 from core.tool_registry import ToolDefinition, register_tool
 from nodes.literature.tools.reference_metadata import resolve_reference
 
+from shared.contrib.literature_identity import normalize_title
+
+from .w_reference_identity import reference_identity
 from .w_common import (bib_keys, cite_keys, craft, manuscript_dir, paper_dir, read_json,
                        write_json, write_bytes, checked_write_path)
 from .w_project import project_bibliography_sources, project_source_paths, project_spec, project_tex_sources
@@ -72,6 +76,58 @@ def _fields(body: str) -> dict[str, str]:
             value = body[start:pos]
         fields[m.group(1).lower()] = value.strip()
     return fields
+
+
+def _library_identity(mdir: Path, frozen: dict[Path, bytes]) -> dict:
+    counts = Counter()
+    groups = defaultdict(list)
+    unidentified = []
+    for path, raw in sorted(frozen.items()):
+        for entry in _split_entries(raw.decode("utf-8-sig")):
+            counts[entry.key] += 1
+            fields = _fields(entry.body)
+            identity = reference_identity(fields)
+            location = {"key": entry.key, "source_path": path.relative_to(mdir).as_posix()}
+            if identity.error:
+                unidentified.append({**location, "reason": identity.error})
+                continue
+            row = {**location, "doi": identity.doi, "arxiv": identity.arxiv,
+                   "version": identity.version, **{k: fields.get(k, "") for k in ("title", "year", "author")}}
+            for work in identity.work_ids:
+                groups[work].append(row)
+    works = []
+    seen = set()
+    for work, rows in sorted(groups.items()):
+        keys = sorted({row["key"] for row in rows})
+        locations = tuple((r["source_path"], r["key"]) for r in rows)
+        if len(keys) < 2 or locations in seen:
+            continue
+        seen.add(locations)
+        conflicts = [field for field in ("doi", "arxiv", "title", "year", "author")
+                     if len({normalize_title(r[field]) if field == "title" else r[field].casefold()
+                             for r in rows if r[field]}) > 1]
+        versions = sorted({r["version"] for r in rows})
+        works.append({"work_id": work, "keys": keys, "locations": rows, "versions": versions,
+                      "conflicts": conflicts, "status": "needs_review" if conflicts or len(versions) > 1
+                      or any(counts[k] > 1 for k in keys) else "possible_duplicate"})
+    return {"duplicates": sorted(k for k, n in counts.items() if n > 1),
+            "duplicate_works": works, "unidentified_entries": unidentified}
+
+
+def cited_bibliography_keys(sources: Iterable[Path], keys: Iterable[str]) -> set[str]:
+    cited = set()
+    for path in sources:
+        tex = re.sub(r"(?<!\\)%[^\n]*", "", path.read_text(encoding="utf-8-sig"))
+        cited.update(cite_keys(tex))
+        for listing in re.findall(r"\\nocite\s*\{([^}]*)\}", tex):
+            printed = {key.strip() for key in listing.split(",") if key.strip()}
+            cited.update(keys if "*" in printed else printed)
+    return cited
+
+
+def cited_duplicate_works(report: dict, cited: set[str]) -> list[dict]:
+    return [{**group, "cited_keys": sorted(matches)} for group in report.get("duplicate_works", [])
+            if len(matches := cited.intersection(group["keys"])) > 1]
 
 
 def bibliography_facts(check: dict, keys: Iterable[str] = ()) -> list[dict]:
@@ -138,10 +194,11 @@ def load_bibliography_check(mdir: Path, *, cache_path: Path | None = None) -> di
     """
     mdir = mdir.resolve()
     paths = _library_paths(mdir)
-    text = "\n\n".join(path.read_text(encoding="utf-8-sig") for path in paths)
+    frozen = {path: path.read_bytes() for path in paths}
+    text = "\n\n".join(raw.decode("utf-8-sig") for raw in frozen.values())
     keys = bib_keys(text)
     saved = read_json(cache_path or mdir / "bib_check.json") or {}
-    manifest, current_sha = _input_manifest(mdir, paths)
+    manifest, current_sha = _input_manifest(mdir, paths, frozen)
     recorded_sha = saved.get("input_sha256")
     same_set = (saved.get("input_manifest") == manifest if saved.get("input_manifest") is not None else
                 len(paths) == 1 and paths[0] == (mdir / "refs.bib").resolve())
@@ -165,9 +222,7 @@ def load_bibliography_check(mdir: Path, *, cache_path: Path | None = None) -> di
                 "input_status": binding["status"], "reason": binding["reason"],
                 "recorded_observation": entry["check"]}}
         entries.append(entry)
-    parsed_keys = [entry.key for entry in _split_entries(text)]
-    duplicates = sorted(key for key in set(parsed_keys) if parsed_keys.count(key) > 1)
-    return {**saved, "entries": entries, "duplicates": duplicates,
+    return {**saved, "entries": entries, **_library_identity(mdir, frozen),
             "current_keys": keys, "input_binding": binding,
             "bib_paths": [path.relative_to(mdir).as_posix() for path in paths]}
 
@@ -225,13 +280,10 @@ def _retry_delay(check, now):
 async def review_cited_bibliography(state, render):
     """At peer review, resolve actually cited, previously unchecked entries of an imported library."""
     report = await _read_bibliography(state)
-    cited = set()
-    for path in project_tex_sources(state, render):
-        tex = re.sub(r"(?<!\\)%[^\n]*", "", path.read_text(encoding="utf-8-sig"))
-        cited.update(cite_keys(tex))
-        for listing in re.findall(r"\\nocite\s*\{([^}]*)\}", tex):
-            printed = {key.strip() for key in listing.split(",")}
-            cited.update(report["keys"] if "*" in printed else printed)
+    active = {key for path in project_bibliography_sources(state, render)
+              for key in bib_keys(path.read_text(encoding="utf-8-sig"))}
+    cited = cited_bibliography_keys(project_tex_sources(state, render),
+                                    active if report.get("mode") == "bibtex" else report["keys"])
     if report.get("mode") != "bibtex":
         return {**report, "cited_keys": sorted(cited)}
     now = time.time()
@@ -258,10 +310,11 @@ async def review_cited_bibliography(state, render):
                               "title": deposited.get("title"), "families": deposited.get("families"),
                               "given_names": deposited.get("given_names")})
     observation = {"source_revision": render.get("source_revision"), "pdf_sha256": render.get("pdf_sha256"),
-                   "discrepancies": discrepancies}
+                   "discrepancies": discrepancies, "cited_duplicate_works": cited_duplicate_works(report, cited)}
     if render.get("source_revision"):
         state.hook_state["writing_cited_identity_observation"] = observation
-    return {**report, "cited_keys": sorted(cited), "discrepancies": discrepancies}
+    return {**report, "cited_keys": sorted(cited), "discrepancies": discrepancies,
+            "cited_duplicate_works": observation["cited_duplicate_works"]}
 
 
 def _inline_bibliography(state: Any) -> list[dict]:
@@ -386,22 +439,23 @@ async def _write_bibliography(state: Any, bibtex: str, mode: str = "replace", bi
     data = text.encode("utf-8")
     planned = {**{library: raw or b"" for library, raw in originals.items()}, path: data}
     report = await _check_entries(mdir, planned)
-    dup = [k for k in set(r["key"] for r in report) if sum(1 for r in report if r["key"] == k) > 1]
+    identity = _library_identity(mdir, planned)
+    dup = identity["duplicates"]
     if set(_library_paths(mdir)) != {library for library, raw in originals.items() if raw is not None} or any(
             (library.read_bytes() if library.is_file() else None) != raw for library, raw in originals.items()):
         return {"status": "error", "error": "Bibliography changed while identity checks were running; no source or observations were overwritten."}
     write_bytes(state, path, data)
-    manifest, digest = _input_manifest(mdir, libraries)
+    manifest, digest = _input_manifest(mdir, libraries, planned)
     check = {"schema_version": 3 if len(libraries) == 1 and path.name == "refs.bib" else 4,
              "input_sha256": digest, "input_manifest": manifest,
-             "entries": report, "duplicates": dup}
+             "entries": report, **identity}
     bad, unchecked = bibliography_issues(check)
     write_json(state, cache_path, check)
     state.append_transcript("writing_bibliography_written", entries=len(report), bad=bad, duplicates=dup)
-    return {"status": "success" if not (bad or dup or unchecked) else "success_with_issues", "count": len(report),
+    return {"status": "success" if not (bad or dup or unchecked or identity["duplicate_works"]) else "success_with_issues", "count": len(report),
             "bib_path": path.relative_to(mdir).as_posix(), "bib_paths": candidates,
             "input_binding": {"status": "current", "current_sha256": digest, "current_input_manifest": manifest},
-            "bad": bad, "duplicates": dup, "unchecked": unchecked,
+            "bad": bad, **identity, "unchecked": unchecked,
             "entries": [{k: r[k] for k in ("key", "type", "year", "id_kind", "check")} for r in report]}
 
 
@@ -418,6 +472,7 @@ async def _verify_current_libraries(state, mdir, libraries, paths, wanted, *, ti
             remembered[entry["key"]] = {**entry, "checked_library_sha256": hashes[entry["source_path"]]}
     bad, unchecked = bibliography_issues({"entries": observations})
     return {"status": "success", "entries": observations, "bad": bad, "unchecked": unchecked,
+            **_library_identity(mdir, frozen),
             "missing_keys": sorted(wanted - {row["key"] for row in observations}),
             "input_binding": {"status": "current", "current_sha256": digest, "current_input_manifest": manifest},
             "scope": "Public bibliographic identity of selected entries. Inspect the cited passage for claim support."}
@@ -458,6 +513,7 @@ async def _read_bibliography(state: Any, bib_path: str | None = None, verify_key
             "active_bib_paths": [path.relative_to(mdir).as_posix() for path in project_bibliography_sources(state)],
             "scope": "Project library collection; not every stored entry is cited or supports a manuscript claim",
             "inline_entries": inline, "entries": entries, "duplicates": check.get("duplicates", []),
+            "duplicate_works": check["duplicate_works"], "unidentified_entries": check["unidentified_entries"],
             "input_binding": check["input_binding"],
             "guide": craft("bibliography")}
 
@@ -487,7 +543,7 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="read_bibliography",
-        description="读当前书目。显式传 verify_keys 可联网核对已存在条目的身份，不改写用户的 BibTeX 文件。是否支持论断还须读对应论文。",
+        description="读当前书目。duplicates 是同键冲突，duplicate_works 是按 DOI 或 arXiv 识别的异键候选，须人工核对版本。显式传 verify_keys 可联网核对已存在条目的身份，不改写用户的 BibTeX 文件。是否支持论断还须读对应论文。",
         parameters_schema={"type": "object", "properties": {"bib_path": {"type": "string"},
             "verify_keys": {"type": "array", "items": {"type": "string"}}}},
         allowed_node_types=["writing"],

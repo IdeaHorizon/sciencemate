@@ -125,6 +125,11 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
             "data_handoff": handoff_receipt,
             "task_outcome": effective_outcome, "deliverable": True,
         })
+    projection_error = artifact.get("deliverable_projection_error")
+    if projection_error:
+        observations.append(projection_error)
+        if effective_outcome == "success":
+            effective_outcome = "partial"
     state.hook_state["data_delivery"] = {
         "artifact_id": artifact["id"], "outcome": effective_outcome,
         "delivery_kind": handoff_receipt["delivery_kind"],
@@ -152,7 +157,9 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
         quality_status="unverified",
     )
     return {
-        "status": "success", "artifact": artifact, "files": materialized,
+        **({"status": "error", "error": projection_error}
+           if projection_error else {"status": "success"}),
+        "artifact": artifact, "files": materialized,
         "manifest_path": str(manifest), "findings": observations,
         "task_outcome": effective_outcome,
         "delivery_kind": handoff_receipt["delivery_kind"],

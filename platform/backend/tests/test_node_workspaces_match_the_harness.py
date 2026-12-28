@@ -54,8 +54,12 @@ def _harness_workspace_table() -> dict[str, str]:
     return dict(re.findall(r'"([A-Za-z_]+)":\s*"([^"]+)"', body))
 
 
-def _harness_producing_nodes() -> set[str]:
-    """harness 侧声明的 producing 节点 —— 读 nodes/ 目录，不写名单。
+# Editor 只在运行目录里处理主笔交来的私有副本。对新增节点仍默认检查项目目录。
+_RUN_PRIVATE_NODES = frozenset({"editor"})
+
+
+def _harness_named_nodes() -> set[str]:
+    """harness 侧不以下划线开头的节点 —— 读 nodes/ 目录，不写名单。
 
     刻意不 import harness 代码：后端测试不该依赖 harness 能被 import（CI 里
     两边是分开的 job）。目录约定本身就是 harness 的节点注册机制。
@@ -72,12 +76,23 @@ def _harness_producing_nodes() -> set[str]:
     }
 
 
+def test_private_editor_has_no_project_directory_or_write_rule():
+    """即便服务节点有普通名称，也不能向它授予项目写权限。"""
+    if not (HARNESS_ROOT / "nodes").is_dir():
+        return
+    assert _RUN_PRIVATE_NODES <= _harness_named_nodes()
+    for node in _RUN_PRIVATE_NODES:
+        assert node not in _harness_workspace_table()
+        assert node not in NODE_WORKSPACES and node not in SYSTEM_WORKSPACES
+        assert f"  {node}:" not in _node_write_rules()
+
+
 def test_every_harness_producing_node_has_a_project_directory():
     """harness 里有的节点，仓库里必须有它的目录。
 
     没有目录 = 节点一写盘就被边界守卫判越界，而报错指向"越界"而不是"没建目录"。
     """
-    harness_nodes = _harness_producing_nodes()
+    harness_nodes = _harness_named_nodes() - _RUN_PRIVATE_NODES
     if not harness_nodes:
         return          # 单独部署后端时 harness 不在盘上，跳过
     missing = sorted(harness_nodes - set(NODE_WORKSPACES))

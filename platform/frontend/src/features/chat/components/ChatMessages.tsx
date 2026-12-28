@@ -4,6 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowDown } from "lucide-react";
 import { cn } from "@/shared/ui";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
+import { MessageWorkspace } from "@/features/file-preview/components/WorkspaceFileOpener";
 import { RichText } from "./RichText";
 import { isBlankUserMessage, redundantOfferBodyIds } from "../lib/chat-message-hygiene";
 import { replyPresentation } from "../lib/reply-presentation";
@@ -221,30 +222,32 @@ export function ChatMessages({
                   m.id.startsWith("__scheduler_") && "system-status",
                 )}
               >
-                {bodyOwned ? null : m.role === "system" && !systemRunOwnedByCanonicalActivity ? (
-                  <div className="message-system-alert" role="alert">
-                    <AlertCircle size={13} aria-hidden="true" />
-                    <p>{m.text}</p>
-                  </div>
-                ) : m.role !== "system" ? (
-                  <>
-                    <span>{m.role === "assistant" ? t({ zh: "助手", en: "Assistant" }) : t({ zh: "你", en: "You" })}</span>
-                    <div className="message-body">
-                      {/* 空 assistant 消息**不再**画三个跳动的点。
-                          状态行（chat-transcript-status：Thinking / Analyzing tool
-                          results / Waiting for your input…）本来就在正下方，说的是
-                          同一件事而且说得更具体 —— 两个都在动，读者要先分辨它们是
-                          不是同一件事（wangd 2026-08-19：「有两个表示他正在思考的
-                          内容…这两个可以删去一个」）。留信息多的那个。 */}
-                      {m.role === "assistant"
-                        ? <AssistantReply text={m.text} {...richText} />
-                        : <RichText text={m.text} {...richText} />}
+                <MessageWorkspace runId={m.runId}>
+                  {bodyOwned ? null : m.role === "system" && !systemRunOwnedByCanonicalActivity ? (
+                    <div className="message-system-alert" role="alert">
+                      <AlertCircle size={13} aria-hidden="true" />
+                      <p>{m.text}</p>
                     </div>
-                  </>
-                ) : null}
-                {m.role === "user" && renderMessageAction?.(m)}
-                {accessory && <div className="message-run-accessory">{accessory}</div>}
-                {m.role !== "user" && renderMessageAction?.(m)}
+                  ) : m.role !== "system" ? (
+                    <>
+                      <span>{m.role === "assistant" ? t({ zh: "助手", en: "Assistant" }) : t({ zh: "你", en: "You" })}</span>
+                      <div className="message-body">
+                        {/* 空 assistant 消息**不再**画三个跳动的点。
+                            状态行（chat-transcript-status：Thinking / Analyzing tool
+                            results / Waiting for your input…）本来就在正下方，说的是
+                            同一件事而且说得更具体 —— 两个都在动，读者要先分辨它们是
+                            不是同一件事（wangd 2026-08-19：「有两个表示他正在思考的
+                            内容…这两个可以删去一个」）。留信息多的那个。 */}
+                        {m.role === "assistant"
+                          ? <AssistantReply text={m.text} {...richText} />
+                          : <RichText text={m.text} {...richText} />}
+                      </div>
+                    </>
+                  ) : null}
+                  {m.role === "user" && renderMessageAction?.(m)}
+                  {accessory && <div className="message-run-accessory">{accessory}</div>}
+                  {m.role !== "user" && renderMessageAction?.(m)}
+                </MessageWorkspace>
               </div>
             );
           })}

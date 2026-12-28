@@ -162,15 +162,18 @@ def test_onboarding_matches_by_applies_to_not_by_relevance(tmp_path, mem_worktre
 
 
 def test_onboarding_is_always_on_for_every_node():
-    """记忆没有节点例外 —— 上一代 `_curator`/`_orchestrator` 因下划线前缀
-    被排除在 producing 默认之外，于是调度与策展从来收不到任何记忆。"""
+    """独立编辑只读派发的稿件。其他节点都接收记忆，包括 `_curator`/`_orchestrator`。"""
     from core.agent_loop import resolve_enabled_hook_names
     from core.loader import list_harnesses, load_harness
 
     nodes = list_harnesses()
-    assert nodes
+    assert "editor" in nodes
     for n in nodes:
-        assert "memory_onboarding" in resolve_enabled_hook_names(load_harness(n)), n
+        enabled = resolve_enabled_hook_names(load_harness(n))
+        if n == "editor":
+            assert set(enabled) == {"turn_budget", "law_review_gate", "editor_manuscript"}
+        else:
+            assert "memory_onboarding" in enabled, n
 
 
 def test_executor_stashes_node_inputs_in_hook_state():

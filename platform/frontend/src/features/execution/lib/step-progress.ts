@@ -30,8 +30,7 @@ export function childIssue(
   const blocked = events.findLast(event => event.kind === "run.blocked" && event.sequence > lastStart);
   if (blocked) return blockerDescription(blocked.payload, lang);
   const end = terminal && terminal.sequence > lastStart ? terminal.payload : undefined;
-  const detail = shortReason(end?.taskOutcomeDetail);
-  if (detail) return detail;
+  // Free-form task outcomes are already available in the node drawer.
   const missing = end?.missingRequiredOutputs;
   if (Array.isArray(missing)) {
     const items = shortReason(missing.filter(item => typeof item === "string").join(lang === "zh" ? "、" : ", "));

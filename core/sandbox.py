@@ -360,13 +360,19 @@ class SandboxManifest:
     # Platform v4 writers mark the *only* external RW volumes a model may inherit.
     # Workspaces and runtime mounts remain host grants, never process grants.
     resource_writes: tuple[str, ...] | None = None
+    # Optional for existing v4 records. Bind new platform grants to the filesystem
+    # object as well as its name. Edits inside a directory do not change its identity.
+    mount_ids: tuple[tuple[str, str], ...] = ()
 
     def canonical_payload(self) -> dict[str, Any]:
+        identities = dict(self.mount_ids)
         return {
             "version": self.version,
             "attempt_id": self.attempt_id,
             "run_id": self.run_id,
-            "mounts": [{"path": path, "mode": mode} for path, mode in self.mounts],
+            "mounts": [{"path": path, "mode": mode,
+                        **({"identity": identities[path]} if path in identities else {})}
+                       for path, mode in self.mounts],
             **({"resource_writes": list(self.resource_writes)}
                if self.resource_writes is not None else {}),
             "ceiling": asdict(self.ceiling),
@@ -410,10 +416,15 @@ class SandboxManifest:
             if (tuple(sorted(set(self.resource_writes))) != self.resource_writes
                     or not writable.issuperset(self.resource_writes)):
                 raise SandboxContractError("resource_writes must be sorted unique frozen rw mounts")
+        identities = dict(self.mount_ids)
+        if len(identities) != len(self.mount_ids) or not identities.keys() <= set(mount_paths):
+            raise SandboxContractError("invalid sandbox mount identities")
         for raw, mode in self.mounts:
             path = _canonical_existing(raw)
             if path is None:
                 raise SandboxContractError(f"sandbox manifest mount does not exist: {raw}")
+            if raw in identities and (str(path) != raw or mount_identity(path) != identities[raw]):
+                raise SandboxContractError(f"Sandbox mount was replaced. Rebind this resource: {raw}")
             _validate_mount(path)
             if mode not in {"ro", "rw"}:
                 raise SandboxContractError(f"invalid sandbox manifest mount mode: {mode}")
@@ -433,6 +444,17 @@ def _coerce_ceiling(raw: Mapping[str, Any] | None) -> SandboxCeiling:
     return ceiling
 
 
+def mount_identity(path: Path) -> str:
+    """Stable for an open grant, independent of directory content and entry times."""
+    try:
+        entry = path.lstat()
+    except OSError as exc:
+        raise SandboxContractError(f"Sandbox mount is unavailable: {path}") from exc
+    if not entry.st_ino or path.is_symlink():
+        raise SandboxContractError(f"Cannot verify sandbox mount identity: {path}")
+    return f"{entry.st_dev}:{entry.st_ino}"
+
+
 def parse_manifest(payload: Mapping[str, Any]) -> SandboxManifest:
     if "resource_writes" in payload and (
         not isinstance(payload["resource_writes"], (list, tuple))
@@ -440,17 +462,23 @@ def parse_manifest(payload: Mapping[str, Any]) -> SandboxManifest:
     ):
         raise SandboxContractError("invalid sandbox resource_writes")
     mounts: list[tuple[str, str]] = []
+    mount_ids = []
     for item in payload.get("mounts") or []:
         if not isinstance(item, Mapping):
             raise SandboxContractError("invalid sandbox manifest mount")
         raw_path = str(item.get("path") or "")
-        path = _canonical_existing(raw_path)
-        mounts.append((str(path) if path is not None else raw_path, str(item.get("mode") or "")))
+        if "identity" in item:
+            mount_ids.append((raw_path, str(item["identity"])))
+        else:
+            path = _canonical_existing(raw_path)
+            raw_path = str(path) if path is not None else raw_path
+        mounts.append((raw_path, str(item.get("mode") or "")))
     manifest = SandboxManifest(
         attempt_id=str(payload.get("attempt_id") or ""),
         run_id=str(payload.get("run_id") or ""),
         mounts=tuple(mounts),
         resource_writes=tuple(payload["resource_writes"]) if "resource_writes" in payload else None,
+        mount_ids=tuple(mount_ids),
         ceiling=_coerce_ceiling(
             payload.get("ceiling") if isinstance(payload.get("ceiling"), Mapping) else None
         ),
@@ -467,11 +495,26 @@ def parse_manifest(payload: Mapping[str, Any]) -> SandboxManifest:
 # ── 可写根 ────────────────────────────────────────────────────────────────────
 
 
+def _checked_mounts(state: Any) -> tuple[tuple[str, str], ...] | None:
+    raw = getattr(state, "sandbox_manifest", None)
+    if not isinstance(raw, Mapping):
+        return None
+    digest = getattr(state, "sandbox_manifest_hash", None)
+    if not digest and not any(isinstance(item, Mapping) and "identity" in item for item in raw.get("mounts") or []):
+        return None  # Legacy CLI callers can provide just a list of path grants.
+    manifest = parse_manifest(raw)
+    if digest and digest != manifest.sha256:
+        raise SandboxContractError("sandbox manifest identity mismatch")
+    return manifest.mounts
+
+
 def manifest_mount_paths(state: Any, mode: str) -> list[Path]:
     """Existing resources explicitly mounted with this access mode on the run."""
     raw = getattr(state, "sandbox_manifest", None)
     if not isinstance(raw, Mapping):
         return []
+    if (mounts := _checked_mounts(state)) is not None:
+        return [Path(path) for path, granted in mounts if mode == granted]
     out: list[Path] = []
     for item in raw.get("mounts") or []:
         if isinstance(item, Mapping) and item.get("mode") == mode:
@@ -562,7 +605,11 @@ def _work_roots(state: Any) -> tuple[list[Path], list[Path]]:
 
     control = Path(state.root).resolve()
     worktree = getattr(state, "project_worktree", None)
-    readonly = [*readonly_overrides_for(state), control]
+    from core.project_workspace import _scratch_scope
+
+    readonly = readonly_overrides_for(state)
+    if not _scratch_scope(state):
+        readonly.append(control)
     workdir = working_directory(state, create=False)
     workspace = Path(getattr(state, "workspace_root", None) or workdir)
     workspace_resolved = workspace.resolve(strict=False)
@@ -606,8 +653,8 @@ def _work_roots(state: Any) -> tuple[list[Path], list[Path]]:
             _minimal_roots(readonly, carve_outs=writable))
 
 
-def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
-    """File editors and process tools see published manuscript versions read-only."""
+def _editor_roots(state: Any) -> tuple[list[Path], list[Path]]:
+    """Positive file grants, with published versions and source manuscripts protected."""
     from core.project_workspace import manuscript_publication_paths
     writable, readonly = _work_roots(state)
     managed = list(manuscript_publication_paths(state))
@@ -634,6 +681,23 @@ def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
     return writable, _minimal_roots(readonly, carve_outs=writable)
 
 
+def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
+    """Arbitrary code cannot enforce create-only writes inside a writable directory."""
+    from core.project_workspace import run_scratch_directory
+    from core.side_effect_contract import promised_read_only
+
+    if promised_read_only(state) is None:
+        return _editor_roots(state)
+    # Reuse the same checks on run-owned paths, including symlink rejection.
+    # A promise also narrows explicit external rw mounts and CLI workdirs.
+    writable, readonly = _work_roots(state)
+    scratch = run_scratch_directory(state).resolve()
+    if scratch not in writable or scratch in manifest_mount_paths(state, "ro"):
+        raise SandboxContractError("只读约束：本次运行的私有临时目录不可写。")
+    readonly.extend(root for root in writable if root != scratch)
+    return [scratch], _minimal_roots(readonly, carve_outs=[scratch])
+
+
 def manuscript_publisher_can_write(state: Any, path: Path) -> bool:
     """Only the native publisher writes exports, within its original workspace grants."""
     from core.project_workspace import manuscript_publication_paths
@@ -647,13 +711,17 @@ def manuscript_publisher_can_write(state: Any, path: Path) -> bool:
     return _effective_mode(layers, path) == "rw"
 
 
-def model_path_is_writable(state: Any, path: Path | str) -> bool:
-    """Query the same layered scope used by model processes and file tools."""
+def model_path_is_writable(state: Any, path: Path | str, *, create_only: bool = False) -> bool:
+    """An exclusive file create may use a node grant that code cannot receive."""
     from core.project_workspace import manuscript_publication_paths
+    from core.side_effect_contract import requires_new_evidence
     target = Path(path).resolve(strict=False)
     if any(target.is_relative_to(root) for root in manuscript_publication_paths(state)):
         return False
-    writable, readonly = model_tool_roots(state)
+    if create_only and requires_new_evidence(state, target):
+        writable, readonly = _editor_roots(state)
+    else:
+        writable, readonly = model_tool_roots(state)
     layers = [(root, "rw") for root in writable] + [(root, "ro") for root in readonly]
     return _effective_mode(layers, target) == "rw"
 
@@ -677,10 +745,37 @@ class ModelToolWall:
     """只读探查（:func:`shell_is_read_only`）：没有可写根，写下的东西一样都留不下。"""
 
 
+def research_read_grants(state: Any, *, managed: bool = False) -> tuple[Path, ...]:
+    """A read-only mount constrains writes. It does not restrict reads on the host."""
+    from core.project_workspace import run_scratch_directory
+
+    project = getattr(state, "project_worktree", None)
+    scoped = (getattr(state, "hook_state", None) or {}).get("_conversation_workspace")
+    if project is None:
+        if scoped:
+            raise SandboxContractError("Research command has no bound checkout")
+        return ()
+    project = Path(project).resolve(strict=True)
+    # Child researchers also run inside the authenticated checkout, but have
+    # their own private run and no conversation key.
+    if not scoped and not (project / ".research/workspace.json").is_file():
+        return ()
+    grants = [project]
+    root = Path(state.root).resolve()
+    private = [run_scratch_directory(state).absolute(), root / ".harness/python-packages"]
+    if managed:
+        private.extend(root.glob("python-bin-*"))
+    for path in private:
+        if path.is_dir() and path.resolve() == path:
+            grants.append(path)
+    return tuple(grants)
+
+
 def model_tool_wall(state: Any) -> ModelToolWall:
     """模型自己的两个执行工具用哪堵墙 —— 两个工具一个答案。
 
-    普通节点：自己的工作域和 scratch 可写，run 控制根与 worktree 其余只读（:func:`model_tool_roots`）。
+    普通节点：自己的工作域和 scratch 可写。承诺只读时只留 scratch；
+    项目、额外挂载与 run 控制文件均只读（:func:`model_tool_roots`）。
 
     **调度器（``shell_probe_only``）的写边界为空**（#1187，wangd 10-21 裁决）：项目、它的
     作用域 ``notes/``、run 目录、harness 的持久缓存一律写不进；唯一可写的是后端给每条命令
@@ -689,7 +784,8 @@ def model_tool_wall(state: Any) -> ModelToolWall:
     Python、CLI 与子进程读取/重算不受方法限制；真实持久写入由这条 OS 边界拒绝。
     """
     if shell_is_read_only(state):
-        return ModelToolWall([], [*readonly_overrides_for(state), Path(state.root).resolve()], ephemeral=True)
+        from core.project_workspace import private_run_roots
+        return ModelToolWall([], [*readonly_overrides_for(state), *private_run_roots(state)], ephemeral=True)
     writable, readonly = model_tool_roots(state)
     return ModelToolWall(writable, readonly)
 
@@ -860,6 +956,27 @@ def image_name() -> str:
     return ""
 
 
+def check_command_grants(state: Any, writable_roots: Sequence[Path | str], *, network_access: bool) -> bool:
+    """Check both launch paths and return whether the task requires a private cache."""
+    from core.runtime_capabilities import EXTERNAL_DOWNLOAD_CAPABILITY, has_runtime_capability
+    from core.side_effect_contract import promised_read_only
+
+    if network_access and not has_runtime_capability(state, EXTERNAL_DOWNLOAD_CAPABILITY):
+        raise SandboxContractError("Task constraints prohibit external retrieval or download.")
+    _checked_mounts(state)
+    if not promised_read_only(state):
+        return False
+    if not writable_roots:
+        return True
+    writable, readonly = model_tool_roots(state)
+    layers = [(root, "rw") for root in writable] + [(root, "ro") for root in readonly]
+    for root in writable_roots:
+        path = Path(root).resolve()
+        if _effective_mode(layers, path) != "rw" or any(ro.is_relative_to(path) for ro in readonly):
+            raise SandboxContractError("Read-only task commands may only write in private scratch.")
+    return True
+
+
 def _native_launch(
     payload_argv: Sequence[str],
     *,
@@ -872,6 +989,7 @@ def _native_launch(
     environment: Mapping[str, str] | None,
     capabilities: frozenset[str] = frozenset(),
     gpu_minors: tuple[int, ...] = (),
+    managed_command: bool = False,
 ):
     from core import isolation
 
@@ -879,6 +997,7 @@ def _native_launch(
         not isinstance(part, str) or "\x00" in part for part in payload_argv
     ):
         raise SandboxContractError("payload argv must be a non-empty string sequence")
+    private_cache = check_command_grants(state, writable_roots, network_access=network_access)
     applied = limits or SandboxLimits()
     applied.validate()
     raw_writable = _dedupe_paths(writable_roots)
@@ -891,6 +1010,7 @@ def _native_launch(
     if workdir is None or not workdir.is_dir():
         raise SandboxContractError(f"sandbox cwd does not exist or is not a directory: {cwd}")
     backend = isolation.select_backend()
+    grants = research_read_grants(state, managed=True) if managed_command else ()
     spec = isolation.CommandSpec(
         argv=tuple(payload_argv),
         cwd=str(workdir),
@@ -899,6 +1019,8 @@ def _native_launch(
         limits=applied,
         environment=environment,
         network_access=bool(network_access),
+        private_cache=private_cache or bool(grants),
+        read_grants=grants,
         capabilities=frozenset(capabilities), gpu_minors=gpu_minors,
     )
     launch = backend.prepare(spec, state=state)
@@ -1233,7 +1355,7 @@ def prepare_launch(
     environment = {**(environment or {}), **gpu_env}
     if not detached:
         return _native_launch(
-            payload_argv, state=None, cwd=cwd, writable_roots=writable_roots,
+            payload_argv, state=state, cwd=cwd, writable_roots=writable_roots,
             readonly_roots=readonly_roots, limits=limits, network_access=network_access,
             environment=environment, capabilities=opened,
         )
@@ -1247,9 +1369,9 @@ def prepare_launch(
         if not managed_command and (stdout_path is None or stderr_path is None):
             raise SandboxContractError("detached jobs need stdout_path and stderr_path")
         inner = _native_launch(
-            payload_argv, state=state if managed_command else None, cwd=cwd, writable_roots=writable_roots,
+            payload_argv, state=state, cwd=cwd, writable_roots=writable_roots,
             readonly_roots=readonly_roots, limits=limits, network_access=network_access,
-            environment=environment, capabilities=opened,
+            environment=environment, capabilities=opened, managed_command=managed_command,
             gpu_minors=tuple(d.minor for d in assignment.devices) if assignment else (),
         )
         abort.callback(inner.cleanup)

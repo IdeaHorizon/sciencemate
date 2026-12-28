@@ -4,8 +4,8 @@ Windows 上没有 seatbelt、没有 Landlock、没有 cgroup。守同一批不�
 原语是（RFC #848 §11 真机验证过）：
 
 * **Low IL 主令牌**：把载荷令牌降到 Low（降自己不需要管理员）。Low-IL 进程写不了默认
-  （Medium）标签的对象 —— 也就是整块盘。可写根用 ``icacls /setintegritylevel (OI)(CI)L``
-  打 Low 标签**punch 出洞**。→ WRITE_BOUNDARY。
+  （Medium）标签的对象。由启动器按最终目录规则核实每个对象，仅修正不符的 Low / Medium 标签。
+  每个已有对象独立核验。目录通知不保证覆盖通过外部硬链接发生的权限变化。
 * **可写根下的 ``.git`` 打 Medium 标签**：Medium ≥ Low，Low-IL 写不进；给对象打不高于
   自己令牌的标签不需要特权（打 High 才要 SeRelabelPrivilege=管理员，非管理员打 High 会
   静默失败 —— git_unwritable 一度探针为 false 就栽在这）。→ GIT_UNWRITABLE。
@@ -152,6 +152,10 @@ class Win32Backend:
                     "Windows cannot verify read-only files and directories (readonly_carveout). "
                     "Run python -I core/isolation/_win32_exec.py probe before retrying."
                 )
+        if spec.restrict_reads:
+            raise IsolationContractError(
+                "Native Windows cannot restrict file reads for this action. "
+                "Use a WSL target with an available Linux sandbox.")
         scratch_dir = private_scratch()
         layers = write_layers(spec.writable_roots, spec.readonly_roots, scratch_dir=scratch_dir,
                               persistent_cache=spec.persistent_cache)

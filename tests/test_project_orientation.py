@@ -104,7 +104,8 @@ def test_node_readme_first_line_is_amplified(tmp_path):
 def test_every_node_harness_enables_it():
     """扫盘不变量：新节点接入时默认获得定向层，漏了就红。
 
-    唯一的例外是**机械算出来的**，不是名单：自己换掉框架 loop 的节点。
+    独立编辑只能看到 Writing 派发的材料，必须隔离项目定向。
+    其余节点按实际执行的 loop 判断。
     `project_orientation` 靠 `on_turn_start` 往对话里注入消息，而 loop hook 只由
     `core.agent_loop.run_loop` 触发 —— executor 对 custom loop 是直接 dispatch
     的（`core/executor.py` 的 custom 分支），那条路上一个 hook 都不会跑。在那种
@@ -116,13 +117,15 @@ def test_every_node_harness_enables_it():
     `test_custom_loop_declares_no_inert_hooks.py`：换掉 loop 的节点不许再声明
     hook —— 否则这里的豁免就成了一个可以偷偷躺着假配置的洞。
     """
+    from core.agent_loop import resolve_enabled_hook_names
     from core.custom_loop import runs_the_framework_loop
     from core.loader import list_harnesses, load_harness
 
-    missing = [n for n in list_harnesses()
-               if runs_the_framework_loop(n)
-               and "project_orientation" not in (load_harness(n).loop_hooks or [])]
-    assert not missing, f"这些节点没接定向层：{missing}"
+    assert runs_the_framework_loop("editor")
+    for name in list_harnesses():
+        if runs_the_framework_loop(name):
+            hooks = resolve_enabled_hook_names(load_harness(name))
+            assert ("project_orientation" in hooks) == (name != "editor"), name
 
 
 def test_orientation_carries_the_execution_context_facts(tmp_path):

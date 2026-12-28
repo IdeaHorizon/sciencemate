@@ -8,6 +8,7 @@ import {
   BarChart3,
   Bot,
   BookOpen,
+  Database,
   Info,
   Search,
   Server,
@@ -34,6 +35,7 @@ const RESEARCH_ITEMS: SettingsNavigationItem[] = [
   { href: "/settings/models", label: { zh: "模型与密钥", en: "Models & keys" }, description: { zh: "默认模型、并发上限、地址与密钥", en: "Default model, concurrency limits, endpoints and keys" }, keywords: "llm api key provider gateway model concurrency parallel 模型 密钥 角色 并发 并行", Icon: Bot },
   { href: "/settings/runtimes", label: { zh: "算力与环境", en: "Compute & runtimes" }, description: { zh: "本机算力与远程服务器", en: "Local compute and remote servers" }, keywords: "ssh server runtime remote backend update compute gpu cpu 服务器 远程 算力 环境 节点 后端更新 检查更新", Icon: Server },
   { href: "/settings/research", label: { zh: "个人指令", en: "Instructions" }, description: { zh: "回答偏好与长期指令", en: "Response style and standing instructions" }, keywords: "agent citation language instructions reproducibility profile 指令 偏好 引用", Icon: Sparkles },
+  { href: "/settings/knowledge", label: { zh: "知识库", en: "Knowledge base" }, description: { zh: "后台整理项目知识库", en: "Curate project knowledge in the background" }, keywords: "curator curation kb evidence index 后台整理 项目知识库 证据 索引 分歧", Icon: Database },
   { href: "/settings/skills", label: { zh: "技能库", en: "Skills" }, description: { zh: "导入与管理研究技能", en: "Import and manage research skills" }, keywords: "skill skills import 技能 导入", Icon: BookOpen },
 ];
 

@@ -260,6 +260,11 @@ class WslBackend:
         return str(self._report.get("job_loopback") or "host_shared")
 
     @property
+    def restricted_read_mechanism(self) -> str:
+        self._probe()
+        return str(self._report.get("restricted_read_mechanism") or "none")
+
+    @property
     def write_boundary_scope(self) -> str:
         self._probe()
         return str(self._report.get("write_boundary_scope") or "none")
@@ -291,6 +296,10 @@ class WslBackend:
             raise IsolationContractError(
                 f"the wsl:{self.distro} target cannot enforce the write boundary (I1): "
                 f"{self._reason or 'probe gave no answer'}")
+        if spec.restrict_reads and self.restricted_read_mechanism != "bwrap":
+            raise IsolationContractError(
+                f"wsl:{self.distro} did not report restricted read support. "
+                "Check the target's bubblewrap and runtime installation.")
         assert self._entry_linux is not None
         limits = spec.limits
         ident = uuid.uuid4().hex[:16]
@@ -315,6 +324,9 @@ class WslBackend:
             "capabilities": sorted(spec.capabilities),
             "ephemeral": bool(spec.ephemeral),
             "private_cache": spec.private_cache,
+            "staged_workspace": spec.staged_workspace,
+            "restricted_reads": spec.restricted_reads,
+            "read_grants": [self.to_linux(p) for p in spec.read_grants],
         }
         handoff = Path(tempfile.mkdtemp(prefix="hf-wsl-"))
         spec_file = handoff / "spec.json"

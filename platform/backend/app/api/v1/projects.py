@@ -4,7 +4,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -103,11 +103,16 @@ async def _project_response(db: AsyncSession, user: User, project: Project) -> d
     from app.policies import stewards_it
     from app.services.project_repository import get_project_repository, run_in_repository_thread
 
-    root_folder = await run_in_repository_thread(get_project_repository().project_path, str(project.id))
+    from app.services.project_locations import ProjectLocationError
+    try:
+        root_folder = await run_in_repository_thread(get_project_repository().project_path, str(project.id))
+    except ProjectLocationError:
+        # A replaced folder must not take unrelated projects out of the list.
+        root_folder = None
 
     return {
         **ProjectResponse.model_validate(project).model_dump(),
-        "root_folder": str(root_folder),
+        "root_folder": str(root_folder) if root_folder else None,
         "mine": mine,
         "can_archive": await stewards_it(db, user, project),
         "capabilities": capabilities,
@@ -694,9 +699,24 @@ async def get_project_repository_tree(
     repository = get_project_repository()
     try:
         if view == "materials":
-            return await run_in_repository_thread(
+            from app.services.turn_inputs import upload_claims
+            inventory = await run_in_repository_thread(
                 repository.material_inventory, project_id, session_id=session_id,
             )
+            # Project viewers may see shared inputs. Drafts and retry handles
+            # belong only to the actor who actually uploaded those bytes.
+            rows = [row for row in inventory["entries"]
+                    if not row.get("staged") or row.get("uploadedBy") == str(user.id)]
+            if session_id and any(row.get("staged") for row in rows):
+                claims = await upload_claims(db, session_id, user.id)
+                for row in rows:
+                    if row.get("staged") and (claim := claims.get(row["uploadId"])):
+                        if row["uploadId"] in claim.explicit_only:
+                            continue
+                        del row["uploadId"]
+                        if claim.retryable:
+                            row["retryOf"] = claim.input_id
+            return {"entries": rows}
         listing = await run_in_repository_thread(
             repository.file_tree, project_id, session_id=session_id, path=path, expanded=expanded or (),
         )
@@ -743,6 +763,7 @@ async def get_project_repository_raw(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     lang: Language = Depends(language_on_screen),
+    run_id: Annotated[str | None, Query(alias="runId", max_length=128)] = None,
 ) -> Response:
     """工作区文件的**字节**出口 —— 图、PDF、以及任何非文本产出。
 
@@ -771,6 +792,22 @@ async def get_project_repository_raw(
         run_in_repository_thread,
     )
 
+    # A historical message denotes the producing run's workspace. Resolve it
+    # server-side, never trust a path or a workspace supplied by the message.
+    pin = {}
+    if run_id is not None:
+        from app.models.execution import Run
+
+        run = await db.get(Run, run_id)
+        if not session_id or not run or run.project_id != project_id or run.session_id != session_id:
+            raise HTTPException(404, "Unknown research run")
+        origin = ((run.summary or {}).get("researchWorkspace") or {}).get("id")
+        if origin:
+            pin["origin"] = origin
+        else:
+            session = await db.get(SessionProjection, session_id)
+            if (session.platform_context_snapshot or {}).get("automaticWorkspace"):
+                raise HTTPException(404, "Unknown research workspace")
     try:
         safe, body = await run_in_repository_thread(
             get_project_repository().read_worktree_bytes,
@@ -778,6 +815,7 @@ async def get_project_repository_raw(
             path,
             session_id=session_id,
             max_bytes=settings.project_file_preview_max_bytes,
+            **pin,
         )
     # 顺序要紧：TooLarge 是 ProjectRepositoryError 的子类，放在后面永远走不到，
     # "文件太大"就会被报成"文件不存在"。

@@ -199,6 +199,53 @@ test("personal research settings use an authenticated atomic replace contract", 
   assert.equal(new Headers(requests[1].init?.headers).get("Authorization"), "Bearer session-token");
 });
 
+test("background curation only patches the live knowledge base preference", async () => {
+  const client = new ApiClient((async (input: string | URL | Request, init?: RequestInit) => {
+    assert.match(String(input), /\/settings\/research$/);
+    assert.equal(init?.method, "PATCH");
+    assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer session-token");
+    assert.deepEqual(JSON.parse(String(init?.body)), { background_curation: false });
+    return Response.json({ background_curation: false });
+  }) as typeof fetch);
+  client.setToken("session-token");
+  assert.equal((await client.setBackgroundCuration(false)).background_curation, false);
+});
+
+test("older runtimes keep their own latest instructions when curation changes", async () => {
+  const current = {
+    response_language: "en", citation_style: "numeric", evidence_standard: "strict",
+    memory_enabled: false, instructions: [{ title: "Preserve this", instruction: "Cite evidence." }],
+    background_curation: false,
+  };
+  const methods: string[] = [];
+  const client = new ApiClient(async (_input, init) => {
+    const method = init?.method ?? "GET";
+    methods.push(method);
+    assert.equal(new Headers(init?.headers).get("X-Project"), "remote-project");
+    if (method === "PATCH") {
+      client.askingAbout({ project: null });
+      return Response.json({ detail: "Method Not Allowed" }, { status: 405 });
+    }
+    if (method === "GET") return Response.json({ ...current, effective_layers: [], updated_at: null });
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(body, { ...current, background_curation: true });
+    return Response.json(body);
+  });
+  client.askingAbout({ project: "remote-project" });
+  assert.equal((await client.setBackgroundCuration(true)).background_curation, true);
+  assert.deepEqual(methods, ["PATCH", "GET", "PUT"]);
+});
+
+test("a failed curation save never replays unrelated settings", async () => {
+  const methods: string[] = [];
+  const client = new ApiClient(async (_input, init) => {
+    methods.push(init?.method ?? "GET");
+    return Response.json({ detail: "Unavailable" }, { status: 503 });
+  });
+  await assert.rejects(client.setBackgroundCuration(true));
+  assert.deepEqual(methods, ["PATCH"]);
+});
+
 test("settings center contracts use authenticated canonical endpoints and methods", async () => {
   const requests: Array<{ input: string; init?: RequestInit }> = [];
   const interfaceSettings = {
@@ -393,4 +440,19 @@ test("a delayed challenge cannot discard a newer local login", async () => {
   assert.equal(client.authToken(), "new");
   await client.fetchWithAuth("/api/v1/auth/me");
   assert.equal(client.hasToken(), false);
+});
+
+
+test("execution choices follow this project and only the target is written", async () => {
+  const requests: { url: string; init: RequestInit }[] = [];
+  const client = new ApiClient((async (input, init) => {
+    requests.push({ url: String(input), init: init ?? {} });
+    return new Response(JSON.stringify({ targets: [] }));
+  }) as typeof fetch);
+  client.askingAbout({ project: "another-project" });
+  await client.listExecutionTargets("selected");
+  assert.equal(new Headers(requests[0].init.headers).get("X-Project"), "selected");
+  await client.updateProjectConfig("selected", { execution_target: "wsl:Ubuntu" });
+  assert.match(requests[1].url, /projects\/selected\/config$/);
+  assert.deepEqual(JSON.parse(String(requests[1].init.body)), { execution_target: "wsl:Ubuntu" });
 });

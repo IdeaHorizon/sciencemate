@@ -17,7 +17,7 @@ from app.services.local_storage import windows_drives
 from app.services.say import SaidToAPerson
 
 
-class ProjectLocationError(SaidToAPerson):
+class ProjectLocationError(SaidToAPerson, RuntimeError):
     """An unusable project address, with a message suitable for the creation form."""
 
 
@@ -29,14 +29,16 @@ class ProjectLocations:
         # IDs are checked by GitProjectRepository before reaching this boundary.
         return self.default_parent / ".locations" / f"{project_id}.json"
 
-    def custom_root(self, project_id: str) -> Path | None:
+    def _record(self, project_id: str) -> dict | None:
         entry = self._entry(project_id)
         try:
+            if entry.resolve() != entry:
+                raise ValueError("redirected project location record")
             record = json.loads(entry.read_text(encoding="utf-8"))
             root = Path(record["root_folder"])
             if record["project_id"] != project_id or not root.is_absolute():
                 raise ValueError("invalid project location")
-            return root
+            return record
         except FileNotFoundError:
             return None
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -46,8 +48,36 @@ class ProjectLocations:
                 "Check the application data directory.",
             ) from exc
 
+    def custom_root(self, project_id: str) -> Path | None:
+        record = self._record(project_id)
+        return Path(record["root_folder"]) if record else None
+
     def root(self, project_id: str) -> Path:
-        return self.custom_root(project_id) or self.default_parent / project_id
+        record = self._record(project_id)
+        root = Path(record["root_folder"]) if record else self.default_parent / project_id
+        # A disconnected drive keeps its recorded address. A replacement at
+        # that address must not silently inherit access to an earlier project.
+        identity = record and record.get("directory_id")
+        if root.resolve() != root or (
+            identity and root.exists() and self._identity(root) != identity
+        ):
+            raise ProjectLocationError(
+                "项目文件夹已被替换或重定向，请恢复原文件夹后重试。",
+                en="The project folder changed. Restore the original folder and retry.",
+            )
+        return root
+
+    @staticmethod
+    def _identity(path: Path) -> list[int]:
+        info = path.stat(follow_symlinks=False)
+        return [info.st_dev, info.st_ino]
+
+    def created_here(self, project_id: str) -> bool:
+        """An adopted address proves where research lives, not ownership of its directory."""
+        record = self._record(project_id)
+        return record is None or (
+            record.get("origin") == "created" and bool(record.get("directory_id"))
+        )
 
     def custom_roots(self) -> dict[str, Path]:
         """Explicit addresses for maintenance; moving app data must preserve these roots."""
@@ -71,7 +101,7 @@ class ProjectLocations:
         return roots
 
     def prepare(self, project_id: str, root_folder: str | None) -> Path:
-        existing = self.custom_root(project_id)
+        existing = self.root(project_id) if self.custom_root(project_id) else None
         if existing and not (existing / ".git").is_dir():
             raise ProjectLocationError(
                 "项目的根文件夹暂时不可用，请连接对应磁盘或恢复该文件夹后重试。",
@@ -117,15 +147,34 @@ class ProjectLocations:
             ) from exc
         return candidate
 
-    def register(self, project_id: str, root: Path) -> None:
+    def register(self, project_id: str, root: Path, staged: Path | None = None) -> None:
         if root == self.default_parent / project_id:
             return
+        self._store(project_id, {
+            "project_id": project_id, "root_folder": str(root),
+            "origin": "created" if staged else "recovered",
+            "directory_id": self._identity(staged or root),
+        })
+
+    def copy_address_to(self, project_id: str, target: ProjectLocations) -> None:
+        # Relocating app data must neither grant ownership nor recapture the
+        # identity of an offline or replaced external drive.
+        record = self._record(project_id)
+        if record is not None:
+            target._store(project_id, record)
+
+    def _store(self, project_id: str, record: dict) -> None:
         entry = self._entry(project_id)
+        if entry.resolve() != entry:
+            raise ProjectLocationError(
+                "项目地址记录已重定向，未写入。",
+                en="The project address record was redirected. Nothing was written.",
+            )
         entry.parent.mkdir(parents=True, exist_ok=True)
         temporary = entry.with_suffix(f".{uuid4().hex}.tmp")
         try:
             with temporary.open("x", encoding="utf-8") as stream:
-                json.dump({"project_id": project_id, "root_folder": str(root)}, stream)
+                json.dump(record, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             temporary.replace(entry)

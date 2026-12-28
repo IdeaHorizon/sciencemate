@@ -43,7 +43,7 @@ from shared.tools.library.python_exec import (
     _with_matplotlib_font_preamble,
 )
 try:
-    from . import bash_semantics as _bash_semantics
+    from . import bash_semantics as _bash_semantics, shell_plan
     from . import timeout_escalation as _te
     from .bash_paths import (
         bash_execution_target, is_bash_absolute, normalize_bash_path,
@@ -64,7 +64,7 @@ try:
         validate_path_roles,
     )
 except ImportError:  # loaded as top-level ``tools.safe_bash`` by node runtime
-    from tools import bash_semantics as _bash_semantics
+    from tools import bash_semantics as _bash_semantics, shell_plan
     from tools import timeout_escalation as _te
     from tools.bash_paths import (
         bash_execution_target, is_bash_absolute, normalize_bash_path,
@@ -151,46 +151,45 @@ _PATH_TOKEN_RE = r"(?:\"[^\"]+\"|'[^']+'|[^\s;&|]+)"
 # 一刀切会把大量正常命令拦腰截断。
 WORKDIR_UNAVAILABLE = "required_workdir_unavailable"
 DEFAULT_WORKDIR_UNAVAILABLE = "default_workdir_unavailable"
-_CD_FAILFAST_RC = 73
-_CD_FAILFAST_MARKER = "__HF_REQUIRED_WORKDIR_UNAVAILABLE__"
-
-#: 语句开头、且后面不接 `||` 的 `cd`——`cd x || fallback` 是显式容错写法，
-#: 改写它等于破坏调用方本来就写对的语义，故排除。
-_CD_STMT_RE = re.compile(
-    rf"(?:^|(?<=\n)|(?<=;)|(?<=&&))(\s*)cd\s+((?:--\s+)?{_PATH_TOKEN_RE})\s*(?=$|[\n;]|&&)"
-)
+_CD_FAILFAST_RC = shell_plan.CD_FAILFAST_RC
+_CD_FAILFAST_MARKER = shell_plan.CD_FAILFAST_MARKER
 
 
 def _harden_leading_cd(cmd: str) -> tuple[str, list[str]]:
-    """把语句开头的 `cd <dir>` 改写成进不去就退出，返回 (新命令, 被加固的目标)。
+    plan = shell_plan.prepare(cmd)
+    return plan.command, list(plan.cd_targets)
 
-    只扫第一个 heredoc 操作符之前的部分：heredoc 正文是**数据**，里面出现的
-    `cd` 属于将要写出的文件内容，改写它就是篡改产物。
+
+def _script_line_ending_error(cmd: str | shell_plan.BashPlan, cwd: str, *,
+                              witness: dict | None = None) -> dict | None:
+    """A statically bound script is an input file, never normalize it in place.
+
+    Only diagnose a known mismatch in a bounded read of a cwd-local file.
+    Do not try to evaluate a selector in the host process.
     """
-    if not cmd or "cd" not in cmd:
-        return cmd, []
-    heredoc = cmd.find("<<")
-    head, tail = (cmd[:heredoc], cmd[heredoc:]) if heredoc >= 0 else (cmd, "")
-    hardened: list[str] = []
-
-    def _rewrite(m: re.Match) -> str:
-        target = m.group(2).strip()
-        if target in {"-", "--"} or target.startswith("-") and not target.startswith("--"):
-            return m.group(0)
-        operand = target[2:].strip() if target.startswith("--") else target
-        if not operand:
-            return m.group(0)
-        hardened.append(operand)
-        # 失败路径本身由 bash 的 `cd` 打到 stderr（"cd: <dir>: No such file
-        # or directory"），这里只补一个机器可判的标记 + 硬退出；不重复 echo
-        # 操作数，免得把 "$VAR" 这类带引号的原始 token 拼进双引号里拼坏。
-        return (
-            f"{m.group(1)}cd -- {operand} || {{ "
-            f"echo '{_CD_FAILFAST_MARKER}' >&2; "
-            f"exit {_CD_FAILFAST_RC}; }} "
-        )
-
-    return _CD_STMT_RE.sub(_rewrite, head) + tail, hardened
+    if not cwd or (os.name == "nt" and not uses_wsl_paths()):
+        return None
+    entry = shell_plan.prepare(cmd).script
+    if not entry or not entry.path:
+        return None
+    token, direct = entry.path, entry.direct
+    try:
+        base = Path(cwd).resolve(strict=True)
+        path = (base / token).resolve(strict=True)
+        if (not path.is_relative_to(base) or shell_plan.is_sensitive_path(path)
+                or not path.is_file() or path.stat().st_nlink != 1):
+            return None
+        limit = shell_plan.script_probe.LIMIT
+        with path.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size > limit:
+                line, reason = shell_plan.script_probe.inspect_stream(handle, direct)
+                if reason and witness is not None:
+                    witness["shell_script_unchecked"] = {"reason": reason}
+                return shell_plan._script_error(token, line) if line else None
+            raw = handle.read(limit + 1)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return shell_plan.script_error((token, direct), raw)
 
 
 def _default_workdir_failure(stage: str, exc: Exception) -> dict:
@@ -812,6 +811,7 @@ async def _exec_and_log(
     execution_params: Any = None,
     input_observation: dict[str, Any] | None = None,
     _read_only_check: bool = False,
+    prepared_cd: list[str] | None = None,
 ) -> dict:
     """在强制 RunAttempt 容器内执行命令，并落盘可用的 stdout/stderr。
 
@@ -955,7 +955,11 @@ async def _exec_and_log(
         except Exception:
             pass
         return workdir_error
-    cmd, hardened_cd = _harden_leading_cd(cmd)
+    if prepared_cd is None:
+        # Internal callers that did not go through safe_run_bash.
+        cmd, hardened_cd = _harden_leading_cd(cmd)
+    else:
+        hardened_cd = prepared_cd
     try:
 
         # 没传 cwd 时落在本 run 的 run_root，而不是框架的 workspace_root。
@@ -1206,25 +1210,30 @@ async def _exec_and_log(
                     returncode=returncode, cmd_preview=cmd[:200], **diagnosis)
             except Exception:
                 pass
-    if (returncode == _CD_FAILFAST_RC
-            and _CD_FAILFAST_MARKER in err and hardened_cd):
+    failed_cd = None
+    failed_index = None
+    if hardened_cd and _CD_FAILFAST_MARKER in err:
+        markers = re.compile(re.escape(_CD_FAILFAST_MARKER) + r":([0-9]{1,8})\r?(?:\n|$)")
+        indices = [int(i) for i in markers.findall(err)]
+        if indices and 1 <= indices[-1] <= len(hardened_cd):
+            failed_index = indices[-1]
+            failed_cd = hardened_cd[failed_index - 1]
+        err = markers.sub("", err)
+    if returncode == _CD_FAILFAST_RC and failed_cd is not None:
         res["status"] = "error"
         res["reason"] = WORKDIR_UNAVAILABLE
-        res["blocker"] = {"kind": WORKDIR_UNAVAILABLE, "target": hardened_cd[0]}
+        res["blocker"] = {"kind": WORKDIR_UNAVAILABLE, "target": failed_cd,
+                          "cd_index": failed_index}
         res["error"] = (
-            "⛔ 命令内的 `cd` 进入工作目录失败，其后语句未执行。\n"
-            f"目标：{hardened_cd[0]}\n"
-            "工作目录不是命令文本的一部分：请用 `cwd=<运行目录>` 参数声明它，"
-            "命令内改用相对路径；目录尚不存在时先单独 `mkdir -p`。")
+            f"命令内的 cd 语句失败，目标为 {failed_cd}。当前 Shell 已停止。\n"
+            "请结合 stderr 检查目录及该语句的重定向。若仅探测目录，请用 if cd 或显式 || 处理失败。")
         try:
             state.append_transcript(
                 "required_workdir_unavailable", tool=tool_name,
-                target=hardened_cd[0], source="inline_cd",
+                target=failed_cd, cd_index=failed_index, source="inline_cd",
                 cmd_preview=cmd[:200])
         except Exception:
             pass
-    err = err.replace(_CD_FAILFAST_MARKER + "\n", "").replace(
-        _CD_FAILFAST_MARKER, "")
     res["stderr_tail"] = err[-_STDERR_TAIL:]
     _attach_diagnosis(res, stdout=out, stderr=err)
 
@@ -1234,7 +1243,8 @@ async def _exec_and_log(
             state.hook_state["_bash_seq"] = seq
             command_sha8 = hashlib.sha256(cmd.encode("utf-8")).hexdigest()[:8]
             logdir = experiment_output_dir(state, "runtime/logs", create=True)
-            lp = logdir / f"{seq:04d}_{command_sha8}.log"
+            from core.project_workspace import checked_output_path
+            lp = checked_output_path(logdir.resolve() / f"{seq:04d}_{command_sha8}.log")
             content = (
                 f"# cmd: {cmd}\n# workdir: {effective_cwd}\n"
                 f"# workdir_authority: {res['workdir_authority']}\n"
@@ -1883,6 +1893,19 @@ def _classify_write_path(
             # grant may authorize a precise external environment. Roles alone
             # and bypass mode never provide that authority.
             workspace_root = project_workspace_dir(state)
+            if (not remote and workspace_root is not None
+                    and role.source.startswith("framework:experiment_")):
+                from core.project_workspace import private_node_work_directory
+                from core.sandbox import model_path_is_writable
+                from core.side_effect_contract import promised_read_only
+
+                # A private read-only run's runtime/build is intentionally
+                # outside the project. The actual Core grant still decides.
+                private = private_node_work_directory(state)
+                if (_under(role.path, str(private)) and _under(p, str(private))
+                        and promised_read_only(state)
+                        and model_path_is_writable(state, p)):
+                    return "safe", f"private {role.role}: {role.path}"
             if (workspace_root is not None
                     and not remote
                     and not _under(p, str(workspace_root))
@@ -2264,7 +2287,7 @@ def _scope_guard_tool_name(kind: str) -> str:
     }.get(kind, f"safe_{kind}")
 
 
-def _registration_candidate(target: str, op: str | None) -> str | None:
+def _registration_candidate(target: str, op: str | None, *, directory: bool = False) -> str | None:
     """Which directory a human approval should register, if any.
 
     A file operand registers its parent directory: approving a write to
@@ -2274,14 +2297,17 @@ def _registration_candidate(target: str, op: str | None) -> str | None:
     """
     if not target or target == UNRESOLVED or not os.path.isabs(target):
         return None
-    if os.path.isdir(target):
+    # A not-yet-created directory is still a directory. Its parent can
+    # contain unrelated workspaces and must never become the requested root.
+    if (directory or op in {"mkdir", "unzip", "rmdir", "cwd"}
+            or op in _MUTATING_BUILD_HEADS or os.path.isdir(target)):
         return target
     parent = os.path.dirname(target.rstrip("/"))
     return parent or None
 
 
 def _register_approved_write_root(state: Any, target: str,
-                                  op: str | None) -> str | None:
+                                  op: str | None, *, approved_root: str | None = None) -> str | None:
     """Promote a human-approved path into a durable, run-scoped writable role.
 
     A one-shot grant keyed on the command text is consumed by the retry and
@@ -2292,7 +2318,7 @@ def _register_approved_write_root(state: Any, target: str,
     its contents may be cleared"; removing the directory itself still asks,
     and it confers none of build_root/run_root's activity semantics.
     """
-    path = _registration_candidate(target, op)
+    path = approved_root or _registration_candidate(target, op)
     if path is None:
         return None
     try:
@@ -2336,12 +2362,16 @@ def _register_approved_write_root(state: Any, target: str,
 
 
 def _scope_authorization_text(*, kind: str, cmd: str, cwd: str | None,
-                              target: str, scope: str, op: str | None) -> str:
+                              target: str, scope: str, op: str | None,
+                              grant_root: str | None = None) -> str:
     """Build a node-local exact grant key without changing framework APIs."""
+    if grant_root is None and scope in _SCOPE_REGISTRABLE:
+        grant_root = _registration_candidate(target, op)
+    root_binding = f"registers_root={grant_root}\n" if grant_root else ""
     shell_target = f"execution_target={bash_execution_target().spec}\n" if kind == "bash" else ""
     return (
         f"scope_guard:{kind}\ncommand={cmd}\n"
-        f"{shell_target}cwd={_norm_path(cwd) if cwd else ''}\n"
+        f"{shell_target}{root_binding}cwd={_norm_path(cwd) if cwd else ''}\n"
         f"target={_norm_path(target)}\nscope={scope}\nop={op or ''}"
     )
 
@@ -2349,7 +2379,7 @@ def _scope_authorization_text(*, kind: str, cmd: str, cwd: str | None,
 def _scope_guard_authorization(
         state: Any, *, kind: str, cmd: str, cwd: str | None,
         target: str, scope: str, reason: str, op: str | None,
-        preview: str | None = None,
+        preview: str | None = None, directory: bool = False,
 ) -> tuple[bool, dict | None]:
     """Check or request a single-use path authorization.
 
@@ -2359,13 +2389,14 @@ def _scope_guard_authorization(
     """
     if scope not in _SCOPE_APPROVAL_SCOPES:
         return False, None
+    grant_root = None
     if scope in _SCOPE_REGISTRABLE:
         try:
             from .subprocess_policy import overlaps_project_worktree
         except ImportError:
             from tools.subprocess_policy import overlaps_project_worktree
 
-        grant_root = _registration_candidate(target, op)
+        grant_root = _registration_candidate(target, op, directory=directory)
         if grant_root and overlaps_project_worktree(state, grant_root):
             return False, _scope_guard_error(
                 cmd, "outside_project_workspace",
@@ -2375,11 +2406,11 @@ def _scope_guard_authorization(
     if _danger.bypass_enabled():
         return False, None
     approval_text = _scope_authorization_text(
-        kind=kind, cmd=cmd, cwd=cwd, target=target, scope=scope, op=op)
+        kind=kind, cmd=cmd, cwd=cwd, target=target, scope=scope, op=op, grant_root=grant_root)
     if _danger.is_confirmed(state, approval_text):
         registered = None
         if scope in _SCOPE_REGISTRABLE:
-            registered = _register_approved_write_root(state, target, op)
+            registered = _register_approved_write_root(state, target, op, approved_root=grant_root)
         try:
             state.append_transcript(
                 "scope_guard_bash_approved_once"
@@ -2393,7 +2424,7 @@ def _scope_guard_authorization(
         return True, None
     return False, _scope_guard_error(
         cmd, scope, reason, target, state=state, kind=kind, op=op,
-        preview=preview, approval_required=True, approval_text=approval_text)
+        preview=preview, approval_required=True, approval_text=approval_text, grant_root=grant_root)
 
 
 def _scope_guard_error(cmd_or_path: str, scope: str, reason: str, target: str,
@@ -2401,7 +2432,8 @@ def _scope_guard_error(cmd_or_path: str, scope: str, reason: str, target: str,
                        op: str | None = None,
                        preview: str | None = None,
                        approval_required: bool = False,
-                       approval_text: str | None = None) -> dict:
+                       approval_text: str | None = None,
+                       grant_root: str | None = None) -> dict:
     """构造 scope_guard 拦截结果，并在同一处发审计事件。
 
     事件发射必须跟返回值绑死：2026-07 实测 run 1785469523-90f86c 里三次拦截
@@ -2438,9 +2470,8 @@ def _scope_guard_error(cmd_or_path: str, scope: str, reason: str, target: str,
             # which one they are answering.  A plain undeclared path becomes a
             # run-scoped writable root so the same directory stops asking; every
             # other scope stays bound to this one command.
-            registrable = scope in _SCOPE_REGISTRABLE
-            grant_root = (_registration_candidate(target, op)
-                          if registrable else None)
+            if grant_root is None and scope in _SCOPE_REGISTRABLE:
+                grant_root = _registration_candidate(target, op)
             if grant_root:
                 question = (
                     f"⚠️ 命令要写入未声明的路径。是否把 {grant_root} "
@@ -3550,7 +3581,7 @@ def _inline_python_write_targets(tokens: list[str], base: str) -> list[str]:
 
 
 def _pip_install_write_targets(
-    tokens: list[str], base: str,
+    tokens: list[str], base: str, *, directories: set[str] | None = None,
 ) -> list[str] | None:
     """投影 pip/python -m pip install 的显式安装、报告与缓存目的地。"""
     if not tokens:
@@ -3576,6 +3607,11 @@ def _pip_install_write_targets(
         for value in values
         if value != "-" and "__hf_dynamic__" not in value
     ]
+    if directories is not None:
+        dir_flags = path_flags - {"--report"}
+        destinations, _ = _option_path_values(synthetic, dir_flags, equals_flags=dir_flags)
+        directories.update(_containment_target(value, base) for value in destinations
+                           if value != "-" and "__hf_dynamic__" not in value)
     if (
         missing
         or any("__hf_dynamic__" in value for value in values)
@@ -3883,9 +3919,9 @@ _TAR_CAPABILITY_PROBE_FLAGS = frozenset({"--version", "--help"})
 
 
 def _tar_write_targets(
-    tokens: list[str], base: str,
+    tokens: list[str], base: str, *, directories: set[str] | None = None,
 ) -> tuple[list[str], bool]:
-    """按 tar 操作模式区分归档写入、解压目录与只读列表。"""
+    """Distinguish the archive file from an extraction directory."""
     if _is_exact_capability_probe(
         tokens[1:], flags=_TAR_CAPABILITY_PROBE_FLAGS,
     ):
@@ -4036,6 +4072,8 @@ def _tar_write_targets(
             if directory != UNRESOLVED
             else UNRESOLVED
         )
+        if directories is not None:
+            directories.add(targets[-1])
     if unresolved:
         targets.append(UNRESOLVED)
     if modes == {"c"} and archive == "-" and not unresolved and stdout_create_options_safe:
@@ -4121,7 +4159,7 @@ def _ar_archive_targets(tokens: list[str], base: str) -> list[str]:
 
 def _extract_write_targets(
         segment: str, base: str, *,
-        opaque: bool = False) -> tuple[str, list[str], bool]:
+        opaque: bool = False, directories: set[str] | None = None) -> tuple[str, list[str], bool]:
     """Parse one segment's write targets.  Returns (op, targets, restore_allowed).
 
     ``targets`` may contain :data:`UNRESOLVED`, meaning "this command writes
@@ -4142,7 +4180,7 @@ def _extract_write_targets(
     targets: list[str] = []
     restore_allowed = False
     destructive = op in _DESTRUCTIVE_OPS
-    pip_targets = _pip_install_write_targets(tokens, base)
+    pip_targets = _pip_install_write_targets(tokens, base, directories=directories)
 
     if pip_targets is not None:
         targets = pip_targets
@@ -4150,6 +4188,8 @@ def _extract_write_targets(
         target_directory = _gnu_target_directory_targets(tokens, base)
         if target_directory is not None:
             targets = target_directory
+            if directories is not None:
+                directories.update(targets)
         else:
             restore_allowed = _restore_mv_allowed(tokens, base)
             targets = [
@@ -4159,6 +4199,8 @@ def _extract_write_targets(
         target_directory = _gnu_target_directory_targets(tokens, base)
         if target_directory is not None:
             targets = target_directory
+            if directories is not None:
+                directories.update(targets)
         else:
             args = _operand_args(tokens)
             # source operands are read-only；仅最后一个 destination 会被写入。
@@ -4209,7 +4251,7 @@ def _extract_write_targets(
         targets = found or []
         destructive = found is not None
     elif op == "tar":
-        targets, destructive = _tar_write_targets(tokens, base)
+        targets, destructive = _tar_write_targets(tokens, base, directories=directories)
     elif op == "unzip":
         targets, destructive = _unzip_write_targets(tokens, base)
     elif op == "zip":
@@ -4222,10 +4264,14 @@ def _extract_write_targets(
         target_directory = _gnu_target_directory_targets(tokens, base)
         if target_directory is not None:
             targets = target_directory
+            if directories is not None:
+                directories.update(targets)
         else:
             args = _operand_args(tokens)
             if "-d" in tokens[1:] or "--directory" in tokens[1:]:
                 targets = [_containment_target(item, base) for item in args]
+                if directories is not None:
+                    directories.update(targets)
             elif args:
                 targets = [_containment_target(args[-1], base)]
     elif op == "dd":
@@ -5177,6 +5223,7 @@ def _analyze_shell_path_effects(
 
 def _project_shell_path_effects(
     cmd: str, cwd: str | None = None, *, remote: bool = False,
+    directories: set[str] | None = None,
 ) -> list[tuple[str, str]]:
     """用既有 tree-sitter AST 投影 shell 可见写操作，不授予路径权限。
 
@@ -5237,7 +5284,7 @@ def _project_shell_path_effects(
         op, targets, _restore_allowed = _extract_write_targets(
             segment,
             projection_root,
-            opaque=False,
+            opaque=False, directories=directories,
         )
         if remote:
             event_tokens = [str(event.head), *args]
@@ -5357,19 +5404,22 @@ def _bash_path_effects_guard(
     state: Any, cmd: str, cwd: str | None = None, *,
     remote: bool = False, allow_authorization: bool = True,
     effects: list[tuple[str, str]] | None = None,
+    directories: set[str] | None = None,
 ) -> dict | None:
     with shell_path_resolution(remote=remote):
         if effects is None:
-            effects = _project_shell_path_effects(cmd, cwd, remote=remote)
+            directories = set()
+            effects = _project_shell_path_effects(cmd, cwd, remote=remote, directories=directories)
         return _check_bash_path_effects(
             state, cmd, cwd, effects, remote=remote,
-            allow_authorization=allow_authorization,
+            allow_authorization=allow_authorization, directories=directories,
         )
 
 
 def _check_bash_path_effects(
     state: Any, cmd: str, cwd: str | None, effects: list[tuple[str, str]], *,
     remote: bool = False, allow_authorization: bool = True,
+    directories: set[str] | None = None,
 ) -> dict | None:
     """把 shell 可见写目标投影到既有 path-role 真相源。
 
@@ -5411,7 +5461,8 @@ def _check_bash_path_effects(
         if allow_authorization:
             approved, approval = _scope_guard_authorization(
                 state, kind="bash", cmd=cmd, cwd=cwd, target=target,
-                scope=scope, reason=reason, op=op, preview=cmd)
+                scope=scope, reason=reason, op=op, preview=cmd,
+                directory=directories is not None and target in directories)
             if approved:
                 continue
             if approval is not None:
@@ -5848,6 +5899,7 @@ def _activity_path_role_guard(
         declared_build: bool = False,
         sandbox_roots: tuple[list[Path], list[Path]] | None = None,
         local_write_boundary: bool = True,
+        effects: list[tuple[str, str]] | None = None,
 ) -> dict | None:
     """Require only the roles implied by the activity being attempted."""
     roles = collect_path_roles(state)
@@ -5865,8 +5917,13 @@ def _activity_path_role_guard(
                 authorized_targets=[],
             )
             boundary = write_layers(*roots)
-            base = _command_base_dir(_expand_cmd_vars(cmd), cwd)
-            destinations = _explicit_build_output_dirs(cmd, base) or [base]
+            destinations = [
+                path for op, path in effects or () if op in _MUTATING_BUILD_HEADS
+            ]
+            if not destinations or any(path in {UNRESOLVED, REMOTE_SCRATCH} for path in destinations):
+                # Opaque drivers still require the original conservative check.
+                base = _command_base_dir(_expand_cmd_vars(cmd), cwd)
+                destinations = _explicit_build_output_dirs(cmd, base) or [base]
             for destination in destinations:
                 target = Path(destination).expanduser().resolve(strict=False)
                 if not boundary.grants_write(target):
@@ -8854,6 +8911,8 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
         from . import result_acceptance
     except ImportError:
         from tools import result_acceptance
+    plan = shell_plan.prepare(cmd)
+    cmd = plan.source
     if result_acceptance.restricted(state) and not result_acceptance.is_inspection_command(state, cmd):
         return result_acceptance.refusal("safe_run_bash")
     from core.sandbox import command_walltime
@@ -8944,10 +9003,52 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
             role = "build_root" if _is_major_build(cmd or "") else "run_root"
             return _default_workdir_failure(role, exc)
 
+    # Keep intent/route classification on the request. Approval, write
+    # projection, recovery identity and execution share one prepared payload.
+    prepared, cd_targets = plan.command, list(plan.cd_targets)
+    # Keep a single literal local ./program visible to the bounded executor.
+    # Its entry is inspected below. WSL and runtime-dependent sites still
+    # require the target-side probe, including calls in branches or after cd.
+    entry = plan.script
+    literal_program = entry and entry.direct and entry.path and not entry.expanded
+    launch = plan.launch if uses_wsl_paths() or (os.name != "nt" and not literal_program) else prepared
+    if launch != prepared:
+        # Keep the model's command visible to the existing policy and bind
+        # its exact runtime instrumentation without classifying probe code
+        # as additional user-requested filesystem effects.
+        prepared = f"# runtime_script_check_sha256={plan.launch_digest}\n{prepared}"
+    try:
+        try:
+            from .env_provision import existing_env_script, wrap_command
+        except ImportError:  # standalone node runtime
+            from tools.env_provision import existing_env_script, wrap_command
+        env_meta = existing_env_script(state) or {}
+        wrapped = wrap_command(prepared, env_meta.get("env_path"))
+        if wrapped != prepared:
+            try:
+                state.append_transcript("build_env_wrapped",
+                                        env_path=env_meta.get("env_path"),
+                                        env_sha256=env_meta.get("sha256"),
+                                        cmd_preview=cmd[:200])
+            except Exception:
+                pass
+            # Bind the observed script version, not just its reusable filename.
+            prepared = f"# build_env_sha256={env_meta['sha256']}\n{wrapped}"
+            launch = (f"# build_env_sha256={env_meta['sha256']}\n"
+                      + wrap_command(launch, env_meta.get("env_path")))
+    except Exception as exc:
+        return {
+            "status": "error", "reason": "selected_build_environment_unavailable",
+            "error": f"The selected build environment could not be loaded: {type(exc).__name__}: {exc}",
+            "payload_spawned": False, "retryable_after_change": True,
+            "blocker": {"kind": "selected_build_environment_unavailable",
+                        "next_step": "Repair the selected environment; the command was not run under a different environment."},
+        }
+
     if cmd and cmd.strip():
         route_action["workdir_roles"] = _observed_workdir_roles(state, cwd)
         route_action["payload_digest"] = _bash_payload_digest(
-            cmd, cwd, timeout=timeout, execution_params=execution_params, state=state,
+            launch, cwd, timeout=timeout, execution_params=execution_params, state=state,
             read_only=route_action.get("read_only") is True,
         )
         route_decision = dict(route_decision)
@@ -8981,10 +9082,10 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
         if (workdir_error is not None
                 and workdir_error.get("reason") == "path_capability_required"):
             approved, approval = _scope_guard_authorization(
-                state, kind="bash", cmd=cmd, cwd=cwd, target=str(cwd),
+                state, kind="bash", cmd=prepared, cwd=cwd, target=str(cwd),
                 scope="path_capability_required",
                 reason=str(workdir_error.get("error") or ""),
-                op="cwd", preview=cmd,
+                op="cwd", preview=prepared,
             )
             if approved:
                 workdir_error = resolve_required_workdir(state, cwd)[1]
@@ -8998,11 +9099,15 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
             except Exception:
                 pass
             return workdir_error
+        script_error = _script_line_ending_error(plan, cwd, witness=execution_witness)
+        if script_error is not None:
+            return script_error
         try:
             with shell_path_resolution(remote=False):
-                effects = _project_shell_path_effects(cmd, cwd)
+                directories: set[str] = set()
+                effects = _project_shell_path_effects(prepared, cwd, directories=directories)
                 path_effect_block = _bash_path_effects_guard(
-                    state, cmd, cwd=cwd, effects=effects,
+                    state, prepared, cwd=cwd, effects=effects, directories=directories,
                 )
         except Exception as exc:
             return {
@@ -9038,7 +9143,7 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
             cmd,
             cwd=cwd,
             route_decision=route_decision,
-            sandbox_roots=bash_sandbox_roots,
+            sandbox_roots=bash_sandbox_roots, effects=effects,
         )
         if activity_block is not None:
             return activity_block
@@ -9173,31 +9278,6 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
             return gate
 
     try:
-        try:
-            from .env_provision import existing_env_script, wrap_command
-        except ImportError:  # standalone node runtime
-            from tools.env_provision import existing_env_script, wrap_command
-        env_meta = existing_env_script(state) or {}
-        wrapped = wrap_command(cmd, env_meta.get("env_path"))
-        if wrapped != cmd:
-            try:
-                state.append_transcript("build_env_wrapped",
-                                        env_path=env_meta.get("env_path"),
-                                        env_sha256=env_meta.get("sha256"),
-                                        cmd_preview=cmd[:200])
-            except Exception:
-                pass
-            cmd = wrapped
-    except Exception as exc:
-        return {
-            "status": "error", "reason": "selected_build_environment_unavailable",
-            "error": f"The selected build environment could not be loaded: {type(exc).__name__}: {exc}",
-            "payload_spawned": False, "retryable_after_change": True,
-            "blocker": {"kind": "selected_build_environment_unavailable",
-                        "next_step": "Repair the selected environment; the command was not run under a different environment."},
-        }
-
-    try:
         if bash_sandbox_roots is None:
             bash_sandbox_roots = _sandbox_roots_for_payload(
                 state, str(cwd), sandbox_profile="bash",
@@ -9229,7 +9309,7 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
     if kw.get("resource_profile") is not None:
         exec_kwargs["resource_profile"] = kw["resource_profile"]
     try:
-        result = await _exec_and_log(state, cmd, **exec_kwargs)
+        result = await _exec_and_log(state, launch, prepared_cd=cd_targets, **exec_kwargs)
     except BaseException as exc:
         _finish_route_attempt(state, route_binding, error=exc)
         raise
@@ -9309,6 +9389,12 @@ def _recover_bounded_command(tool, arguments, *, state=None, tool_call_id=None):
     anchor = getattr(state, "_tool_dispatches", {}).get(tool_call_id)
     if not anchor:
         return None
+    if tool == "safe_run_bash" and isinstance(arguments.get("cmd"), str):
+        from shared.lib.shell import prepare_source
+        try:
+            arguments = {**arguments, "cmd": prepare_source(arguments["cmd"])}
+        except ValueError:
+            return None
     expected = {"tool": tool, "run_id": state.run_id, "tool_call_id": tool_call_id,
                 "dispatch_anchor": anchor, "arguments_sha256": invocation_arguments_digest(arguments)}
     led = ledger.open_ledger(state, write=False)
@@ -9376,6 +9462,7 @@ else:  # pragma: no cover —— 框架未先注册时的兜底（理论不该�
     register_tool(
         ToolDefinition(
             name="safe_run_bash",
+            shell_source_field="cmd",
             interrupted_recovery=partial(_recover_bounded_command, "safe_run_bash"),
             description=(
                 "执行有界同步 shell 诊断；timeout 到期会终止进程树。真正的构建、"
@@ -9412,23 +9499,30 @@ else:  # pragma: no cover —— 框架未先注册时的兜底（理论不该�
 
 async def _safe_write_file(state: Any, path: str, content: str,
                            create_dirs: bool = True, **kw: Any) -> dict:
+    from contextlib import suppress
     from core.project_workspace import ProjectWorkspaceError, resolve_tool_path, working_directory
-
-    # The file tool owns its coordinates and permissions in Core. Resolve
-    # before recording a write; a subprocess grant cannot grant Core writer
-    # ownership. Pass this exact target to the guard, capture and writer.
-    try:
-        resolved_target = resolve_tool_path(state, path, write=True)
-    except ProjectWorkspaceError as exc:
-        return {"status": "error", "error": str(exc)}
-    base = str(working_directory(state))
-    target = str(resolved_target)
     try:
         from . import result_acceptance
     except ImportError:
         from tools import result_acceptance
-    if result_acceptance.restricted(state) and resolved_target.exists():
-        return {"status": "error", "reason": "existing_results_only", "executed": False,
+
+    restricted = result_acceptance.restricted(state)
+    # Core owns the exact target used by the guard, capture and writer.
+    try:
+        resolved_target = resolve_tool_path(state, path, write=True)
+    except ProjectWorkspaceError as exc:
+        refusal = {"status": "error", "error": str(exc)}
+        if restricted:
+            # Core can refuse an original before it returns a write target.
+            # A readable existing file explains the refusal, never grants a write.
+            with suppress(ProjectWorkspaceError, OSError):
+                if resolve_tool_path(state, path).is_file():
+                    refusal.update(reason=result_acceptance.MODE, executed=False)
+        return refusal
+    base = str(working_directory(state))
+    target = str(resolved_target)
+    if restricted and resolved_target.exists():
+        return {"status": "error", "reason": result_acceptance.MODE, "executed": False,
                 "error": "只验收已有结果时保留现有文件；请把验收报告写入新的节点输出文件。"}
     # write_file 不属于可执行路线步骤，但它是持久副作用：必须在任何
     # create_dirs/原始 writer 之前冻结 run scope。低风险文件写不生成
@@ -10309,6 +10403,7 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
 _orig_py_def = _REGISTRY.tools.get("execute_python")
 if _orig_py_def is not None:
     _safe_py_schema = dict(_orig_py_def.parameters_schema or {})
+    _safe_py_schema["required"] = ["code"]  # This adapter always runs an experimental payload.
     _safe_py_props = dict(_safe_py_schema.get("properties") or {})
     _safe_py_props["cwd"] = {
         "type": "string",

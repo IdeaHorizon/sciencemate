@@ -19,7 +19,7 @@ from core.secrets import is_sensitive_path
 from core.side_effect_contract import promised_read_only
 from shared.lib import dangerous_commands
 
-from . import job_settlement, ledger, persistence, slurm_files
+from . import bash_semantics, job_settlement, ledger, persistence, shell_plan, slurm_files
 from .execution_context import capture as capture_context
 from .input_admission import check_consumed_input
 from .timeout_escalation import looks_backgrounded
@@ -324,7 +324,47 @@ async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) ->
         except (OSError, ValueError, KeyError, ledger.LedgerError) as exc:
             report["status"] = "partial"
             report["unavailable"].append({"remote_path": path, "reason": str(exc)})
+    _account_declared_outputs(report, request, observation)
     return report
+
+
+def _account_declared_outputs(report: dict, request: dict, observation: dict) -> None:
+    """A complete diff can still contain none of the requested files.
+
+    Use only the original job window. Re-reading the live directory could
+    attribute another writer's later result to an already terminal job.
+    """
+    remaining = {str(PurePosixPath(request["cwd"]) / path): path for path in request["output_paths"]}
+    for item in report["files"] + report["unavailable"]:
+        try:
+            remaining.pop(_project_output_path(request, item["remote_path"]), None)
+        except ValueError:
+            continue
+    if not remaining:
+        return
+    entries = (observation.get("remote_snapshot") or {}).get("entries") or {}
+    by_project = {}
+    for path, entry in entries.items():
+        try:
+            by_project[_project_output_path(request, path)] = (path, entry)
+        except ValueError:
+            continue
+    for relative, name in remaining.items():
+        path, entry = by_project.get(relative, (relative, {}))
+        kind = entry.get("kind")
+        if path in observation.get("unknown", ()) or kind in (None, "error"):
+            reason = "identity_unavailable"
+        elif kind == "missing":
+            reason = "deleted" if path in observation.get("deleted", ()) else "missing"
+        elif kind != "file":
+            reason = "not_a_file"
+        elif (observation.get("truncated") or path in observation.get("modified", ())
+              or path in observation.get("created", ())):
+            reason = "identity_unavailable"
+        else:
+            reason = "unchanged"
+        report["unavailable"].append({"remote_path": path, "declared_path": name, "reason": reason})
+    report["status"] = "partial"
 
 
 async def _observe(state: Any, intent: dict, result: dict, max_bytes: int) -> dict:
@@ -564,7 +604,11 @@ async def submit(
         )
     if blocked := rm._submission_static_validity_block(state, command):
         return {**blocked, "job_submitted": False}
-    if looks_backgrounded(command):
+    plan = shell_plan.prepare_job(command)
+    if plan.source != command:
+        if blocked := rm._submission_static_validity_block(state, plan.source):
+            return {**blocked, "job_submitted": False}
+    if looks_backgrounded(plan.source):
         return _error(
             "ssh_background_payload",
             "Submit each independent foreground payload as a managed job.",
@@ -583,7 +627,10 @@ async def submit(
     try:
         subdir = _relative(workdir or ".", directory=True)
         paths = _output_paths(output_paths)
-        staged = rm._validate_stage_in(state, stage_in, remote=True, max_bytes=_FILE_LIMIT)
+        staged = rm._validate_stage_in(
+            state, stage_in, remote=True, max_bytes=_FILE_LIMIT,
+            script=bash_semantics.direct_shell_script(plan.source) if stage_in else None,
+        )
         for item in staged:
             item["dst"] = _relative(item["dst"])
         staged = sorted(staged, key=lambda item: item["dst"])
@@ -597,15 +644,18 @@ async def submit(
         timeout = min((limit for limit in limits if limit is not None), default=86400)
         if not 0 < timeout <= 604800:
             raise ValueError("SSH walltime must be positive and no longer than seven days")
+    except shell_plan.StagedScriptError as exc:
+        return {**exc.report, "scheduler": SCHEDULER}
     except (OSError, ValueError) as exc:
         return _error("ssh_invalid_request", str(exc), job_submitted=False)
     if blocked := rm._ssh_submission_path_guard(
-        "/job", "/job", [], command=command, confine_to_workdir=True
+        "/job", "/job", [], command=plan.command, confine_to_workdir=True
     ):
         return blocked
+    preamble = "set -eo pipefail\n"
     request = {
         "resource_id": resource_id,
-        "command": "set -eo pipefail\n" + command,
+        "command": preamble + plan.command,
         "timeout": timeout,
         "output_paths": paths,
     }
@@ -622,9 +672,18 @@ async def submit(
         "input_package_bindings": input_package_bindings,
     }
     planned_inputs = [{"src": item["src"], "dst": item["dst"]} for item in staged]
-    planned = _json({**confirmation, "stage_in": planned_inputs})
+    # Retain the logical request key across upgrades. Confirmation and the
+    # supervisor still bind the exact executable payload, not this raw key.
+    planned = _json({**confirmation, "command": preamble + command, "stage_in": planned_inputs})
     nonce = hashlib.sha256(f"{state.project_id}:{state.run_id}:{planned}".encode()).hexdigest()[:32]
     request["cwd"] = str(PurePosixPath("experiment-jobs") / nonce / subdir)
+    script = shell_plan.target_script(plan, staged)
+    if script:
+        confirmation["target_script_check"] = script.approval
+        request["command"] = preamble + script.guard + plan.command
+    if plan.launch_digest:
+        confirmation["runtime_script_check_sha256"] = plan.launch_digest
+        request["command"] = preamble + plan.launch
     if dry_run:
         return {
             "status": "success",
@@ -648,7 +707,7 @@ async def submit(
     lock = _SUBMISSION_LOCKS.setdefault(lock_key, asyncio.Lock())
     async with lock:
         return await _submit_intent(
-            state, nonce, request, confirmation, binding_sha256, foreground_wait_s
+            state, nonce, request, confirmation, binding_sha256, foreground_wait_s, script
         )
 
 
@@ -659,6 +718,7 @@ async def _submit_intent(
     confirmation: dict,
     binding_sha256: str,
     foreground_wait_s: int | None,
+    script: shell_plan.TargetScript | None = None,
 ) -> dict:
     from . import resource_manager as rm
 
@@ -668,6 +728,13 @@ async def _submit_intent(
     old_intent = next(
         (row for row in records if row.get("kind") == "intent" and row.get("nonce") == nonce), None
     )
+    if old_intent and old_intent["ssh_request"]["command"] != request["command"]:
+        # A pre-upgrade submission may already have run. Never replace or
+        # relaunch its bytes, including when the old ACK was lost.
+        observed = await status(state, nonce)
+        observed.pop("retry_note", None)
+        return {**observed, "safe_retry_same_request": False, "do_not_resubmit": True,
+                "submission_plan_changed": True}
     staged = confirmation["stage_in"]
     inputs_changed = old_intent is not None and old_intent.get("stage_in") != staged
     if inputs_changed or previous.get("state") == "absent":
@@ -771,6 +838,21 @@ async def _submit_intent(
                     f"{approval}\nSSH uses remote account rights. "
                     "The account's usual filesystem and memory permissions apply."
                 ),
+            )
+    if script and not previous:
+        # Only after the resource probe and exact approval. No remote script
+        # bytes in the response. A changed file is checked again at launch.
+        observation = await remote_resources.call(
+            state, "exec", resource_id=request["resource_id"], cwd=request["cwd"],
+            command=script.check, timeout=15,
+        )
+        if problem := script.failure(observation):
+            return {**problem, "scheduler": SCHEDULER}
+        if observation.get("status") == "error" and observation.get("exit_code") is None:
+            return _error(
+                "ssh_resource_probe_failed", "The remote script inspection did not complete. "
+                "Check the SSH resource and job directory before submitting.",
+                job_submitted=False,
             )
     budget_reserved = False
     if not previous:

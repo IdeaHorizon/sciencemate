@@ -115,6 +115,29 @@ async def effective_research_settings(db: AsyncSession, *, user: User) -> dict:
     return research_settings_payload(user, record)
 
 
+async def update_research_preferences(
+    db: AsyncSession,
+    *,
+    user: User,
+    memory_enabled: bool | None = None,
+    background_curation: bool | None = None,
+) -> None:
+    # Each settings page owns one flag. Merge with the latest preferences
+    # instead of the user snapshot taken during authentication.
+    await db.refresh(user, attribute_names=["preferences"], with_for_update=True)
+    preferences = dict(user.preferences) if isinstance(user.preferences, dict) else {}
+    research_preferences = (
+        dict(preferences["research"]) if isinstance(preferences.get("research"), dict) else {}
+    )
+    if memory_enabled is not None:
+        research_preferences["memory_enabled"] = memory_enabled
+    if background_curation is not None:
+        research_preferences["background_curation"] = background_curation
+    preferences["research"] = research_preferences
+    user.preferences = preferences
+    await db.flush()
+
+
 async def replace_research_settings(
     db: AsyncSession, *, user: User, data: ResearchSettingsWrite
 ) -> UserResearchSettings:
@@ -142,16 +165,12 @@ async def replace_research_settings(
     record.citation_style = data.citation_style
     record.evidence_standard = data.evidence_standard
     record.instructions = instructions
-    preferences = dict(user.preferences) if isinstance(user.preferences, dict) else {}
-    research_preferences = (
-        dict(preferences["research"]) if isinstance(preferences.get("research"), dict) else {}
+    await update_research_preferences(
+        db,
+        user=user,
+        memory_enabled=data.memory_enabled,
+        background_curation=data.background_curation,
     )
-    research_preferences["memory_enabled"] = data.memory_enabled
-    if data.background_curation is not None:
-        research_preferences["background_curation"] = data.background_curation
-    preferences["research"] = research_preferences
-    user.preferences = preferences
-    await db.flush()
     await db.refresh(record)
     return record
 

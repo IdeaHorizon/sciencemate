@@ -137,8 +137,10 @@ def _materialize_content_sources(
             "error": ("content_from_file 必须是一个路径，或非空字符串路径的"
                       f"有序列表（收到：{content_from_file!r}）"),
         }
-    allowed = [state.root.resolve()]
-    if getattr(state, "project_root", None) is not None:
+    from core.project_workspace import private_run_roots, _scratch_scope
+
+    allowed = list(private_run_roots(state))
+    if not _scratch_scope(state) and getattr(state, "project_root", None) is not None:
         allowed.append(state.project_root.resolve())
     if getattr(state, "project_worktree", None) is not None:
         allowed.append(state.project_worktree.resolve())
@@ -738,39 +740,34 @@ _NETWORK_REFUSAL_SHAPES = (
     "permission denied", "couldn't connect", "could not connect",
     "connection refused", "network is unreachable", "operation not permitted",
     "failed to connect", "temporary failure in name resolution",
+    "could not resolve host", "could not resolve hostname", "name or service not known",
+    "nodename nor servname provided", "failed to establish a new connection",
 )
 
 
 def _network_refusal_hint(cmd: str, out: str, err: str) -> dict | None:
-    """这条命令是不是撞上了「模型 shell 永久无网」那堵墙 —— 是就说清楚。
-
-    两个条件都要：命令看起来在往外取东西，且输出里有隔离层拒绝连接的形状。
-    只命中一个不加解释 —— 一个本地 git 失败被贴上"去起 experiment"的建议，
-    比不给建议更糟。
-    """
+    """Output can suggest a failed acquisition. It cannot establish the host's connectivity."""
     lowered = f"{cmd}".lower()
     if not any(shape in lowered for shape in _ACQUISITION_SHAPES):
         return None
     text = f"{out}\n{err}".lower()
     if not any(shape in text for shape in _NETWORK_REFUSAL_SHAPES):
         return None
+    package = any(part in lowered for part in ("pip install", "pip3 install"))
     return {
         "error_code": "network_unavailable_in_model_shell",
         "network_access": False,
-        # 这一条是关键：**没有**任何证据说明宿主断网。模型上一次就是在这里拐错的。
         "host_network_inferred": False,
         "recommended_node": "experiment",
-        "recommended_tool": "fetch_resource",
+        "recommended_tool": "execute_python" if package else "fetch_resource",
         "safe_to_retry_same_tool": False,
         "error": (
-            "这条 shell 按设计永远没有外网（模型命令的网络与项目数据不同框）——"
-            "DNS 解析得开、TCP 连不上，所以 curl / wget / pip install / 远端 git "
-            "在这里一定失败。**这不说明宿主没有外网**，换个写法、重试、换镜像都没用。\n"
-            "要把源码 / 数据 / 权重 / 二进制落盘：起 experiment 节点，由它走 "
-            "`describe_acquisition_capabilities` → `fetch_resource`（一次性边界里开网、"
-            "核验 hash 后原子导入）。把 URL、tag/commit、hash 和验收要求作为 node_inputs "
-            "交给它。\n"
-            "只是想读网页内容：用 `web_fetch`。"
+            "输出可能涉及连接或权限问题。普通 shell 未获外网授权，宿主连通性未知。"
+            + ("可先用 execute_python(requirements=[包名]) 检查目标解释器，"
+               "由获准的执行节点按需准备依赖。仅凭此输出无法判断包是否兼容。"
+               if package else
+               "下载文件可由 experiment 在授权范围内用 fetch_resource 获取并核验，"
+               "只读网页可用 web_fetch。")
         ),
     }
 
@@ -804,9 +801,8 @@ async def _run_bash(state: State, cmd: str, timeout: int | None = None,
     try:
         return await execute(state, workspace, command)
     except (ProjectWorkspaceError, OSError) as exc:
-        diagnostics = {key: command_result[key] for key in ("returncode", "stdout_tail", "stderr_tail")
-                       if key in command_result}
-        return {**diagnostics, "status": "error", "error": str(exc), "published": []}
+        return {**command_result, **getattr(exc, "workspace_receipt", {}),
+                "status": "error", "error": str(exc), "published": []}
 
 
 async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, input_files=()):
@@ -833,14 +829,39 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
     # 调度器（只读探查）一个可写根都没有，只剩随命令删掉的私有 scratch（#1187）。
     from core.sandbox import limits_for_profile, model_tool_wall
 
+    launch_options = {}
     wall = model_tool_wall(state)
     if stage is not None:
+        from core import isolation
         from core.sandbox import ModelToolWall, readonly_overrides_for
-        wall = ModelToolWall([stage], [*readonly_overrides_for(state), Path(state.root).resolve(), *input_files])
+        from core.workspace_files import staged_input_grants
+        from shared.tools.library.python_exec import _python_binding
+
+        mechanism = isolation.enforcement_snapshot().get("restricted_read_mechanism", "none")
+        readonly, grants = staged_input_grants(stage, input_files, mechanism)
+        run_root = Path(state.root).resolve()
+        packages = run_root / ".harness" / "python-packages"
+        if packages.is_dir() and packages.resolve() == packages:
+            grants.append(packages)
+            _, launch_options["sandbox_environment"] = _python_binding(packages)
+        from core.project_workspace import private_run_roots
+        wall = ModelToolWall([stage], [*readonly_overrides_for(state), *private_run_roots(state), *readonly])
+        launch_options.update(sandbox_staged_workspace=True, sandbox_read_grants=grants)
+    else:
+        from core.sandbox import research_read_grants
+
+        if grants := research_read_grants(state):
+            launch_options.update(sandbox_read_grants=list(grants), sandbox_private_cache=True)
     from shared.lib.shell import posix_shell_argv
     shell_prefix = posix_shell_argv(cmd)[:-1]
-    shell_facts = {"shell_executable": shell_prefix[0], "shell_language": "posix-sh",
+    from core.execution_context_facts import shell_boundary
+    shell_facts = {"shell_boundary": shell_boundary(),
+                   "shell_executable": shell_prefix[0], "shell_language": "posix-sh",
                    "shell_invocation": shell_prefix}
+    if stage is not None:
+        shell_facts["shell_boundary"].update(
+            restricted_read_mechanism=mechanism, run_local_packages=packages in grants,
+        )
     # 大输出不再只读尾部然后删文件 —— 完整输出本来就在临时文件里，超限时把它
     # 保留到 run 目录并把路径带回来（开头那段报错才拿得回）。
     _spill_paths: dict = {}
@@ -850,7 +871,7 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
             cmd, state=state, timeout=timeout, cwd=effective_cwd, shell=True,
             writable_roots=wall.writable_roots, readonly_roots=wall.readonly_roots,
             sandbox_ephemeral=wall.ephemeral,
-            **({"sandbox_private_cache": True} if stage is not None else {}),
+            **launch_options,
             spill_dir=_spill.spill_root(state), spill=_spill_paths,
             sandbox_limits=limits_for_profile(
                 resource_profile, walltime_seconds=timeout
@@ -931,21 +952,17 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
                 "Inspect outputs, then explicitly resume or choose a larger initial resource_profile."
             ),
         })
-    # ── 撞上"模型 shell 永久无网"那堵墙时，说清楚是哪堵墙（#997）────────
-    #
-    # 活体：用户说"安装 WRF"，父编排器用 run_bash 做 curl / git ls-remote 预检，
-    # 得到 DNS 解析正常但 TCP 443 `Permission denied`。它据此判定**这台机器没有
-    # 外网**，反复要用户上传源码或提供镜像；而宿主控制面同一时刻 `git ls-remote`
-    # 成功。它不是判断失误 —— 返回值里没有任何东西能让它分辨「宿主断网」和
-    # 「这条通道按设计无网」。
-    #
-    # 只给 `http_code=000` 或一个非零退出码，模型只能靠猜，而猜错的方向恰好是
-    # 「让人去旁路」。把能力事实和合法下一步结构化地放回去。
-    _egress = _network_refusal_hint(cmd, out, err) if rc != 0 else None
+    # A successful last pipeline element can hide earlier errors. Keep the actual
+    # exit code, and never infer connectivity from an error string.
+    _egress = _network_refusal_hint(cmd, out, err)
     if _egress:
-        result.update(_egress)
-        state.append_transcript(
-            "model_shell_network_refusal", cmd_preview=cmd[:200])
+        if (rc and result.get("error_code") == _errs.COMMAND_FAILED
+                and shell_facts["shell_boundary"]["net_scope"] in {"all", "inet", "tcp"}):
+            result.update(_egress)
+        else:
+            result["network_note"] = _egress["error"]
+        state.append_transcript("model_shell_network_refusal", cmd_preview=cmd[:200],
+                                returncode=rc, **shell_facts["shell_boundary"])
 
     # ── 调度器的只读探查 shell 撞了写墙：说清是哪堵墙、该派谁（#1187）──────
     # 墙已经把那一步拒了（操作系统说的「不」就在输出里）；这里只是不让模型对着
@@ -998,16 +1015,16 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
 register_tool(
     ToolDefinition(
         name="run_bash",
+        shell_source_field="cmd",
         interrupted_recovery=managed_command.recover,
         description=(
             "执行一条 shell 命令并返回 stdout / stderr 的尾部 + returncode。"
             "查依赖先用 inspect_environment，按解释器、项目路径或已知缓存定位。"
             "常规探测避免递归遍历主目录或整盘，这会触发系统隐私弹窗。"
             "适合调任何命令行工具（OpenFOAM / LAMMPS / Gaussian / 本地 git / sed / awk / ...）。"
-            "\n\n⛔ **这条 shell 永远没有外网**（按设计；模型命令的网络与项目数据不同框）。"
-            "DNS 解析得开，TCP 连接会被隔离层拒绝 —— 所以 `curl` / `wget` / "
-            "`pip install` / `git clone|fetch|ls-remote` 远端仓库在这里**一定失败**，"
-            "而且失败长得像「这台机器断网了」。它不是：宿主有网，是这条通道没有。"
+            "\n普通 shell 未获外网授权。shell_boundary.net_scope 表示后端能限制的范围，"
+            "连接失败不能推断宿主断网。检查 Python 依赖可用 execute_python(requirements=[包名])，"
+            "省略 code 只检查，不安装。"
             "\n· SSH 连接与远程命令 → 用 `resource(action='connect')` 登记，"
             "再用 `remote_exec` / `remote_job`；不要在此运行 ssh 或 socket 探测。"
             "\n· 只想读网页内容 → 用 `web_fetch`。"
@@ -1051,7 +1068,21 @@ register_tool(
                     "type": "object",
                     "description": "Coordinator only. To clean data, plot or fix/test an ordinary file, list project-relative inputs and outputs. The command starts in a private working copy. Only named outputs are published on success, if originals still match.",
                     "properties": {
+                        "mode": {
+                            "type": "string", "enum": ["edit", "create", "regenerate"], "default": "edit",
+                            "description": "edit starts from existing outputs. create requires new paths. regenerate starts with no outputs and requires fresh files. For create/regenerate keep inputs separate from outputs.",
+                        },
                         "inputs": {"type": "array", "items": {"type": "string"}},
+                        "from_revision": {
+                            "type": "object",
+                            "description": "Read declared inputs from a workspace_revision returned by a prior computation. Use mode=create with new output paths, or omit outputs for inspection. Never substitutes current files.",
+                            "properties": {
+                                "id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                "files": {"type": "string", "enum": ["inputs", "outputs", "previous"],
+                                          "description": "Select staged inputs (default), computed results, or outputs before replacement."},
+                            },
+                            "required": ["id"], "additionalProperties": False,
+                        },
                         "outputs": {"type": "array", "items": {"type": "string"}},
                     },
                     "additionalProperties": False,
@@ -1536,8 +1567,19 @@ def _missing_file_hint(state, abs_path) -> str:
 
     hints: list[str] = []
     try:
+        from core.project_workspace import _scratch_scope, run_scratch_directory
+
+        # A fresh scope may not even have a directory yet. Never list its
+        # parent, which contains other studies' draft directories.
+        floor = None
+        if _scratch_scope(state):
+            scratch = run_scratch_directory(state).resolve()
+            if abs_path.is_relative_to(scratch):
+                if abs_path == scratch:
+                    return ""
+                floor = scratch
         ancestor = abs_path.parent
-        while not ancestor.exists() and ancestor != ancestor.parent:
+        while ancestor != floor and not ancestor.exists() and ancestor != ancestor.parent:
             ancestor = ancestor.parent
         if ancestor.exists() and ancestor.is_dir():
             hints.append(_dir_listing(ancestor))
@@ -1788,6 +1830,8 @@ async def _read_file(state: State, path: str, offset: int = 0,
 
     # 标记为已读，write/edit 才能继续
     state.files_read.add(str(abs_path))
+    if (versions := _research_file_versions(state, abs_path)) is not None:
+        versions[str(abs_path)] = raw_hash.hexdigest()
 
     result = {
         "status": "success",
@@ -1838,7 +1882,7 @@ async def _read_file(state: State, path: str, offset: int = 0,
 
 
 def _material_relpath(state: State, abs_path: Path) -> str | None:
-    """在本项目的材料目录（`sources/`）下就返回相对 worktree 的路径，否则 None。"""
+    """Frame uploaded materials even when read-only extraction used private scratch."""
     worktree = getattr(state, "project_worktree", None)
     if not worktree:
         return None
@@ -1850,9 +1894,14 @@ def _material_relpath(state: State, abs_path: Path) -> str | None:
         base = materials_dir(root).resolve()
     except OSError:
         return None
-    if base not in resolved.parents:
-        return None
-    return resolved.relative_to(root).as_posix()
+    if base in resolved.parents:
+        return resolved.relative_to(root).as_posix()
+    from core.project_workspace import private_node_work_directory
+
+    private = private_node_work_directory(state) / "materials"
+    if private in resolved.parents:
+        return "scratch/materials/" + resolved.relative_to(private).as_posix()
+    return None
 
 
 register_tool(
@@ -2095,10 +2144,49 @@ register_tool(
 
 # ── write_file ───────────────────────────────────────────────────────────────
 
+def _research_file_versions(state, path):
+    """Per-worker read witnesses for automatic, potentially shared workspaces."""
+    hooks = getattr(state, "hook_state", None)
+    if not hooks or not hooks.get("_conversation_workspace"):
+        return None
+    project = getattr(state, "project_worktree", None)
+    if not project or not path.is_relative_to(Path(project).resolve()):
+        return None
+    return hooks.setdefault("_research_file_versions", {})
+
+
+def _write_observed_file(state, path, data, *, editing=False):
+    # The tool registry holds workspace_runtime.mutation for the check and write.
+    # A full replacement of an existing document needs the current bytes. For
+    # an exact edit, old_string is already a precondition when no read occurred.
+    import hashlib
+
+    versions = _research_file_versions(state, path)
+    if versions is None:
+        return _write_file_content(state, path, data)
+    key = str(path)
+    expected = versions.get(key)
+    if expected is not None or (path.exists() and not editing):
+        if expected is None:
+            raise ValueError("Read the existing project file with read_file before replacing it.")
+        if not path.is_file():
+            raise ValueError("Workspace version conflict: file removed; check the current plan.")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError("Workspace version conflict: read_file again and merge the changes.")
+    result = _write_file_content(state, path, data)
+    versions[key] = hashlib.sha256(data).hexdigest()
+    return result
+
+
 def _write_file_content(state: State, path: Path, data: bytes) -> int:
     from tempfile import NamedTemporaryFile
     from stat import S_IMODE
+    from core.side_effect_contract import requires_new_evidence
 
+    if requires_new_evidence(state, path):
+        with path.open("xb") as stream:
+            return stream.write(data)
     project = getattr(state, "project_worktree", None)
     if project is None or path.parent != Path(project).resolve():
         return path.write_bytes(data)
@@ -2134,7 +2222,7 @@ async def _write_file(state: State, path: str, content: str,
     if create_dirs:
         abs_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        bytes_written = _write_file_content(state, abs_path, content.encode("utf-8"))
+        bytes_written = _write_observed_file(state, abs_path, content.encode("utf-8"))
     except Exception as e:
         return {"status": "error", "error": f"写文件失败：{type(e).__name__}: {e}"}
 
@@ -2190,10 +2278,15 @@ async def _edit_file(state: State, path: str, old_string: str, new_string: str,
                 "note": "old_string 与 new_string 相同，文件未改动"}
 
     try:
-        raw = abs_path.read_text(encoding="utf-8", errors="replace")
+        # A text edit must never convert undecodable research data to U+FFFD
+        # or reformat untouched lines with the host platform's line separator.
+        raw = abs_path.read_bytes().decode("utf-8")
     except Exception as e:
         return {"status": "error", "error": f"读文件失败：{e}"}
 
+    if "\r\n" in raw and "\n" not in raw.replace("\r\n", ""):
+        old_string = old_string.replace("\r\n", "\n").replace("\n", "\r\n")
+        new_string = new_string.replace("\r\n", "\n").replace("\n", "\r\n")
     count = raw.count(old_string)
     if count == 0:
         return {
@@ -2213,7 +2306,7 @@ async def _edit_file(state: State, path: str, old_string: str, new_string: str,
 
     new_raw = raw.replace(old_string, new_string) if replace_all else raw.replace(old_string, new_string, 1)
     try:
-        _write_file_content(state, abs_path, new_raw.replace("\n", os.linesep).encode("utf-8"))
+        _write_observed_file(state, abs_path, new_raw.encode("utf-8"), editing=True)
     except Exception as e:
         return {"status": "error", "error": f"写文件失败：{e}"}
 
@@ -2277,8 +2370,12 @@ async def _write_node_readme(state: State, content: str = "", **_: Any) -> dict:
                          "节点目录不存在，交接自述无处可写也无人会读。"}
 
     readme = Path(target) / "README.md"
+    if getattr(state, "project_worktree", None) is not None:
+        from core.project_workspace import ProjectWorkspaceError
+        if _resolve_path(state, str(readme), write=True) != readme:
+            raise ProjectWorkspaceError("The node README was redirected")
     readme.parent.mkdir(parents=True, exist_ok=True)
-    readme.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    _write_file_content(state, readme, (text + "\n").encode("utf-8"))
     first = next((ln.strip() for ln in text.splitlines()
                   if ln.strip() and not ln.startswith("#")), "")
     return {

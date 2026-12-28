@@ -15,7 +15,8 @@
    不靠猜意图。子 run 继承父的承诺，不能自己放宽。
 2. 文件分三类（`core.project_workspace.classify_project_path`，唯一判据）：
    用户源文件 / 节点证据（按 workspace_prefix）/ `.research` 记账。
-   只读约束下用户源文件这一类**禁写**；终稿与 Reviewer 都按三类分别陈述，
+   前缀用于对账，不证明文件归属。只读时禁止覆盖任何既有项目文件，
+   允许节点新建证据和框架记账；终稿与 Reviewer 都按三类分别陈述，
    不再说「未修改文件」。
 
 ## 这一层做什么
@@ -34,7 +35,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+import stat
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +81,9 @@ class ReadOnlyPromise:
     #: 声明那一刻本 run transcript 的字节长度 —— 改动从这里起算。复用一个长会话的
     #: transcript 却不带起点，就会把用户还没提要求之前的正常改动也算成违约。
     since_offset: int = 0
+    # Only the live state can bind a project path. Never trust a path in a
+    # transcript, saved promise or parent run when resuming a child.
+    project_root: Path | None = field(default=None, repr=False, compare=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -193,13 +198,24 @@ def _transcript_file(state: Any) -> Path | None:
 
 def _load(root: Any) -> ReadOnlyPromise | None:
     path = _contract_file(root)
-    if path is None or not path.is_file():
+    if path is None:
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not isinstance(raw, dict) or raw.get("read_only") is not True:
+            raise ValueError("invalid read-only contract")
+        return ReadOnlyPromise.from_dict(raw)
+    except FileNotFoundError:
         return None
-    return ReadOnlyPromise.from_dict(raw) if raw.get("read_only") else None
+    except (OSError, ValueError, TypeError):
+        # Only end_read_only removes the contract. A damaged record must
+        # never silently grant write access to a resumed run.
+        return ReadOnlyPromise(said_by="unreadable_contract")
+
+
+def _project_root(state: Any) -> Path | None:
+    root = getattr(state, "project_worktree", None)
+    return Path(root).resolve() if isinstance(root, (Path, str)) else None
 
 
 def promised_read_only(state: Any) -> ReadOnlyPromise | None:
@@ -208,12 +224,16 @@ def promised_read_only(state: Any) -> ReadOnlyPromise | None:
         return None
     value = getattr(state, _ATTR, None)
     if isinstance(value, ReadOnlyPromise):
-        return value
-    if value is False:
-        return None          # 已经确认过没有（或已结束）—— 不必每次写入都 stat 一遍
+        root = _project_root(state)
+        return value if value.project_root == root else replace(value, project_root=root)
     loaded = _load(getattr(state, "root", None))
+    if loaded is None:
+        # A worker can open this run before another thread declares the
+        # promise. Never cache absence as durable write authority.
+        return None
+    loaded = replace(loaded, project_root=_project_root(state))
     try:
-        setattr(state, _ATTR, loaded if loaded is not None else False)
+        setattr(state, _ATTR, loaded)
     except Exception:
         pass
     return loaded
@@ -240,19 +260,17 @@ def declare_read_only(
         quote=str(quote or "")[:500],
         declared_by_run_id=declared_by_run_id,
         since_offset=offset,
+        project_root=_project_root(state),
     )
+    path = _contract_file(getattr(state, "root", None))
+    if path is not None:
+        from core.kb_history import atomic_write
+        atomic_write(path, json.dumps({"read_only": True, **promise.as_dict()},
+                                      ensure_ascii=False, indent=2).encode("utf-8"))
     try:
         setattr(state, _ATTR, promise)
     except Exception:
         pass
-    path = _contract_file(getattr(state, "root", None))
-    if path is not None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"read_only": True, **promise.as_dict()},
-                                       ensure_ascii=False, indent=2), encoding="utf-8")
-        except OSError:
-            pass         # 活的那份还在；盘上那份只服务续跑
     append = getattr(state, "append_transcript", None)
     if callable(append):
         try:
@@ -295,18 +313,43 @@ def dispatch_promise(parent_state: Any, read_only: bool) -> ReadOnlyPromise | No
         return ReadOnlyPromise(
             said_by="dispatcher",
             declared_by_run_id=getattr(parent_state, "run_id", None),
+            project_root=_project_root(parent_state),
         )
     return None
 
 
-def refuse_user_source_write(promise: ReadOnlyPromise | None, rel_path: str) -> None:
-    """只读约束下写用户源文件 → 拒（ProjectWorkspaceError，派发口记成 rejected）。
+def requires_new_evidence(state: Any, target: Path) -> bool:
+    """A validated project evidence path must be opened exclusively under read-only."""
+    promise = promised_read_only(state)
+    if promise is None or promise.project_root is None or not target.is_relative_to(promise.project_root):
+        return False
+    return classify_project_path(target.relative_to(promise.project_root).as_posix()) == NODE_EVIDENCE
 
-    节点证据与 `.research` 不拦：experiment 的诚实终态必须留下运行记录和三件套，
-    拦掉它们就是把「说错话」变成「做不成事」（09-15 那条理由仍然成立）。
-    """
-    if promise is None or classify_project_path(rel_path) != USER_SOURCE:
+
+def refuse_user_source_write(promise: ReadOnlyPromise | None, rel_path: str) -> None:
+    """只读时可以新建节点证据。目录名不能证明已有文件归节点所有。"""
+    if promise is None:
         return
+    kind = classify_project_path(rel_path)
+    if kind == BOOKKEEPING:
+        return
+    if kind == NODE_EVIDENCE:
+        if promise.project_root is None:
+            return  # Unbound runs have no Project writes.
+        try:
+            entry = (promise.project_root / rel_path).lstat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ProjectWorkspaceError(f"只读约束：无法确认 {rel_path!r} 是新文件，已拒绝写入。") from exc
+        # Host tools check a node directory before creating a fresh child
+        # there. Existing files still require a separate check at their path.
+        if stat.S_ISDIR(entry.st_mode) and not getattr(entry, "st_file_attributes", 0) & 0x400:
+            return
+        raise ProjectWorkspaceError(
+            f"只读约束：{rel_path!r} 已存在，可能是用户原件。请换一个新文件名保存证据，"
+            "或将结果直接写在回复里。"
+        )
     raise ProjectWorkspaceError(
         f"只读约束：用户要求不修改文件，{rel_path!r} 是用户源文件"
         "（不在任何节点的作用域里，也不是 .research 记账），这一次写入已拒绝。"

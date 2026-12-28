@@ -7,6 +7,7 @@ export type SettingsSectionId =
   | "models"
   | "runtimes"
   | "research"
+  | "knowledge"
   | "skills"
   | "usage"
   | "profile"

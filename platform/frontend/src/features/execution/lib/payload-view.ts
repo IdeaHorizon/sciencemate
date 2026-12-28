@@ -53,6 +53,10 @@ export type EventPayloadView = {
    * 缺失 = 判不出，不等于成功。
    */
   resultStatus?: string;
+  /** Typed tool receipts. Never infer authority or publication from terminal text. */
+  shellBoundary?: Record<string, unknown>;
+  workspaceReceipt?: Record<string, unknown>;
+  resource?: string;
   resultCount?: number;
   durationMs?: number;
   progress?: ProgressView;
@@ -236,7 +240,10 @@ export function readPayload(event: ExecutionEvent): EventPayloadView {
     actionGroupId: string(payload.actionGroupId),
     technicalName: toolName ?? string(payload.technicalName),
     toolArguments: event.kind === "tool.started" ? record(payload.arguments) : undefined,
-    resultStatus: event.kind === "tool.completed" ? string(payload.resultStatus) : undefined,
+    resultStatus: event.kind === "tool.completed" || event.kind === "tool.failed" ? string(payload.resultStatus) : undefined,
+    shellBoundary: record(payload.shellBoundary),
+    workspaceReceipt: record(payload.workspaceReceipt),
+    resource: string(payload.resource),
     resultCount: number(payload.resultCount),
     durationMs: number(payload.durationMs),
     progress: parseProgress(payload.progress),

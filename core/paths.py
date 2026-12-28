@@ -184,6 +184,49 @@ def project_dir(project_id: str | None) -> Path | None:
     return projects_root() / project_id
 
 
+def research_scope(state: Any) -> str | None:
+    """Stable research identity independent of a session's mutable focus.
+
+    Unmanaged checkouts and CLI runs retain their project-local storage.
+    Never infer the owner of a historical run from today's session binding.
+    """
+    import hashlib
+    import json
+
+    root = getattr(state, "project_worktree", None)
+    if not root:
+        return None
+    marker = Path(root) / ".research/workspace.json"
+    if marker.is_symlink() or marker.parent.is_symlink():
+        raise ValueError("Redirected research descriptor")
+    try:
+        data = json.loads(marker.read_bytes())
+    except FileNotFoundError:
+        if (getattr(state, "hook_state", None) or {}).get("_conversation_workspace"):
+            raise ValueError("Missing research descriptor")
+        return None
+    workspace = data.get("workspace_id")
+    active = (getattr(state, "hook_state", None) or {}).get("_conversation_workspace")
+    if active and active != workspace:
+        raise ValueError("Conversation research identity changed")
+    project = getattr(state, "project_id", None) or data.get("project_id")
+    if (not isinstance(workspace, str) or not workspace
+            or data.get("project_id", project) != project):
+        raise ValueError("Invalid research identity")
+    return hashlib.sha256(json.dumps([project, workspace]).encode()).hexdigest()
+
+
+def run_in_scope(directory: Path, scope: str | None) -> bool:
+    """Read only the immutable stamp, before opening summaries or checkpoints."""
+    marker = directory / ".research-scope"
+    if directory.is_symlink() or marker.is_symlink():
+        return False
+    try:
+        return marker.read_bytes() == scope.encode() if scope else not marker.exists()
+    except OSError:
+        return False
+
+
 def project_run_roots(state: Any) -> list[Path]:
     """Conversation runtimes are separate; their project evidence is discoverable."""
     import json
@@ -199,15 +242,29 @@ def project_run_roots(state: Any) -> list[Path]:
     return list(dict.fromkeys(roots))
 
 
-def project_run_path(state: Any, run_id: str) -> Path | None:
-    """Resolve a run only through this project's registered roots; reject ambiguity."""
+def project_run_path(state: Any, run_id: str, *, legacy_evidence: bool = True) -> Path | None:
+    """Resolve a producer inside the current research, never by session focus.
+
+    Adopted legacy records predate stamps. Only a frozen record in this
+    checkout can identify its original producer for internal verification.
+    This exception grants neither tool access nor resume or ranking rights.
+    """
     if not run_id or run_id in {".", ".."} or "/" in run_id or "\\" in run_id:
         return None
     matches = []
+    scope = research_scope(state)
     for root in project_run_roots(state):
-        path = (root / run_id).resolve()
-        if path.parent == root and path.is_dir():
+        path = root / run_id
+        if path.resolve().parent != root or not path.is_dir():
+            continue
+        if run_in_scope(path, scope):
             matches.append(path)
+        elif legacy_evidence and scope and run_in_scope(path, None):
+            from core.ledger import workspace_store
+
+            heads = workspace_store(state.project_worktree).heads().values()
+            if any(h.frozen and h.produced_by_run_id == run_id for h in heads):
+                matches.append(path)
     if len(matches) > 1:
         raise ValueError(f"Ambiguous preserved run identity: {run_id}")
     return matches[0] if matches else None

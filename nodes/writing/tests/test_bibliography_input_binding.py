@@ -281,3 +281,50 @@ def test_ready_export_returns_only_bound_cited_identity_repairs(author, monkeypa
     finding, = ready["cited_identity_discrepancies"]
     assert finding["key"] == "reference" and finding["given_names"] == ["B."]
     assert any("reference" in gap for gap in ready["known_gaps"])
+
+
+def test_work_groups_are_local_cross_library_and_recomputed_from_exact_inputs(tmp_path):
+    a, b = tmp_path / "a.bib", tmp_path / "b.bib"
+    a.write_text("@misc{alpha, archivePrefix={arXiv},eprint={2501.90001}}\n"
+                 "@article{delta, doi={10.5555/demo.test}}")
+    b.write_text("@misc{beta, url={https://arxiv.org/pdf/2501.90001v2.pdf}}\n"
+                 "@article{gamma, doi={https://doi.org/10.5555/DEMO.TEST}}")
+    first = w_bib.load_bibliography_check(tmp_path)
+    assert first["duplicates"] == []
+    arxiv, doi = first["duplicate_works"]
+    assert arxiv["keys"] == ["alpha", "beta"] and arxiv["versions"] == ["", "v2"]
+    assert arxiv["status"] == "needs_review"
+    assert doi["keys"] == ["delta", "gamma"] and doi["work_id"] == "doi:10.5555/demo.test"
+    assert [r["source_path"] for r in doi["locations"]] == ["a.bib", "b.bib"]
+    assert first == w_bib.load_bibliography_check(tmp_path)
+    b.write_text("@misc{alpha, title={Other work}}\n@misc{ambiguous,eprint={2501.90001}}")
+    changed = w_bib.load_bibliography_check(tmp_path)
+    assert changed["duplicates"] == ["alpha"] and not changed["duplicate_works"]
+    assert {r["key"] for r in changed["unidentified_entries"]} == {"alpha", "ambiguous"}
+    b.unlink()
+    assert not w_bib.load_bibliography_check(tmp_path)["duplicates"]
+
+
+def test_cited_groups_include_nocite_without_rewriting_or_unifying_versions(author, monkeypatch):
+    async def offline(*args):
+        return {"status": "unavailable", "reason": "offline"}
+
+    monkeypatch.setattr(w_bib, "resolve_reference", offline)
+    bib = (BIB + "\n@article{alt,title={Other title}, url={https://doi.org/10.5555/EXAMPLE}}\n"
+           "@misc{v1,title={Same},eprinttype={arXiv},eprint={2501.90001v1}}\n"
+           "@misc{v2,title={Same},doi={10.48550/arXiv.2501.90001v2}}\n"
+           "@misc{independent,title={Same},doi={10.5555/independent}}")
+    written = _write(author, bib)
+    assert written["duplicate_works"] == _read(author)["duplicate_works"]
+    arxiv, doi = written["duplicate_works"]
+    assert arxiv["keys"] == ["v1", "v2"] and arxiv["versions"] == ["v1", "v2"]
+    assert doi["conflicts"] == ["title"]
+    assert not _h5(author)["cited_duplicate_works"]
+    mdir = manuscript_dir(author)
+    (mdir / "sections/introduction.tex").write_text(r"\cite{reference}\nocite{alt} % \nocite{*}")
+    result = asyncio.run(w_bib.review_cited_bibliography(author, {}))
+    assert result["cited_duplicate_works"] == _h5(author)["cited_duplicate_works"]
+    assert [r["cited_keys"] for r in result["cited_duplicate_works"]] == [["alt", "reference"]]
+    assert (mdir / "refs.bib").read_text() == bib + "\n"
+    (mdir / "refs.bib").write_text(BIB)
+    assert not _read(author)["duplicate_works"]

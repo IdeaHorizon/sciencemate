@@ -315,6 +315,7 @@ export function WorkspacePanelHost({
                   key={fileTabId(activeFile)}
                   projectId={activeFile.projectId}
                   sessionId={activeFile.sessionId}
+                  runId={activeFile.runId}
                   path={activeFile.path}
                 />
               ) : resolvedTabId === FILES_TAB_ID ? (

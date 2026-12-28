@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 
 from app.services.harness_imports import HarnessNotImportable, ensure_harness_importable, harness_module
 from pathlib import Path, PurePosixPath
-from typing import IO
+from typing import IO, Any
 
 import yaml
 
@@ -841,6 +841,41 @@ class GitProjectRepository:
             return self.worktree_root / previous.name
         return self.worktree_root / _worktree_dir_name(project_id)
 
+    @staticmethod
+    def _junction_identity(path: Path) -> dict:
+        target = path.resolve(strict=True)
+        info = target.stat()
+        return {"target": str(target), "directory_id": [info.st_dev, info.st_ino]}
+
+    def owned_worktrees(self, project_id: str, *, catalogue: dict | None = None) -> Path:
+        """A catalogue records addresses. Only this installation assigns storage."""
+        path = self._project_worktrees(project_id, catalogue=catalogue)
+        root = self.project_path(project_id)
+        if self.locations.custom_root(project_id):
+            allowed = {root / ".research/worktrees"}
+        else:
+            # Windows also reads the unshortened names of older installations.
+            short = hashlib.sha256(project_id.encode()).hexdigest()[:_WORKTREE_DIR_HEX]
+            allowed = {self.worktree_root / name for name in (
+                project_id, short, _worktree_dir_name(project_id)
+            )}
+        if path not in allowed:
+            raise ProjectRepositoryError("Worktree is outside this project's storage")
+        # A pre-provisioned Windows junction can relocate the whole allocation.
+        # Return its pinned physical path so descendants still reject redirects.
+        marker = root / ".git/research/worktree-junction.json"
+        target = path.resolve()
+        if target == path and not marker.exists():
+            return path
+        if (target != path and path.parent == self.worktree_root and path.is_dir()
+                and marker.resolve() == marker and marker.is_file()):
+            try:
+                if json.loads(marker.read_text()) == self._junction_identity(path):
+                    return target
+            except (OSError, ValueError):
+                pass
+        raise ProjectRepositoryError("Project worktree storage was redirected or replaced")
+
     def adopt_project_location(self, project_id: str, recorded_paths: Sequence[str]) -> set[str]:
         """Recognize a legacy project-local root without manufacturing an empty repo.
 
@@ -863,8 +898,8 @@ class GitProjectRepository:
             canonical = common.parent.resolve()
             metadata_path = canonical / "project.yaml"
             metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.is_file() else {}
-            if isinstance(metadata, dict) and metadata.get("project_id") not in {None, project_id}:
-                raise ProjectRepositoryError("Recorded workspace belongs to another project")
+            if not isinstance(metadata, dict) or metadata.get("project_id") != project_id:
+                raise ProjectRepositoryError("Workspace identity does not match this project")
             bound = self.project_path(project_id).resolve()
             project_local = path.parent == canonical / ".research/worktrees"
             if not project_local and canonical != bound:
@@ -963,7 +998,7 @@ class GitProjectRepository:
         而 checkpoint 的脏路径枚举是 `--untracked-files=all`。
         """
         return (
-            self._project_worktrees(project_id)
+            self.owned_worktrees(project_id)
             / f"{_worktree_dir_name(self._safe_id(session_id, 'session id'))}__lane__"
               f"{_worktree_dir_name(self._safe_id(lane_id, 'lane id'))}"
         )
@@ -1283,6 +1318,104 @@ class GitProjectRepository:
         self._git(path, "config", "user.email", "research-platform@localhost")
         self._git(path, "config", "commit.gpgsign", "false")
 
+    def write_research_template(self, temporary: Path, *, project_id: str, name: str,
+                                description: str | None, research_domain: str | None,
+                                lang: str, owner_id: str) -> None:
+        """Only platform-owned scaffolding. Never copy a live project's research."""
+        self._write(
+            temporary,
+            "project.yaml",
+            _yaml_mapping(
+                {
+                    "schema_version": PROJECT_SCHEMA_VERSION,
+                    "project_id": project_id,
+                    "title": name,
+                    "description": description,
+                    "research_domain": research_domain,
+                    "status": "active",
+                    "default_branch": DEFAULT_BRANCH,
+                    "publication_mode": "interactive",
+                }
+            ),
+        )
+        self._write(temporary, "PROJECT.md", _project_md(name, description, lang))
+        self._write(temporary, "MEMORY.md", _MEMORY_MD.get(lang) or _MEMORY_MD["zh"])
+        self._write(
+            temporary,
+            "CODEOWNERS",
+            "* @project-leads\n/access/ @project-admins\n",
+        )
+        self._write(
+            temporary,
+            ".gitattributes",
+            "*.pdf diff=pdf\n*.png diff=image\n*.jpg diff=image\n"
+            "*.json text eol=lf\n*.yaml text eol=lf\n",
+        )
+        self._write(
+            temporary,
+            ".gitignore",
+            # `.research/runtime/` 不进版本，但**不是缓存**：一次研究
+            # 到底发生了什么（transcript / events / checkpoint / 工具
+            # 原文）全部在那下面，没有任何一步能把它重算回来。
+            ".research/runtime/\n.research/locks/\n.research/worktrees/\n"
+            "**/__pycache__/\n**/.pytest_cache/\n**/.venv/\n"
+            "**/build/\n**/cache/\n"
+            "*.tmp\n*.swp\n.DS_Store\n",
+        )
+        self._write(
+            temporary,
+            "access/members.yaml",
+            "schema_version: 1\nmembers:\n"
+            f'  - user_id: {_yaml_scalar(owner_id)}\n    role: "lead"\n',
+        )
+        self._write(
+            temporary,
+            "access/roles.yaml",
+            "schema_version: 1\n"
+            "roles:\n"
+            "  lead: [read, propose, review, merge, administer]\n"
+            "  researcher: [read, propose]\n"
+            "  reviewer: [read, review]\n"
+            "  viewer: [read]\n",
+        )
+        self._write(
+            temporary,
+            "access/artifact-types.yaml",
+            _artifact_type_policy_yaml(),
+        )
+        self._write(temporary, "access/nodes.yaml", _nodes_yaml())
+        for directory in (
+            *NODE_WORKSPACES.values(),
+            *SYSTEM_WORKSPACES.values(),
+            "runs",
+            ".research/orchestration/sessions",
+            ".research/releases",
+        ):
+            # 目录靠 `.gitkeep` 占位，**不**再写一份 README 所有权样板。
+            #
+            # 那段样板（"Owner: `x`. The owner controls…"）是这个仓库里
+            # 第三份"哪些目录归谁"的名单 —— 前两份是 `NODE_WORKSPACES`
+            # 和 `access/nodes.yaml`，而只有后者是真的被执行的那一份
+            # （checkpoint 读它判越界）。三份回答同一个问题，改一处不会
+            # 让另外两处报错。
+            #
+            # 而且它本来就没人看：orientation hook 里的
+            # `_BOILERPLATE_README` 专门把这一句滤掉 —— E2E v13 的结论是
+            # "每个节点都挂着一句 Owner: `x`.，零信息量，还掩盖了'这个
+            # 节点还没写自述'"。框架一边生成它、一边过滤它。
+            #
+            # 节点想写自述照样可以写 `README.md`，那时它才**是**自述。
+            self._write(temporary, f"{directory}/.gitkeep", "")
+        self._write(temporary, ".research/schema-version", f"{PROJECT_SCHEMA_VERSION}\n")
+        self._write(
+            temporary,
+            ".research/repository.yaml",
+            "schema_version: 2\nauthority: platform_git\n"
+            "session_isolation: worktree\ncheckpoint: every_run_outcome\n"
+            "interactive_publish: manual\ncontinuous_publish: automatic\n"
+            "artifact_transport: disabled\n",
+        )
+
     def initialize_project(
         self,
         *,
@@ -1307,6 +1440,8 @@ class GitProjectRepository:
                 raise ProjectRepositoryError("Previous research is unreachable; restore its recorded location before continuing")
         with self._project_lock(project_id):
             destination = self.locations.prepare(project_id, root_folder)
+            if destination.resolve() != destination:
+                raise ProjectRepositoryError("Project destination has been redirected")
             if (destination / ".git").is_dir():
                 self._require_current_schema(destination, project_id=project_id)
                 return self.status(project_id)
@@ -1326,99 +1461,8 @@ class GitProjectRepository:
             try:
                 self._git(temporary, "init", "-b", DEFAULT_BRANCH)
                 self._configure_identity(temporary)
-                self._write(
-                    temporary,
-                    "project.yaml",
-                    _yaml_mapping(
-                        {
-                            "schema_version": PROJECT_SCHEMA_VERSION,
-                            "project_id": project_id,
-                            "title": name,
-                            "description": description,
-                            "research_domain": research_domain,
-                            "status": "active",
-                            "default_branch": DEFAULT_BRANCH,
-                            "publication_mode": "interactive",
-                        }
-                    ),
-                )
-                self._write(temporary, "PROJECT.md", _project_md(name, description, lang))
-                self._write(temporary, "MEMORY.md", _MEMORY_MD.get(lang) or _MEMORY_MD["zh"])
-                self._write(
-                    temporary,
-                    "CODEOWNERS",
-                    "* @project-leads\n/access/ @project-admins\n",
-                )
-                self._write(
-                    temporary,
-                    ".gitattributes",
-                    "*.pdf diff=pdf\n*.png diff=image\n*.jpg diff=image\n"
-                    "*.json text eol=lf\n*.yaml text eol=lf\n",
-                )
-                self._write(
-                    temporary,
-                    ".gitignore",
-                    # `.research/runtime/` 不进版本，但**不是缓存**：一次研究
-                    # 到底发生了什么（transcript / events / checkpoint / 工具
-                    # 原文）全部在那下面，没有任何一步能把它重算回来。
-                    ".research/runtime/\n.research/locks/\n.research/worktrees/\n"
-                    "**/__pycache__/\n**/.pytest_cache/\n**/.venv/\n"
-                    "**/build/\n**/cache/\n"
-                    "*.tmp\n*.swp\n.DS_Store\n",
-                )
-                self._write(
-                    temporary,
-                    "access/members.yaml",
-                    "schema_version: 1\nmembers:\n"
-                    f'  - user_id: {_yaml_scalar(owner_id)}\n    role: "lead"\n',
-                )
-                self._write(
-                    temporary,
-                    "access/roles.yaml",
-                    "schema_version: 1\n"
-                    "roles:\n"
-                    "  lead: [read, propose, review, merge, administer]\n"
-                    "  researcher: [read, propose]\n"
-                    "  reviewer: [read, review]\n"
-                    "  viewer: [read]\n",
-                )
-                self._write(
-                    temporary,
-                    "access/artifact-types.yaml",
-                    _artifact_type_policy_yaml(),
-                )
-                self._write(temporary, "access/nodes.yaml", _nodes_yaml())
-                for directory in (
-                    *NODE_WORKSPACES.values(),
-                    *SYSTEM_WORKSPACES.values(),
-                    "runs",
-                    ".research/orchestration/sessions",
-                    ".research/releases",
-                ):
-                    # 目录靠 `.gitkeep` 占位，**不**再写一份 README 所有权样板。
-                    #
-                    # 那段样板（"Owner: `x`. The owner controls…"）是这个仓库里
-                    # 第三份"哪些目录归谁"的名单 —— 前两份是 `NODE_WORKSPACES`
-                    # 和 `access/nodes.yaml`，而只有后者是真的被执行的那一份
-                    # （checkpoint 读它判越界）。三份回答同一个问题，改一处不会
-                    # 让另外两处报错。
-                    #
-                    # 而且它本来就没人看：orientation hook 里的
-                    # `_BOILERPLATE_README` 专门把这一句滤掉 —— E2E v13 的结论是
-                    # "每个节点都挂着一句 Owner: `x`.，零信息量，还掩盖了'这个
-                    # 节点还没写自述'"。框架一边生成它、一边过滤它。
-                    #
-                    # 节点想写自述照样可以写 `README.md`，那时它才**是**自述。
-                    self._write(temporary, f"{directory}/.gitkeep", "")
-                self._write(temporary, ".research/schema-version", f"{PROJECT_SCHEMA_VERSION}\n")
-                self._write(
-                    temporary,
-                    ".research/repository.yaml",
-                    "schema_version: 2\nauthority: platform_git\n"
-                    "session_isolation: worktree\ncheckpoint: every_run_outcome\n"
-                    "interactive_publish: manual\ncontinuous_publish: automatic\n"
-                    "artifact_transport: disabled\n",
-                )
+                self.write_research_template(temporary, project_id=project_id, name=name,
+                    description=description, research_domain=research_domain, lang=lang, owner_id=owner_id)
                 self._git(temporary, "add", "--all")
                 self._git(
                     temporary,
@@ -1428,9 +1472,18 @@ class GitProjectRepository:
                     "-m",
                     f"Project-ID: {project_id}\nSchema-Version: {PROJECT_SCHEMA_VERSION}",
                 )
+                # Only this exact, freshly initialized tree may host the first automatic study.
+                self._write(temporary, ".git/research/template-head", self._git(temporary, "rev-parse", "HEAD"))
                 # Persist the address before installing the tree, so an index write
                 # failure cannot leave an unregistered repository in the chosen folder.
-                self.locations.register(project_id, destination)
+                allocation = self.worktree_root / _worktree_dir_name(project_id)
+                if destination == self.repository_root / project_id and allocation.resolve() != allocation:
+                    if (allocation.parent.resolve() != self.worktree_root
+                            or not allocation.is_dir() or any(allocation.iterdir())):
+                        raise ProjectRepositoryError("Expected an empty project worktree junction")
+                    self._write(temporary, ".git/research/worktree-junction.json",
+                                json.dumps(self._junction_identity(allocation)))
+                self.locations.register(project_id, destination, temporary)
                 try:
                     if destination.exists():
                         destination.rmdir()
@@ -1458,8 +1511,17 @@ class GitProjectRepository:
             current = int(marker.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             current = 0
-        if current == PROJECT_SCHEMA_VERSION and (root / "project.yaml").is_file():
-            return
+        metadata = root / "project.yaml"
+        if (current == PROJECT_SCHEMA_VERSION and metadata.is_file() and not metadata.is_symlink()
+                and (root / ".git").is_dir() and (root / ".git").resolve() == root / ".git"
+                and marker.resolve() == marker and root.resolve() == root):
+            try:
+                record = yaml.safe_load(metadata.read_text(encoding="utf-8"))
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                raise ProjectRepositoryError("Project identity cannot be verified") from exc
+            if isinstance(record, dict) and str(record.get("project_id")) == project_id:
+                return
+            raise ProjectRepositoryError("Project directory identity does not match this project")
         raise ProjectRepositoryError(
             f"Project repository {project_id} is not schema v{PROJECT_SCHEMA_VERSION} "
             f"(found v{current or 'unknown'} at {root}); it will not be rewritten in place"
@@ -1514,13 +1576,22 @@ class GitProjectRepository:
 
     def material_inventory(self, project_id: str, *, session_id: str | None = None) -> dict:
         """The composer only needs material receipts, including names of missing files."""
-        root = self._listing_root(project_id, session_id)
+        catalogue = self.workspace_catalogue(project_id) if session_id and (
+            self.project_path(project_id) / ".git").exists() else None
+        data = catalogue.read() if catalogue else {}
+        pending = data.get("automatic", {}).get(session_id, {}).get("uploads", {})
+        root = None if catalogue and catalogue.pending(data, session_id) else self._listing_root(project_id, session_id)
         materials = _materials_if_available()
-        references = materials.inventory(root) if materials is not None else ()
+        references = materials.inventory(root) if materials is not None and root else ()
         rows = [
             {"path": ref.path, "name": ref.name, "sha256": ref.sha256, "missing": not ref.present}
             for ref in references
         ]
+        for key, ref in pending.items():
+            name = ref.get("name", key)  # Legacy entries were keyed by filename.
+            rows.append({"path": f"sources/{name}", "name": name, "sha256": ref["sha256"],
+                         "missing": False, "staged": True, "uploadId": ref["id"],
+                         "uploadedBy": ref["uploaded_by"]})
         return {"entries": sorted(rows, key=_listing_order)}
 
     def file_tree(
@@ -1553,6 +1624,10 @@ class GitProjectRepository:
         返回值里的 `totalFiles` 是整个工作区的文件总数 —— 界面要能回答"这个
         项目一共有多少文件"，那个问题不该靠把它们全列一遍来回答。
         """
+        if session_id and (self.project_path(project_id) / ".git").exists():
+            catalogue = self.workspace_catalogue(project_id)
+            if catalogue.pending(catalogue.read(), session_id):
+                return {"path": "", "entries": [], "totalEntries": 0, "truncated": False, "totalFiles": 0}
         root = self._listing_root(project_id, session_id)
         prefix = self._safe_relative_path(path) if str(path).strip() else ""
         levels = dict.fromkeys([prefix, *(self._safe_relative_path(item) for item in expanded)])
@@ -1702,6 +1777,7 @@ class GitProjectRepository:
         relative_path: str,
         *,
         session_id: str | None = None,
+        origin: str | None = None,
     ) -> tuple[str, Path]:
         """把一个仓库相对路径解析成磁盘上的真实文件。
 
@@ -1710,11 +1786,14 @@ class GitProjectRepository:
         """
         if session_id:
             self._require_conversation_workspace(project_id, session_id)
-        root = (
-            Path(self.session_status(project_id, session_id).path)
-            if session_id
-            else self.project_path(project_id)
-        )
+        if origin:
+            catalogue = self.workspace_catalogue(project_id)
+            ws = catalogue._checked(catalogue.read())["workspaces"].get(origin)
+            if not ws or ws.get("unavailable") or not session_id:
+                raise ProjectRepositoryError("The original research workspace is unavailable")
+            root = Path(ws["path"])
+        else:
+            root = Path(self.session_status(project_id, session_id).path) if session_id else self.project_path(project_id)
         safe = self._safe_relative_path(relative_path)
         candidate = (root / safe).resolve()
         if not candidate.is_relative_to(root.resolve()) or not candidate.is_file():
@@ -1749,6 +1828,7 @@ class GitProjectRepository:
         *,
         session_id: str | None = None,
         max_bytes: int,
+        origin: str | None = None,
     ) -> tuple[str, bytes]:
         """原样读出文件字节 —— 图和 PDF 只能这么读。
 
@@ -1760,7 +1840,7 @@ class GitProjectRepository:
         任何一个大文件都能让后端把它完整加载一遍才拒绝。
         """
         safe, candidate = self._resolve_worktree_file(
-            project_id, relative_path, session_id=session_id
+            project_id, relative_path, session_id=session_id, origin=origin
         )
         size = candidate.stat().st_size
         if size > max_bytes:
@@ -3392,6 +3472,166 @@ class GitProjectRepository:
     # 的缺口：材料在 main 上，已存在的会话分支早就分出去了，于是"用户在会话里
     # 传了文件、这个会话的 agent 永远读不到"。跨会话复用走 publish —— 和其它
     # 任何改动同一条路，没有第二套账。
+
+    def stage_material(self, project_id, session_id, *, filename, stream, uploaded_by, note, max_bytes):
+        """Keep a content-addressed original until the input owns a research destination."""
+        from app.services.research_workspaces import _atomic_json
+
+        catalogue = self.workspace_catalogue(project_id)
+        materials = materials_module()
+        ref = materials.stage(catalogue.root, filename, stream, uploaded_by=uploaded_by,
+                              note=note, max_bytes=max_bytes)
+        with self._project_lock(project_id):
+            data = catalogue.read()
+            pending = data["automatic"][session_id].setdefault("uploads", {})
+            # Byte storage can deduplicate. Submission ownership must distinguish
+            # even identical uploads in two browser tabs or by two collaborators.
+            upload_id = secrets.token_hex(12)
+            pending[upload_id] = dict(ref.as_ref_document(), id=upload_id, name=ref.name)
+            _atomic_json(catalogue.path, data)
+        return ref, upload_id
+
+    def prepare_staged(self, data, session_id, target_id, selection):
+        """Validate destination names, ownership and immutable source receipts under the lock."""
+        materials = materials_module()
+        root = Path(data["workspaces"][target_id]["path"])
+        pending = data["automatic"][session_id].get("uploads", {})
+        ids = set(selection["uploads"])
+        aliases = selection.get("upload_aliases") or {}
+        inputs = {r["id"]: (r.get("name", k), r) for k, r in pending.items() if r["id"] in ids}
+        if (len(ids) != len(selection["uploads"]) or ids != inputs.keys()
+                or any(r["uploaded_by"] != selection["actor_id"] for _, r in inputs.values())
+                or not isinstance(aliases, dict) or not aliases.keys() <= ids):
+            raise materials.MaterialError("暂存附件已变更，请重新选择。",
+                                          en="Staged uploads changed before selection.")
+        batch = {}
+
+        def include(name, receipt):
+            # Never canonicalize a generated path into a different filename, or
+            # treat glob syntax in a proposed alias as a Git pathspec.
+            if (not isinstance(name, str) or materials.safe_name(name) != name
+                    or any(c in name for c in "\0\n\r*?[")
+                    or name.casefold().endswith(materials.REF_SUFFIX)):
+                raise materials.MaterialError("请指定不含路径或通配符的材料文件名。",
+                                              en="Use a plain filename without paths or wildcards.")
+            if name in batch and batch[name]["sha256"] != receipt["sha256"]:
+                raise materials.MaterialNameConflictError(
+                    f"同名材料 {name} 内容不一致。", en=f"Conflicting materials named {name}.")
+            batch.setdefault(name, receipt)
+
+        for key, (name, receipt) in inputs.items():
+            include(aliases.get(key, name), receipt)
+        sources = {}
+        for item in selection["reused"]:
+            name, source_id, digest = item[:3]
+            destination = item[3] if len(item) == 4 and item[3] is not None else name
+            source = data["workspaces"].get(source_id)
+            if source and not source.get("unavailable") and source_id not in sources:
+                path = Path(source["path"])
+                sources[source_id] = {r.name: r for r in materials.inventory(path) if r.present}
+            ref = sources.get(source_id, {}).get(name)
+            if ref is None or ref.sha256 != digest:
+                raise materials.MaterialError("源研究材料已变更，请重新选择。",
+                                              en="Source material changed before selection.")
+            try:
+                path = Path(source["path"])
+                materials.verified_upload(path, materials.pool_root(path), ref)
+            except ValueError as exc:
+                raise materials.MaterialError("源研究材料无法核验。",
+                                              en="Cannot verify source material.") from exc
+            include(destination, {"sha256": digest, "uploaded_by": selection["actor_id"],
+                                  "note": f"From {source_id}: {name}"})
+        if not batch:
+            return {}
+        existing = {ref.name: ref for ref in materials.inventory(root)}
+        directory = root / materials.MATERIALS_RELATIVE
+        prepared = {}
+        for name, receipt in batch.items():
+            target = directory / name
+            pointer = directory / (name + materials.REF_SUFFIX)
+            old = existing.get(name)
+            if (target.resolve() != target or pointer.resolve() != pointer
+                    or ((target.exists() or pointer.exists() or old)
+                        and (old is None or old.sha256 != receipt["sha256"]))):
+                raise materials.MaterialNameConflictError(
+                    f"目标研究已有不同内容的 {name}，未覆盖。",
+                    en=f"Target already contains a different {name}.")
+            if old:
+                try:
+                    materials.verified_upload(root, materials.pool_root(root), old)
+                except ValueError as exc:
+                    raise materials.MaterialError(
+                        "目标材料已变更，未覆盖。",
+                        en="Target material was modified. Not overwritten.",
+                    ) from exc
+                continue
+            prepared[name] = (receipt, materials.staged_original(root, receipt["sha256"]))
+        return prepared
+
+    @contextmanager
+    def attach_staged(self, data, session_id, target_id, selection):
+        """Publish the batch and binding together. Only roll back this command's new files."""
+        materials = materials_module()
+        root = Path(data["workspaces"][target_id]["path"])
+        materials.materialize(root)
+        prepared = self.prepare_staged(data, session_id, target_id, selection)
+        pending = data["automatic"][session_id].get("uploads", {})
+        for key, ref in list(pending.items()):
+            if ref["id"] in selection["uploads"]:
+                del pending[key]
+        if not prepared:
+            yield
+            return
+        directory = root / materials.MATERIALS_RELATIVE
+        ignore = directory / ".gitignore"
+        tracked = [ignore, *(directory / (n + materials.REF_SUFFIX) for n in prepared)]
+        paths = [p.relative_to(root).as_posix() for p in tracked]
+        if ignore.is_symlink() or self._git(root, "status", "--porcelain", "--", *paths):
+            raise materials.MaterialError("目标材料指针有未提交的更改，未覆盖。",
+                                          en="Uncommitted material receipts. Not overwritten.")
+        original_ignore = ignore.read_bytes() if ignore.is_file() else None
+        head = self._git(root, "rev-parse", "HEAD")
+        committed = None
+        created = []
+        try:
+            for name, (receipt, original) in prepared.items():
+                target = directory / name
+                # File systems can consider two spellings equivalent.
+                if target.exists():
+                    raise materials.MaterialNameConflictError(
+                        f"材料名冲突：{name}。", en=f"Conflicting material name: {name}.")
+                created.append((target, receipt["sha256"]))
+                materials.place(root, name, original, uploaded_by=receipt["uploaded_by"],
+                                uploaded_at=receipt.get("uploaded_at"), note=receipt["note"])
+            committed = self._commit_platform_write(
+                root, session_id=session_id, actor_id=selection["actor_id"],
+                paths=paths, subject="materials: attach research inputs")
+            yield
+        except Exception:
+            # Never rewind an intervening revision or reset unrelated staged files.
+            if committed and self._git(root, "rev-parse", f"{committed}^") == head:
+                self._git(root, "update-ref", "HEAD", head, committed)
+            if self._git(root, "rev-parse", "HEAD") == head:
+                self._git(root, "reset", "-q", head, "--", *paths)
+                for path, digest in created:
+                    if path.is_file() and path.resolve() == path:
+                        with path.open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                                continue
+                        path.unlink()
+                    pointer = path.with_name(path.name + materials.REF_SUFFIX)
+                    if pointer.is_file() and pointer.resolve() == pointer:
+                        try:
+                            doc = json.loads(pointer.read_bytes())
+                        except (ValueError, OSError):
+                            continue
+                        if isinstance(doc, dict) and doc.get("sha256") == digest:
+                            pointer.unlink()
+                if original_ignore is None:
+                    ignore.unlink(missing_ok=True)
+                elif ignore.is_file() and ignore.resolve() == ignore:
+                    ignore.write_bytes(original_ignore)
+            raise
 
     def add_session_material(
         self,

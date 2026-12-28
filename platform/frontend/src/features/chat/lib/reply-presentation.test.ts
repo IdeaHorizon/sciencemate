@@ -61,3 +61,29 @@ test("file-specific version warnings remain attached to their own links", () => 
   const text = `${body}\n\n实际稿件文件（文件可用不表示科学审读或投稿通过）：\n- ${pdf}\n- [v2.pdf](paper/v2.pdf)${warning}`;
   assert.equal(replyPresentation(text).links, `${pdf} · [v2.pdf](paper/v2.pdf)${warning}`);
 });
+
+test("registered manuscript and source stay together in the delivery area even across body and footer", () => {
+  const folder = "paper/deliveries/" + "a".repeat(64) + "-recovered-1/";
+  const document = "[manuscript.pdf](" + folder + "manuscript.pdf)";
+  const archive = "[manuscript-source.zip](" + folder + "manuscript-source.zip)";
+  const inline = document.replace("[manuscript.pdf]", "[论文]");
+  for (const text of [
+    [inline, "**主要文件**\n- " + archive, review],
+    [archive, "**主要文件**\n- " + document, review],
+    [inline + " " + archive, review],
+    [body, "**主要文件**\n- " + document + "\n- " + archive, review],
+    [inline + " " + archive, review, header + "\n- " + pdf],
+  ]) {
+    const result = replyPresentation(text.join("\n\n"));
+    assert.equal(result.links, document + " · " + archive);
+    assert.equal(result.body, text[0]);
+    assert.ok(result.more.every(row => !row.includes(folder)));
+  }
+  for (const other of [
+    archive.replace("a".repeat(64), "b".repeat(64)), "https://example.com/", "`" + archive + "`",
+    "\n\n```md\n" + archive + "\n```",
+  ]) {
+    assert.equal(replyPresentation(inline + " " + other + "\n\n" + review).links, "");
+  }
+  assert.equal(replyPresentation(inline + " " + archive).links, "");
+});

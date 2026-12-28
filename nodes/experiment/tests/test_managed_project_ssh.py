@@ -490,6 +490,8 @@ async def test_unchanged_remote_output_has_no_producer(state, supervisor, tmp_pa
     )
     assert result["state"] == "succeeded", result
     assert result["output_collection"]["files"] == []
+    assert result["output_collection"]["status"] == "partial"
+    assert [r["reason"] for r in result["output_collection"]["unavailable"]] == ["unchanged"]
     assert not any(
         row["kind"] == "job_output_collected" for row in ledger.open_ledger(state).records()
     )

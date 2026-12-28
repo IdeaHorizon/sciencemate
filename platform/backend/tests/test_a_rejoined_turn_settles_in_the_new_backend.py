@@ -31,6 +31,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -60,7 +61,10 @@ from app.services.local_execution import (
     rejoin_adopted_session,
 )
 from tests._live_worker import cue, declare_activity, kill_if_alive, spawn_worker
-from tests.test_local_runtime_api import _headers, _token, runtime_client  # noqa: F401 - fixture
+from tests.test_local_runtime_api import _headers, _token
+from tests.test_local_runtime_api import runtime_client as _runtime_client
+
+runtime_client = _runtime_client
 
 RESEARCHER = "researcher@atrium.local"
 TOKEN = "tok-rejoin"
@@ -295,7 +299,7 @@ async def test_recovery_retries_the_observer_without_resubmitting_the_research(
         return result
 
     monkeypatch.setattr(session_event_replay, "ingest_transcript_wrapper", unavailable_once)
-    raw = {"event": "llm_response", "at": "2026-11-12T00:00:00+00:00",
+    raw = {"event": "llm_response", "at": datetime.now(UTC).isoformat(),
            "usage": {"prompt_tokens": 13, "completion_tokens": 3, "total_tokens": 16}}
     transcript = item.state_root / "transcript.jsonl"
     transcript.write_text(json.dumps(raw) + "\n")
@@ -494,6 +498,99 @@ async def test_a_turn_that_finished_while_nobody_listened_is_settled_from_disk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [False, True])
+async def test_rejoin_does_not_charge_unrecorded_session_history_to_the_current_run(
+    adoption_wired, seeded, finished,
+):
+    """An empty source index is not proof that the whole journal belongs to this RPC."""
+    item, factory = seeded
+    request = "answer-rejoined" if finished else f"unattended-{item.run_id}"
+    previous = "unattended-run_previous"
+    old = (datetime.now(UTC) - timedelta(days=5)).isoformat()
+    now = datetime.now(UTC).isoformat()
+    root = item.state_root / "transcript.jsonl"
+    journal = item.state_root / "events.jsonl"
+
+    def append(path, rpc, emitted, **raw):
+        line = (json.dumps(raw) + "\n").encode()
+        with path.open("ab") as transcript:
+            start = transcript.tell()
+            transcript.write(line)
+        with journal.open("a") as events:
+            events.write(json.dumps({
+                "type": "transcript", "at": emitted, "request_id": rpc, "event": raw,
+                "transcript_path": str(path), "byte_start": start, "byte_end": start + len(line),
+            }) + "\n")
+
+    append(root, previous, old, event="llm_retry_scheduled", submission_id=previous, at=old)
+    append(root, previous, old, event="run_end", submission_id=previous,
+           status="cancelled", at=old)
+    append(item.state_root / "old-child.jsonl", previous, now, event="run_start",
+           node_type="experiment", runtime_run_id="old-child", parent_run_id="root",
+           depth=1, at=old)
+    append(root, None, old, event="run_end", status="cancelled", at=old)
+    # A legacy worker can emit old bytes again with a fresh envelope.
+    append(root, None, now, event="llm_response", usage={"total_tokens": 88291}, at=old)
+    append(root, None, now, event="run_end", status="cancelled", at=old)
+    # Even if the tailer has changed RPCs, the original assignment is still on disk.
+    append(root, request, now, event="run_end", submission_id="prior-interjection",
+           work_submission_id=previous, status="cancelled", at=now)
+    append(root, request, now, event="llm_response", submission_id="interjected-message",
+           work_submission_id=request, usage={"total_tokens": 17}, at=now)
+    # Child files carry no submission ID. A fresh envelope cannot move a past dispatch.
+    append(item.state_root / "rewrapped.jsonl", request, now, event="run_start",
+           node_type="experiment", runtime_run_id="rewrapped", parent_run_id="root",
+           depth=1, at=old)
+    append(item.state_root / "new-child.jsonl", request, now, event="run_start",
+           node_type="analysis", runtime_run_id="new-child", parent_run_id="root",
+           depth=1, at=now)
+    declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN,
+                     state="working", turn_id=request, app_binding=item.binding())
+    if not finished:
+        assert await _adopt_through_the_real_entry(factory) == 0
+        await _rejoin_is_waiting(item, request)
+        # Same historical child, now arriving over the reattached socket.
+        child = item.state_root / "rewrapped.jsonl"
+        cue(item.cue_dir, type="transcript", request_id=request,
+            transcript_path=str(child), byte_start=0, byte_end=child.stat().st_size,
+            event={"event": "run_start", "at": now})
+    declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="idle")
+    cue(item.cue_dir, type="result", request_id=request,
+        data=_completed_result(item, request, "current reply"))
+    if finished:
+        await _wait_until(lambda: any(e.get("type") == "result" for e in _events(item.state_root)),
+                          timeout=10, what="result on disk")
+        assert await _adopt_through_the_real_entry(factory) == 0
+    await _wait_until(lambda: detached_execution_count(REJOIN_KIND) == 0,
+                      timeout=20, what="rejoined turn settlement")
+    async with factory() as db:
+        run = await db.get(Run, item.run_id)
+        assert run.status == "completed"
+        assert run.retry_count == 0 and run.total_tokens == 17
+        assert not (run.summary or {}).get("refusedProjections")
+        children = await db.scalars(select(Run.id).where(Run.parent_run_id == item.run_id))
+        assert list(children) == [f"{item.run_id}::new-child"]
+        assert not await db.scalar(select(ExecutionEvent).where(
+            ExecutionEvent.run_id == item.run_id,
+            ExecutionEvent.kind.in_(("run.retrying", "run.cancelled")),
+        ))
+
+
+@pytest.mark.asyncio
+async def test_a_late_result_for_a_different_run_cannot_select_the_rpc_to_replay(seeded):
+    from app.services.harness_sessions import terminal_result_on_disk
+
+    item, factory = seeded
+    rpc = "unattended-run_previous"
+    cue(item.cue_dir, type="result", request_id=rpc, data=_completed_result(item, rpc, "old"))
+    await _wait_until(lambda: any(e.get("type") == "result" for e in _events(item.state_root)),
+                      timeout=10, what="late result on disk")
+    async with factory() as db:
+        run = await db.get(Run, item.run_id)
+        assert terminal_result_on_disk(run) == (None, "")
+
+
+@pytest.mark.asyncio
 async def test_a_control_ack_timeout_does_not_kill_the_scientific_worker(adoption_wired, seeded):
     from app.services.harness_sessions import HarnessSessionError
 
@@ -641,7 +738,7 @@ async def test_confirmed_cancellation_survives_replay_of_large_or_damaged_histor
     declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="working",
                      turn_id=request_id, app_binding=item.binding())
     transcript = item.state_root / "transcript.jsonl"
-    raw = {"event": "llm_response", "at": "2026-11-12T00:00:00+00:00",
+    raw = {"event": "llm_response", "at": datetime.now(UTC).isoformat(),
            "text": "x" * 7_036_134,
            "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}}
     transcript.write_bytes(json.dumps(raw).encode() + b"\n")
@@ -666,3 +763,169 @@ async def test_confirmed_cancellation_survives_replay_of_large_or_damaged_histor
         assert await db.scalar(select(func.count()).select_from(Command).where(
             Command.run_id == item.run_id)) == 1
         assert transcript.stat().st_size > 7_000_000
+
+
+@pytest.mark.asyncio
+async def test_new_writing_child_is_visible_while_history_waits_and_terminal_cannot_overtake(
+    adoption_wired,
+    seeded,
+    runtime_client,
+    monkeypatch,
+):
+    from app.services import harness_sessions
+
+    item, factory = seeded
+    request = f"unattended-{item.run_id}"
+    blocked, resume = asyncio.Event(), asyncio.Event()
+    replay = harness_sessions._replay_worker_events
+
+    async def slow_replay(*args, **kwargs):
+        blocked.set()
+        await resume.wait()
+        return await replay(*args, **kwargs)
+
+    monkeypatch.setattr(harness_sessions, "_replay_worker_events", slow_replay)
+    declare_activity(
+        item.state_root,
+        pid=item.proc.pid,
+        spawn_token=TOKEN,
+        state="working",
+        turn_id=request,
+        app_binding=item.binding(),
+    )
+    assert await _adopt_through_the_real_entry(factory) == 0
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        observer = harness_session_manager.observer_for(
+            item.project_id, item.session_id, item.run_id
+        )
+        observer.recording_since = time.monotonic() - 60
+        client, _ = runtime_client
+        response = await client.get(
+            f"/api/v1/projects/{item.project_id}/sessions/{item.session_id}",
+            headers=_headers(await _token(client, RESEARCHER)),
+        )
+        data = response.json()["executionView"]["observation"]
+        assert data["recordingDelayed"] and data["heartbeatAt"] and data["workerState"] == "working"
+        raw = {
+            "event": "run_start",
+            "at": datetime.now(UTC).isoformat(),
+            "depth": 1,
+            "runtime_run_id": "writing-1",
+            "node_type": "writing",
+            "parent_run_id": "root",
+        }
+        child = item.state_root / "writing.jsonl"
+        child.write_text(json.dumps(raw) + "\n")
+        cue(
+            item.cue_dir,
+            type="transcript",
+            request_id=request,
+            transcript_path=str(child),
+            byte_start=0,
+            byte_end=child.stat().st_size,
+            event=raw,
+        )
+        async with asyncio.timeout(5):
+            while True:
+                async with factory() as db:
+                    writing = await db.get(Run, f"{item.run_id}::writing-1")
+                    if writing and writing.status == "running":
+                        break
+                await asyncio.sleep(0.03)
+        cue(
+            item.cue_dir,
+            type="result",
+            request_id=request,
+            data=_completed_result(item, request, "Recovered once"),
+        )
+        await _wait_until(
+            lambda: any(e.get("type") == "result" for e in _events(item.state_root)),
+            timeout=5,
+            what="terminal persisted",
+        )
+        async with factory() as db:
+            assert (await db.get(Run, item.run_id)).status == "running"
+    finally:
+        resume.set()
+    await _wait_until(
+        lambda: detached_execution_count(REJOIN_KIND) == 0, timeout=15, what="settled"
+    )
+    async with factory() as db:
+        assert (await db.get(Run, item.run_id)).status == "completed"
+        starts = list(
+            await db.scalars(
+                select(ExecutionEvent).where(
+                    ExecutionEvent.run_id == f"{item.run_id}::writing-1",
+                    ExecutionEvent.kind == "run.started",
+                )
+            )
+        )
+        assert len(starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_of_falsely_cancelled_run_requires_current_working_rpc(
+    adoption_wired,
+    seeded,
+    runtime_client,
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    from app.services.run_status import project_run_status
+
+    item, factory = seeded
+    request = f"turn-{item.run_id}"
+
+    def activity(token):
+        declare_activity(
+            item.state_root,
+            pid=item.proc.pid,
+            spawn_token=token,
+            state="working",
+            turn_id=request,
+            app_binding=item.binding(),
+        )
+
+    activity(TOKEN)
+    assert await _adopt_through_the_real_entry(factory) == 0
+    await _rejoin_is_waiting(item, request)
+    client, _ = runtime_client
+    headers = _headers(await _token(client, RESEARCHER))
+    async with factory() as db:
+        project_run_status(await db.get(Run, item.run_id), RunStatus.CANCELLED, source="projector")
+        await db.commit()
+    observer = harness_session_manager.observer_for(item.project_id, item.session_id, item.run_id)
+    deliver = AsyncMock(return_value={"delivered": True})
+    monkeypatch.setattr(observer, "deliver", deliver)
+    url = f"/api/v1/runs/{item.run_id}/interrupt"
+    activity("a-different-process")
+    assert (await client.post(url, headers=headers, json={})).json()["status"] == "cancelled"
+    deliver.assert_not_called()
+    activity(TOKEN)
+    response = await client.get(
+        f"/api/v1/projects/{item.project_id}/sessions/{item.session_id}",
+        headers=headers,
+    )
+    view = response.json()["executionView"]
+    assert view["phase"] == "alive" and view["canStop"] and not view["stopping"]
+    for _ in range(2):
+        receipt = await client.post(url, headers=headers, json={"reason": "Stop now"})
+        assert receipt.json()["status"] == "interrupt_requested", receipt.text
+    deliver.assert_awaited_once_with(
+        kind="stop",
+        text="Stop now",
+        author=item.user_id,
+        run_id=item.run_id,
+    )
+    declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="idle")
+    cue(
+        item.cue_dir,
+        type="result",
+        request_id=request,
+        data={**_completed_result(item, request, "Stopped"), "status": "cancelled"},
+    )
+    await _wait_until(
+        lambda: detached_execution_count(REJOIN_KIND) == 0, timeout=15, what="stopped"
+    )

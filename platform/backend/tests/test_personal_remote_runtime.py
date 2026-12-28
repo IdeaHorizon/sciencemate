@@ -397,13 +397,24 @@ async def test_a_real_backend_restarts_with_a_session_in_the_chosen_remote_root(
         f"/api/v1/projects/{project['id']}/sessions",
         json={"title": "A durable session", "model_backend_id": backend["id"]},
     )
+    pending = await store.ask(
+        record["id"],
+        "POST",
+        f"/api/v1/projects/{project['id']}/sessions",
+        json={"title": "Choose later", "modelBackendId": backend["id"], "automaticWorkspace": True},
+    )
+    assert session["researchWorkspace"] is not None
+    assert pending["researchWorkspace"] is None
     previous_pid = real_backend["process"].pid
     await real_backend["restart"]()
     assert real_backend["process"].pid != previous_pid
     reopened = await store.ask(record["id"], "GET", f"/api/v1/projects/{project['id']}")
     sessions = await store.ask(record["id"], "GET", f"/api/v1/projects/{project['id']}/sessions")
     assert reopened["root_folder"] == str(chosen)
-    assert any(item["id"] == session["id"] for item in sessions)
+    by_id = {item["id"]: item for item in sessions}
+    assert by_id[session["id"]]["researchWorkspace"]["id"] == session["researchWorkspace"]["id"]
+    assert by_id[pending["id"]]["researchWorkspace"] is None
+    assert not by_id[pending["id"]]["gitBranch"]
 
 
 async def test_provisioning_uploads_and_executes_the_package_without_exposing_secrets(
@@ -665,7 +676,10 @@ async def test_update_rechecks_versions_and_preserves_login_choice(
         assert (method, url) == ("GET", "/api/v1/remote-runtime")
         return live
 
-    async def install(server, credentials, *, target_version, on_progress, expected_version):
+    async def install(
+        server, credentials, *, target_version, on_progress, expected_version, confirm_busy,
+    ):
+        assert not confirm_busy
         assert expected_version is None
         installs.append(target_version)
         assert server["fingerprint"] == record["fingerprint"]
@@ -734,7 +748,10 @@ async def test_auto_update_requires_live_idle_evidence_and_rechecks_the_result(
     async def describe(*args):
         return live
 
-    async def install(server, credentials, *, target_version, on_progress, expected_version):
+    async def install(
+        server, credentials, *, target_version, on_progress, expected_version, confirm_busy,
+    ):
+        assert not confirm_busy
         installs.append((expected_version, target_version))
         # The installer claiming success is insufficient. The first restart
         # still serves the old release, only the second reaches the target.
@@ -764,6 +781,54 @@ async def test_auto_update_requires_live_idle_evidence_and_rechecks_the_result(
     assert (await client.post(path, headers=headers, json=request)).status_code == 409
 
 
+async def test_busy_restart_requires_explicit_manual_confirmation(
+    runtime_client, ssh_server, monkeypatch,  # noqa: F811
+):
+    from app import version
+    from app.api.v1 import remote_servers as endpoint
+
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, _ = ssh_server
+    store.save(record, {"api_token": TOKEN}, remember_secret=False)
+    path = f"/api/v1/remote-servers/{record['id']}/update"
+    monkeypatch.setattr(version, "installed_version", lambda: "0.6.0")
+    live = {"version": "0.5.30", "protocol": 1, "personal": True, "update_idle": False}
+    pair = {"remote_version": "0.5.30", "desktop_version": "0.6.0"}
+    installs = []
+
+    async def describe(*args):
+        return live
+
+    async def install(server, credentials, **kwargs):
+        installs.append(kwargs)
+        live["version"] = kwargs["target_version"]
+        return server, credentials
+
+    monkeypatch.setattr(store, "ask_connected", describe)
+    monkeypatch.setattr(endpoint, "provision", install)
+    for extra, status in [
+        ({}, 423), ({"confirm_busy": "yes"}, 422),
+        ({"confirm_busy": True, "automatic": True}, 409),
+        ({"confirm_busy": True, "remote_version": "0.5.29"}, 409),
+    ]:
+        assert (await client.post(path, headers=headers, json=pair | extra)).status_code == status
+    manual = pair | {"confirm_busy": True}
+    live["update_idle"] = None
+    assert (await client.post(path, headers=headers, json=manual)).status_code == 409
+    assert not installs
+    live["update_idle"] = False
+    response = await client.post(path, headers=headers, json=manual)
+    assert response.status_code == 202
+    operation = response.json()["operation_id"]
+    async with asyncio.timeout(5):
+        while not (result := await endpoint.installation_status(operation))["done"]:
+            await asyncio.sleep(0.01)
+    assert result["phase"] == "ready"
+    assert len(installs) == 1 and installs[0]["confirm_busy"] is True
+    assert installs[0]["expected_version"] == "0.5.30"
+
+
 @pytest.mark.parametrize("status", [
     "running", "waiting_compute", "waiting_human", "suspended", "stale_unknown",
     "unknown_future_state", "queued_input", "completed",
@@ -786,6 +851,27 @@ async def test_switch_checks_all_sessions_and_pending_inputs(
             db.add(Run(**scope, id="run", status=status))
         await db.flush()
         assert await RuntimeUpdateGate().idle(db) is (status == "completed")
+
+
+async def test_superseded_lost_turn_does_not_block_an_idle_session(runtime_client):  # noqa: F811
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.execution import Run, SessionProjection
+    from app.services.runtime_update import RuntimeUpdateGate
+
+    _, factory = runtime_client
+    scope = dict(tenant_id="t", workspace_id="w", project_id="p", session_id="s")
+    async with factory() as db:
+        db.add(SessionProjection(**scope))
+        await db.flush()
+        old = datetime.now(UTC) - timedelta(days=1)
+        db.add(Run(**scope, id="lost", status="stale_unknown", created_at=old))
+        db.add(Run(**scope, id="child", parent_run_id="lost", status="completed"))
+        await db.flush()
+        assert not await RuntimeUpdateGate().idle(db)
+        db.add(Run(**scope, id="next", status="completed"))
+        await db.flush()
+        assert await RuntimeUpdateGate().idle(db)
 
 
 async def test_ssh_switch_authenticates_rechecks_and_closes_admission(
@@ -826,6 +912,13 @@ async def test_ssh_switch_authenticates_rechecks_and_closes_admission(
         working = True  # Work started during the upload.
         assert (await client.post(path, json=req)).status_code == 423
         assert (await client.get(url)).json()["update_idle"] is False
+        manual = {**req, "confirm_busy": True}
+        wrapped.updates.writers = 1
+        assert (await client.post(path, json=manual)).status_code == 423
+        wrapped.updates.writers = 0
+        assert (await client.post(path, json=manual)).json() == {"ready": True}
+        assert (await client.post(path, json=manual)).status_code == 503
+        wrapped.updates.until = 0
         working = False
         assert (await client.post(path, json=req)).json() == {"ready": True}
         assert (await client.post("/api/v1/projects/", json={})).status_code == 503
@@ -870,6 +963,12 @@ async def test_old_installer_cannot_silently_ignore_the_upgrade_guard(
             await provision(record, {}, target_version="1.2.3", expected_version="1.2.2")
         assert caught.value.status == (423 if capable else 502)
         assert "未重启" in caught.value.message
+        with pytest.raises(ThereIsNoSuchHomeError) as manual:
+            await provision(
+                record, {}, target_version="1.2.3", expected_version="1.2.2", confirm_busy=True,
+            )
+        assert manual.value.status == 502
+        assert "未重启" in manual.value.message
     assert TOKEN not in " ".join(commands)
 
 
@@ -1246,3 +1345,43 @@ async def test_remembered_ssh_login_survives_restart_and_reconfiguration(
         assert bool(store.saved_login(record)) is remember
         assert ("password" in store.credentials_for(key)) is remember
     assert store.credentials_for(key) == {"api_token": TOKEN}
+
+
+@pytest.mark.parametrize(("mode", "observed", "expected", "exit_code"), [
+    ("--confirm-busy", "0.6.1", "0.6.1", 0),
+    ("--confirm-busy", "0.6.1", "0.6.0", 1),
+    ("--confirm-busy", "9.9.9", "9.9.9", 1),
+    ("--if-idle", "0.6.1", "0.6.1", 23),
+])
+def test_busy_legacy_installer_requires_a_confirmed_known_version(mode, observed, expected, exit_code):
+    """Exercise the pre-switch probe from the installer without touching systemd."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    class LegacyServer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "version": observed, "personal": True, "protocol": 1, "update_idle": False,
+            }).encode())
+
+        def do_POST(self):
+            self.send_response(423)
+            self.end_headers()
+
+    script = (REPO / "deploy/personal/install-runtime.sh").read_text()
+    probe = script.split("import http.client, json, os, sys", 1)
+    probe = "import http.client, json, os, sys" + probe[1].split("\nPY\n", 1)[0]
+    with HTTPServer(("127.0.0.1", 0), LegacyServer) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", probe, str(server.server_port), expected, mode],
+                env={**os.environ, "REMOTE_RUNTIME_TOKEN": TOKEN}, timeout=10, check=False,
+            )
+            assert result.returncode == exit_code
+        finally:
+            server.shutdown()
+            worker.join()

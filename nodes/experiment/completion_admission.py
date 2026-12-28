@@ -17,10 +17,10 @@ from core.completion import CompletionContext, CompletionDecision
 from core.task_outcome import OUTCOMES
 
 try:
-    from .tools import action_boundary, contract_audit, delivery_transaction, ledger
+    from .tools import action_boundary, contract_audit, delivery_transaction, finish, finish_findings, ledger
     from .tools.finish_findings import declared_summary, sealed_findings_summary as _sealed_findings_summary
 except ImportError:  # standalone node bootstrap
-    from tools import action_boundary, contract_audit, delivery_transaction, ledger
+    from tools import action_boundary, contract_audit, delivery_transaction, finish, finish_findings, ledger
     from tools.finish_findings import declared_summary, sealed_findings_summary as _sealed_findings_summary
 
 
@@ -246,13 +246,30 @@ def return_sealed_finish(ctx):
         return
     delivery_transaction.validate_manifest(ctx.state, manifest)
     delivery = manifest["delivery"]
-    parts = [f"实验节点报告的结果（{delivery['outcome']}）", delivery["summary"]]
+    parts = [f"实验节点报告的结果（{delivery['outcome']}）"]
+    # The caller sees this terminal message rather than the tool's return value.
+    # Forward a locator from the sealed revision, never a body from the live tree.
+    evaluation = finish_findings.sealed_evaluation(manifest)
+    counts = finish_findings.evidence_counts(evaluation)
+    if counts:
+        parts.append(finish_findings.evidence_notice(counts) + "。详见同版 clean_results.evaluation。")
+    report = evaluation.get("report_copy")
+    if report:
+        log = manifest["artifacts"]["experiment_log"]["frozen"]
+        if report.get("status") == "included":
+            parts.append(
+                f"报告正文在 `{log['id']}` 第 {log['version']} 版的字符范围 "
+                f"[{report['start']}, {report['end']})。从 offset={report['start']} 按同一版本分段读取。"
+                "原表和脚本另按材料位置核对，随附正文不表示已独立核验。")
+        else:
+            parts.append(f"正文未收录。{report.get('reason') or '请核查原件'}。材料位置见同版实验日志。")
+    parts.append(delivery["summary"])
     if delivery.get("blocker"):
         parts.append(str(delivery["blocker"].get("summary") or ""))
     if delivery.get("limitations"):
         parts.append("限制\n" + "\n".join(delivery["limitations"]))
     if delivery.get("gaps") or delivery.get("contradictions"):
-        parts.append(declared_summary(manifest))
+        parts.append(declared_summary(manifest, evaluation=evaluation))
         parts.extend(_sealed_findings_summary(delivery))
     if delivery.get("next_step"):
         parts.append(delivery["next_step"])
@@ -260,7 +277,9 @@ def return_sealed_finish(ctx):
     if checks.get("not_passed") or checks.get("invalid_methods"):
         parts.append(f"可选核查中有 {checks.get('not_passed', 0)} 项未通过，"
                      f"{checks.get('invalid_methods', 0)} 项方法无效。详见整理结果。")
-    parts.append("封存记录\n" + "\n".join(spec["id"] for spec in manifest["artifacts"].values()))
+    parts.append("封存记录\n" + "\n".join(
+        f"{spec['id']}  v{spec['frozen']['version']}"
+        for spec in manifest["artifacts"].values()))
     ctx.state.hook_state["_loop_terminal"] = {
         "status": "completed", "requested_by": "experiment.finish",
         "reason": manifest["closure_id"], "final_text": "\n\n".join(filter(None, parts)),
@@ -273,9 +292,15 @@ def experiment_completion_admission(
 ) -> CompletionDecision:
     # C is an optional persisted report, never permission to stop. Audit errors,
     # missing records and changes during observation remain explicit facts.
+    content = None
     try:
         before = delivery_read_set(ctx.state, {})
         audit = contract_audit.audit_experiment_delivery(ctx.state)
+        if before["manifest"].get("exists") is False:
+            try:
+                content = finish.direct_content_observations(ctx.state)
+            except Exception as exc:
+                content = {"error_type": type(exc).__name__}
         after = delivery_read_set(ctx.state, {})
         changed = before != after
     except Exception as exc:
@@ -309,6 +334,22 @@ def experiment_completion_admission(
         outcome = None
     full = {"audit": audit, "read_set": after, "effects": effects,
             "changed_during_observation": changed, "reported_task_outcome": independent}
+    notice = None if sealed else "本次调用已结束，实际文件和动作事实保留，封套与科学核验状态见观察记录。"
+    if content:
+        full["content"] = content
+        # A contradictory read can limit a claim. A match cannot establish
+        # the whole task, and a missing observation cannot invent a failure.
+        observed = content.get("observed", [])
+        mismatch = next((row for row in observed if row["status"] == "mismatch"), None)
+        if not changed and mismatch and outcome in {None, "success"}:
+            outcome = "partial"
+            notice = (f"交付时产物与原任务的明确条件不符，已保留结果。请复核 {str(mismatch['path'])[-160:]}"
+                      f" 的 {str(mismatch['fields'] or '字节内容')[:100]}。")
+        elif changed or content.get("error_type") or content.get("not_read") or any(
+                row["status"] == "unverified" for row in observed):
+            notice = "部分内容条件未能核实，详见本轮观察记录。不能据此判断实际值不符或全部通过。"
+        elif not independent and reported and reported.get("outcome") == "partial" and not mismatch:
+            notice = "重新读取的字段已相符。先前的部分交付仍是历史结论，本次尚无新的整体完成声明。"
     source_findings = source.get("findings") or []
     audit_summary = _bounded_row(audit, ("passed", "applicable", "status", "error_code", "reason", "outcome", "error_type"))
     audit_summary["current_output_source"] = {
@@ -324,8 +365,10 @@ def experiment_completion_admission(
              "changed_during_observation": changed, "quality_status": "unverified",
              "reported_task_outcome": _bounded_row(independent, ("outcome", "detail", "reported_by")),
              "delivery_status": "sealed" if sealed else "unsealed"}
+    if content:
+        counts = {key: sum(row["status"] == key for row in content.get("observed", []))
+                  for key in ("matched", "mismatch", "unverified")}
+        facts["content"] = {**counts, **_bounded_row(content, ("not_read", "error_type"))}
     return CompletionDecision(
         "allow", "experiment_delivery_sealed" if sealed else "experiment_completion_observed",
-        _digest(facts), facts, task_outcome=outcome,
-        notice=(None if sealed else
-                "本次调用已结束；实际文件和动作事实保留，封套与科学核验状态见观察记录。"))
+        _digest(facts), facts, task_outcome=outcome, notice=notice)

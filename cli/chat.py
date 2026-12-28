@@ -21,6 +21,70 @@ from . import commands, terminal
 from . import input as input_io
 
 
+def _show_progress(state, tool_name: str, args: dict) -> None:
+    # Tool arguments can contain a node's entire question or plan. Only the
+    # dispatcher needs arguments to identify its targets in the activity line.
+    dispatch = tool_name in ("run_node", "run_nodes_parallel")
+    terminal._print_progress(state, tool_name, args if dispatch else {})
+
+
+def _show_child_status(event: dict) -> None:
+    node = canonical_node_type(event.get("node_type", "?"))
+    label = f"后台 {node}"
+    if event.get("kind") == "paused":
+        terminal.note_activity(f"{label} 等待输入")
+        terminal._print_speaker(
+            label,
+            f"⏸ [{event.get('run_id', '')}] 在等你输入：{event.get('question') or ''}\n"
+            f"   用 /answer <你的答复> 直接回给它。",
+        )
+    elif event.get("kind") == "completed":
+        # The callback signals that the worker returned, including on blockers.
+        status = {
+            "completed": "已完成", "incomplete": "未完成", "blocked": "受阻",
+            "interrupted": "已中断", "failed": "失败", "cancelled": "已取消",
+        }.get(event.get("status"), "状态未确认")
+        terminal.note_activity(f"{label} {status}")
+        fields = [status]
+        if event.get("turns") is not None:
+            fields.append(f"{event['turns']} 轮")
+        if event.get("imported"):
+            fields.append(f"已导入 {len(event['imported'])} 项产出")
+        terminal._print_speaker(label, " · ".join(fields))
+    else:
+        terminal.note_activity(f"{label} 失败")
+        terminal._print_speaker(label, f"❌ 失败：{event.get('error', '?')}")
+
+
+class _CoordinatorStream:
+    """One header per user turn, one echo check per model response."""
+
+    def __init__(self) -> None:
+        self.header_shown = False
+        self.parts: list[str] = []
+        self.last_response = ""
+
+    def __call__(self, delta: str | None) -> None:
+        if delta is None:
+            self.last_response = "".join(self.parts)
+            self.parts.clear()
+            terminal._stream_end()
+            return
+        header = None
+        if not self.header_shown:
+            header = f"\n{terminal._orchestrator_header()}"
+            self.header_shown = True
+        self.parts.append(delta)
+        terminal._stream_write(delta, header=header)
+
+    def finish(self, reply: str) -> None:
+        # A correction can be a substring of a previous, superseded statement.
+        if reply and terminal._norm_text(reply) == terminal._norm_text(self.last_response):
+            terminal._emit_above_prompt("")
+        else:
+            terminal._print_reply(reply)
+
+
 def _maybe_start_dreaming(state, llm, chat_state):
     task = getattr(state, "_dreaming_task", None)
     if (os.getenv("HARNESS_AUTO_DREAMING") != "1" or not state.project_id
@@ -204,7 +268,7 @@ async def _run_repl() -> int:
     runtime.bootstrap()
 
     # P1-8：注册 live 进度回调（turn 进行中每个工具调用打一行 dim 摘要）
-    runtime._agent_loop.set_progress_sink(terminal._print_progress)
+    runtime._agent_loop.set_progress_sink(_show_progress)
 
     # 档位不在这里施加 —— 声明还在磁盘上（conversation load 之后才在手上），
     # 而开关是声明的投影，不能先于声明存在。施加点见下面 load 之后那一段。
@@ -351,26 +415,7 @@ async def _run_repl() -> int:
     # R1：后台子节点事件（完成/暂停/失败）即时打印（_print_speaker 会重画提示符）
     def _on_child_event(ev: dict) -> None:
         kind = ev.get("kind")
-        nt = canonical_node_type(ev.get("node_type", "?"))
-        rid = ev.get("run_id", "")
-        if kind == "completed":
-            imported = ev.get("imported") or []
-            terminal.note_activity(f"后台 {nt} 完成")
-            terminal._print_speaker(
-                f"后台 {nt}",
-                f"✅ 完成（status={ev.get('status')}, turns={ev.get('turns')}）"
-                + (f"，产出 {len(imported)} 个 artifact" if imported else ""),
-            )
-        elif kind == "paused":
-            terminal.note_activity(f"后台 {nt} 等待输入")
-            terminal._print_speaker(
-                f"后台 {nt}",
-                f"⏸ [{rid}] 在等你输入：{(ev.get('question') or '')[:200]}\n"
-                f"   用 /answer <你的答复> 直接回给它。",
-            )
-        else:
-            terminal.note_activity(f"后台 {nt} 失败")
-            terminal._print_speaker(f"后台 {nt}", f"❌ 失败：{ev.get('error', '?')}")
+        _show_child_status(ev)
 
         # background run 完成后 parent 没有天然新 user turn。continuous 模式在
         # idle 时机械唤醒；若 parent 正在跑，它自己会消费 child event，不重复排队。
@@ -392,23 +437,6 @@ async def _run_repl() -> int:
 
     set_child_event_sink(_on_child_event)
 
-    # R2-b 流式逐 token 显示：只挂在 orchestrator 自己的 llm 实例上，子节点用
-    # 各自新建的 LLMClient() → 不会把子节点 token 刷到用户屏幕。header（🔬
-    # Orchestrator）每个 user-turn 只打一次，由 stream_state 控制。
-    _turn_stream = {"header_shown": False}
-
-    def _stream_display(delta: str | None) -> None:
-        if delta is None:  # 本次 LLM 响应流结束
-            terminal._stream_end()
-            return
-        header = None
-        if not _turn_stream["header_shown"]:
-            header = f"\n{terminal._orchestrator_header()}"
-            _turn_stream["header_shown"] = True
-        _turn_stream["shown"] += delta
-        terminal._stream_write(delta, header=header)
-
-    llm.stream_display = _stream_display
     # 推理阶段可见化（issue #166）：思考期间不再全黑。走独立通道，不碰
     # header_shown —— 思考指示不算"回复已开始"，正文来了照样打 header。
     llm.stream_reasoning_display = terminal._reasoning_display
@@ -513,8 +541,9 @@ async def _run_repl() -> int:
 
             # 普通 user message → 起 orchestrator 一轮 task
             chat_state.turn_running.set()
-            _turn_stream["header_shown"] = False  # 每 user-turn 只打一次 header
-            _turn_stream["shown"] = ""
+            # Child clients have their own streams. Only the coordinator speaks here.
+            turn_stream = _CoordinatorStream()
+            llm.stream_display = turn_stream
             # 忙碌提示（在提示符上方）：一轮可能几分钟且中途打印子节点/后台信息。
             terminal.mark_turn_started()
             terminal._emit_above_prompt(
@@ -684,16 +713,7 @@ async def _run_repl() -> int:
                 runtime._save_conversation(state, messages)
                 continue
 
-            display_reply = reply
-
-            # 回复已在本轮流式逐 token 显示过 → 不重复打印（避免同一段出现两次）。
-            # 否则（非流式 / nudge 重问 / 诚实兜底产生的新文本）正常打印。
-            shown = terminal._norm_text(_turn_stream["shown"])
-            rep = terminal._norm_text(display_reply)
-            if not (rep and shown and rep in shown):
-                terminal._print_reply(display_reply)
-            else:
-                terminal._emit_above_prompt("")  # 收个尾，提示符归位
+            turn_stream.finish(reply)
 
             # 回合结束再核一次：闸还锁着就强制说清楚（模型可能已答完，用户却以为还在跑）。
             terminal.emit_execution_gate_notice(state, messages, force=True)

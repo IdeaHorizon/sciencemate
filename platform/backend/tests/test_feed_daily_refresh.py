@@ -139,7 +139,7 @@ async def test_profile_state_commits_before_remote_search(monkeypatch):
 
     monkeypatch.setattr(discovery, "_targeted_search", search)
     monkeypatch.setattr(discovery, "_prebuild_digests", AsyncMock(return_value=0))
-    got = await discovery.curate_one(object(), db, user=make_user())
+    got = await discovery.curate_one(object(), db, user=make_user(auto_curation=True))
     assert got["found"] == 2
 
 

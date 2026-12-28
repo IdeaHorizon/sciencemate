@@ -15,7 +15,13 @@ import {
 } from "../../research-state/lib/research-state.ts";
 import { blockerCategoryLabel, nodeDisplayName } from "./display-names.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
-import { parseRunLineage } from "./research-map.ts";
+import {
+  PRODUCING_STATIONS,
+  projectResearchMap,
+  resolveResearchCalls,
+  type ResearchCall,
+  type ResearchMapModel,
+} from "./research-map.ts";
 import { belongsToRun, sameRun } from "./run-scope.ts";
 import {
   projectRunActivity,
@@ -26,9 +32,7 @@ import {
 /**
  * 因果研究流程图投影（Research Flow & Decision Graph）。
  *
- * 与旧的横向圆环统计图（research-map.ts）不同，这里不把多次访问压扁成 `×3`，
- * 而是把「完整研究流程、现状、目前在做什么、做了什么决策、遇到什么问题及如何调整」
- * 按真实因果时间线投影成竖向结构化脉络，直接服务于右栏「研究进程」。
+ * 主线、调用图和时间线共享每次派发的身份和状态。主视图折叠的服务仍可从图中单独查看。
  *
  * 单一真相源：
  * - 执行事件流（perRunEvents，与对话流和检查器共用同一批 React Query 缓存）
@@ -135,6 +139,8 @@ export interface FlowStepItem {
   at?: string;
   runId?: string;
   stepId: string;
+  callerType: string | null;
+  callerStepId?: string;
   nodeType: string;
   round: number;
   stage: FlowStageKey;
@@ -184,6 +190,8 @@ export interface FlowDecisionItem {
 export type FlowTimelineItem = FlowStepItem | FlowDecisionItem;
 
 export interface ResearchFlowModel {
+  map: ResearchMapModel;
+  calls: FlowStepItem[];
   stages: FlowStageSummary[];
   liveFocus: FlowLiveFocus;
   hypothesisSummary: FlowHypothesisSummary | null;
@@ -195,14 +203,6 @@ export interface ResearchFlowModel {
     activeSteps: number;
   };
 }
-
-const PRODUCING_STATIONS = new Set([
-  "analysis",
-  "observation",
-  "experiment",
-  "derivation",
-  "writing",
-]);
 
 const INTERNAL_ARTIFACT_TYPES = new Set([
   "latex_build_receipt",
@@ -220,7 +220,7 @@ function stageForNode(nodeType: string): FlowStageKey {
   if (canonical === "_reviewer" || canonical === "experiment" || canonical === "observation" || canonical === "derivation" || canonical === "postprocess") {
     return "verification";
   }
-  if (canonical === "writing") return "writing";
+  if (canonical === "writing" || canonical === "editor") return "writing";
   return "analysis";
 }
 
@@ -537,9 +537,14 @@ export function projectResearchFlow(
   const { interruptedRunIds, lang } = options;
   const cutoff = options.asOf ? Date.parse(options.asOf) : Infinity;
   const visible = (at: string) => cutoff === Infinity || Date.parse(at) <= cutoff;
-  perRunEvents = perRunEvents.map(events => events.filter(event => visible(event.at)));
-  const allEvents = [...new Map(perRunEvents.flat().map(event => [event.id, event])).values()]
-    .sort((a, b) => a.sequence - b.sequence);
+  // An overlapping history page must not manufacture a second dispatch.
+  const seen = new Set<string>();
+  perRunEvents = perRunEvents.map(events => events.filter(event => {
+    if (!visible(event.at) || seen.has(event.id)) return false;
+    seen.add(event.id);
+    return true;
+  }));
+  const allEvents = perRunEvents.flat().sort((a, b) => a.sequence - b.sequence);
   const records = options.records ?? [];
   const stateRecords = records.flatMap(record => {
     if (!options.asOf || record.type !== "research_state") return [record];
@@ -663,20 +668,13 @@ export function projectResearchFlow(
   }
 
   // 2. 收集各 rootRun 的 projectRunActivity 子步骤与调度器发言
-  const rawSteps: {
-    step: RunActivityStep;
-    activity: RunActivityDetail;
-    nodeType: string;
-    dispatcher: string | null;
-    isTopLevelStep: boolean;
-    isArchitectureNode: boolean;
-  }[] = [];
-
+  const rawSteps: ResearchCall[] = [];
+  let latestActivity: RunActivityDetail | undefined;
   const allOrchestratorSaid: { sequence: number; text: string; aboutNodeType: string; repliesToMessageId?: string; at?: string }[] = [];
 
   for (const events of perRunEvents) {
     if (!events.length) continue;
-    const owningRunId = events.find((e) => !e.parentRunId)?.runId;
+    const owningRunId = events.find((e) => !e.parentRunId && e.runId)?.runId ?? events[0]?.parentRunId;
     const activity = projectRunActivity(
       events,
       owningRunId ? interruptedRunIds?.has(owningRunId) : undefined,
@@ -696,35 +694,17 @@ export function projectResearchFlow(
       }
     }
 
-    for (const step of activity.steps) {
-      if (step.kind !== "child") continue;
-      const lineage = step.runId ? parseRunLineage(step.runId) : null;
-      const nodeType = canonicalNodeType(lineage?.nodeType || step.title || "research");
-      const dispatcher = lineage?.dispatcher ? canonicalNodeType(lineage.dispatcher) : null;
-      const isArchitectureNode = nodeType.startsWith("_");
-      // 主线治理型节点，或者由 _orchestrator 直接派发的独立调研/数据/可视化步骤，都作为流程图主步骤展示。
-      const isTopLevelStep = nodeType === "_reviewer" || (!isArchitectureNode && (
-        PRODUCING_STATIONS.has(nodeType)
-        || !dispatcher
-        || dispatcher === "_orchestrator"
-        || !PRODUCING_STATIONS.has(dispatcher)
-      ));
-      rawSteps.push({
-        step,
-        activity,
-        nodeType,
-        dispatcher,
-        isTopLevelStep,
-        isArchitectureNode,
-      });
-    }
+    rawSteps.push(...resolveResearchCalls(events, activity));
+    latestActivity = activity;
   }
 
-  rawSteps.sort((a, b) => a.step.sequence - b.step.sequence);
+  rawSteps.sort((a, b) => (a.step.dispatchStart ?? a.step.sequence) - (b.step.dispatchStart ?? b.step.sequence));
   allOrchestratorSaid.sort((a, b) => a.sequence - b.sequence);
 
-  // 3. 将顶层步骤投影成 FlowStepItem，并将嵌套服务节点和 _reviewer 附着到对应主步骤
+  // 3. Keep one card per dispatch, including calls folded into the main timeline.
+  const calls: FlowStepItem[] = [];
   const stepItems: FlowStepItem[] = [];
+  const serviceCalls: FlowStepItem[] = [];
   const roundCounter = new Map<string, number>();
   const stepForAssessment = new Map<string, FlowStepItem>();
   const eventsByRun = new Map<string, ExecutionEvent[]>();
@@ -735,45 +715,11 @@ export function projectResearchFlow(
     eventsByRun.set(ev.runId, events);
   }
 
-
   for (const raw of rawSteps) {
-    if (!raw.isTopLevelStep) {
-      const start = allEvents.find(event => event.sequence === raw.step.dispatchStart);
-      const nativeParent = start?.payload.parentRuntimeRunId;
-      const parent = stepItems.findLast(item => sameRun(item.runId, raw.step.parentRunId)
-        || (nativeParent && sameRun(item.runId, raw.step.parentRunId + "::" + nativeParent)));
-      if (!parent) continue;
-
-      if (raw.isArchitectureNode) {
-        // 其他架构节点（如 _curator）仅在运行时挂成轻徽标，跑完不制造噪音
-        if (raw.step.status === "running") {
-          const existing = parent.services.find((s) => s.nodeType === raw.nodeType);
-          if (existing) {
-            existing.count += 1;
-            existing.running = true;
-          } else {
-            parent.services.push({ nodeType: raw.nodeType, count: 1, running: true });
-          }
-        }
-        continue;
-      }
-
-      // 普通服务节点（如 analysis 内部调用 literature / data）折叠成主步骤的附属服务胶囊
-      const existing = parent.services.find((s) => s.nodeType === raw.nodeType);
-      if (existing) {
-        existing.count += 1;
-        existing.running = existing.running || raw.step.status === "running";
-      } else {
-        parent.services.push({
-          nodeType: raw.nodeType,
-          count: 1,
-          running: raw.step.status === "running",
-        });
-      }
-      continue;
-    }
-
-    // 顶层研究步骤
+    const nestedService = !PRODUCING_STATIONS.has(raw.nodeType)
+      && raw.callerType !== null && PRODUCING_STATIONS.has(raw.callerType);
+    const folded = raw.callerStepId !== undefined && raw.nodeType !== "_reviewer"
+      && (raw.nodeType.startsWith("_") || nestedService);
     const round = (roundCounter.get(raw.nodeType) ?? 0) + 1;
     roundCounter.set(raw.nodeType, round);
 
@@ -786,7 +732,7 @@ export function projectResearchFlow(
 
     // 派发意图：取该步骤开始前最近的一条实质性 orchestrator.said（跳过机械兜底句）
     const prevStepSeq = stepItems.at(-1)?.sequence ?? -1;
-    const intentCandidate = [...allOrchestratorSaid]
+    const intentCandidate = folded ? undefined : [...allOrchestratorSaid]
       .reverse()
       .find(
         (s) =>
@@ -906,8 +852,10 @@ export function projectResearchFlow(
     if (reviewIssue) issueSummary ??= review.summary;
     const hasIssue = Boolean(blocker || isFailed || isIncomplete || isPartialDelivery || reviewIssue);
 
-    stepItems.push({
+    const step: FlowStepItem = {
       kind: "step",
+      callerType: raw.callerType,
+      callerStepId: raw.callerStepId,
       id: raw.step.id,
       sequence: raw.step.sequence,
       at: runAtBySeq.get(raw.step.sequence),
@@ -930,8 +878,10 @@ export function projectResearchFlow(
       hasIssue,
       step: raw.step,
       activity: raw.activity,
-    });
-    const step = stepItems[stepItems.length - 1];
+    };
+    calls.push(step);
+    if (folded) serviceCalls.push(step);
+    if (!folded || step.hasIssue) stepItems.push(step);
     for (const {record, save} of deposits) {
       if (record.type === "analysis_report" && save.metadata.record === "scientific_assessment" && save.contentHash) {
         stepForAssessment.set(JSON.stringify([record.id, save.version, save.contentHash]), step);
@@ -950,6 +900,22 @@ export function projectResearchFlow(
         step.reworkOfStepId = source.id;
         step.reworkLabel = say({zh: "查看这次修订所依据的分析意见", en: "Analysis behind this revision"}, lang);
       }
+    }
+  }
+
+  // The parent's transcript may be ingested after the child's.
+  const mainById = new Map(stepItems.map(item => [item.stepId, item]));
+  for (const call of serviceCalls) {
+    if (!call.callerStepId) continue;
+    const parent = mainById.get(call.callerStepId);
+    const running = call.status === "running";
+    if (!parent || (!running && call.nodeType.startsWith("_"))) continue;
+    const service = parent.services.find(item => item.nodeType === call.nodeType);
+    if (service) {
+      service.count++;
+      service.running ||= running;
+    } else {
+      parent.services.push({ nodeType: call.nodeType, count: 1, running });
     }
   }
 
@@ -1109,7 +1075,7 @@ export function projectResearchFlow(
   // 6. 汇总顶部 4 阶段进度条（调研准备 → 分析规划 → 实验验证 → 论文写作）
   const stageOrder: FlowStageKey[] = ["scoping", "analysis", "verification", "writing"];
   const stages: FlowStageSummary[] = stageOrder.map((key) => {
-    const matched = stepItems.filter((s) => s.stage === key);
+    const matched = calls.filter((s) => s.stage === key);
     let status: FlowStageStatus = "upcoming";
     if (matched.some((s) => s.status === "running" || s.reviewingNow)) {
       status = "active";
@@ -1127,18 +1093,8 @@ export function projectResearchFlow(
   });
 
   // 7. 汇总「目前在做什么（Live Focus）」
-  const latestActivity = perRunEvents.length > 0
-    ? projectRunActivity(
-        perRunEvents[perRunEvents.length - 1],
-        (() => {
-          const id = perRunEvents[perRunEvents.length - 1].find((e) => !e.parentRunId)?.runId;
-          return id ? interruptedRunIds?.has(id) : undefined;
-        })(),
-        lang,
-      )
-    : undefined;
-
-  const activeStep = [...stepItems].reverse().find((s) => s.status === "running" || s.reviewingNow);
+  const activeCalls = calls.filter(s => s.status === "running" || s.reviewingNow);
+  const activeStep = activeCalls.findLast(s => mainById.has(s.stepId)) ?? activeCalls.at(-1);
   const pendingDecision = [...decisionItems].reverse().find((d) => d.status === "pending");
   const latestEvent = allEvents.at(-1);
   const latestStep = stepItems.at(-1);
@@ -1216,9 +1172,10 @@ export function projectResearchFlow(
   const issuesAndAdjustmentsCount = items.filter(
     (item) => (item.kind === "step" && item.hasIssue) || (item.kind === "decision" && item.isAdjustment),
   ).length;
-  const activeStepsCount = stepItems.filter((s) => s.status === "running" || s.reviewingNow).length;
 
   return {
+    map: projectResearchMap(calls),
+    calls,
     stages,
     liveFocus,
     hypothesisSummary,
@@ -1227,7 +1184,7 @@ export function projectResearchFlow(
       totalSteps: stepItems.length,
       decisions: allDecisionsCount,
       issuesAndAdjustments: issuesAndAdjustmentsCount,
-      activeSteps: activeStepsCount,
+      activeSteps: activeCalls.length,
     },
   };
 }

@@ -333,8 +333,16 @@ def test_retry_projection_uses_recorded_order_not_random_action_identifier(exit_
     # is tested separately in test_060_failed_action_recovery.py.
 
 
-def test_real_failed_local_process_then_retry_delivers_without_scope(tmp_path):
-    state = _state(tmp_path)
+@pytest.mark.parametrize("verify_contents", [False, True])
+def test_real_failed_local_process_then_retry_delivers_without_scope(tmp_path, verify_contents):
+    # The assignment asks to produce the file AND verify its contents.
+    # The original file-only predicate checks provenance, not the value.
+    outputs = [{"id": "result", "kind": "file", "path": OUTPUT}]
+    if verify_contents:
+        probe = f"from pathlib import Path; assert Path({OUTPUT!r}).read_text() == 'successful retry\\n'"
+        outputs.append({"id": "contents", "kind": "check", "expect_exit": 0,
+                        "command": shlex.join([sys.executable, "-c", probe])})
+    state = _state(tmp_path, outputs=outputs)
     target = working_directory(state) / OUTPUT
     target.parent.mkdir(parents=True, exist_ok=True)
     python = shlex.quote(sys.executable)
@@ -355,7 +363,10 @@ def test_real_failed_local_process_then_retry_delivers_without_scope(tmp_path):
 
     _assert_sealed(state, result)
     assert result["delivery"]["scope"] == "unknown"
-    assert result["delivery"]["outcome"] == "success"
+    assert result["delivery"]["outcome"] == ("success" if verify_contents else "partial")
+    assert target.read_text() == "successful retry\n"
     settlements = [row for row in ledger.open_ledger(state).records()
                    if row["kind"] == "action_settled"]
-    assert [row["exit_code"] for row in settlements] == [7, 0]
+    assert [row["exit_code"] for row in settlements] == ([7, 0, 0] if verify_contents else [7, 0])
+    if verify_contents:
+        assert settlements[-1]["action_id"] == "check-contents"

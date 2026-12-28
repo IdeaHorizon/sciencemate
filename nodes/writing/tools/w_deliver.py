@@ -14,7 +14,7 @@ from core.tool_registry import ToolDefinition, register_tool
 
 from nodes.writing.scientific_responses import RESPONSE_SCHEMA
 from .w_brief import load_brief
-from .w_common import (manuscript_dir, paper_dir, read_json, worktree_root,
+from .w_common import (manuscript_dir, paper_dir, render_dir, read_json, worktree_root,
                        checked_write_path, ensure_directory, write_text)
 
 NOTES_SECTIONS = ["数据与稿件来源", "待作者补充", "缺口与未兑现", "图表事项", "未采纳的审读意见", "AI 参与说明"]
@@ -204,7 +204,7 @@ def capture_render_binding(state: Any, pdf_path: str | Path) -> dict:
     format_observation = format_context(state, manifest).get("resource_comparison")
     return {"source_revision": manifest["revision"], "source_manifest": manifest,
             **({"format_resource_comparison": format_observation} if format_observation else {}),
-            "pdf_sha256": file_sha(pdf_path), "pages_sha256": file_sha(paper_dir(state) / "pages.txt")}
+            "pdf_sha256": file_sha(pdf_path), "pages_sha256": file_sha(render_dir(state) / "pages.txt")}
 
 
 def render_freshness(state: Any, render: dict) -> list[str]:
@@ -221,7 +221,7 @@ def render_freshness(state: Any, render: dict) -> list[str]:
             errors.append("实际编译输入、图表或书目已改变，请重新 render_manuscript")
     if not render.get("pdf_sha256") or file_sha(render.get("pdf_path")) != render.get("pdf_sha256"):
         errors.append("渲染 PDF 已丢失或字节已改变，请重新 render_manuscript")
-    if not render.get("pages_sha256") or file_sha(paper_dir(state) / "pages.txt") != render.get("pages_sha256"):
+    if not render.get("pages_sha256") or file_sha(render_dir(state) / "pages.txt") != render.get("pages_sha256"):
         errors.append("逐页文字与渲染版本不匹配，请重新 render_manuscript")
     return errors
 
@@ -549,7 +549,7 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
     _, conflict = _reading_copy_check(state, brief.get("title"))
     if conflict:
         return conflict
-    render = compiled_report if compiled_report is not None else read_report_observation(paper_dir(state) / "render_report.json")
+    render = compiled_report if compiled_report is not None else read_report_observation(render_dir(state) / "render_report.json")
     if verified_pdf:
         if source_only:
             return {"status": "error", "error": "verified_pdf 与 source_only 不能同时指定。"}
@@ -696,6 +696,7 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
         "brief_provided": bool(brief) and not brief.get("observation_error"),
         "bibliography_entries": (hl.get("H5_bibliography") or {}).get("n_entries"),
         "bibliography_verification": bibliography.get("entries", []),
+        "cited_duplicate_works": bibliography.get("cited_duplicate_works", []),
         "cited_identity_discrepancies": bibliography.get("discrepancies", []),
         "known_gaps": gaps, "delivery_reason": reason or None, "forced": bool(force), "deliverable": True,
     }
@@ -842,8 +843,11 @@ def _source_bundle(state: Any, manifest: dict) -> Path:
             entries.setdefault(path.relative_to(source).as_posix(), path.read_bytes())
     if not entries or not any(name.endswith(".tex") for name in entries):
         raise ValueError("No actual editable manuscript sources to package")
-    target = checked_write_path(state, paper_dir(state) / "manuscript-source.zip")
     output = ensure_directory(state, paper_dir(state))
+    if render_dir(state) != paper_dir(state):
+        from uuid import uuid4
+        output = ensure_directory(state, output / "latex_build" / f"source-{uuid4().hex}")
+    target = checked_write_path(state, output / "manuscript-source.zip")
     with tempfile.NamedTemporaryFile(dir=output, prefix=".manuscript-source-", suffix=".zip", delete=False) as stream:
         temporary = Path(stream.name)
     try:

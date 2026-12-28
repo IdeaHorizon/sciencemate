@@ -32,6 +32,35 @@ from dataclasses import dataclass
 #: 缺了就没有边界可言的那几条。与 `core.isolation.UNRECOVERABLE` 同一份名单 ——
 #: 这里按值（字符串）写，因为记录跨进程传过来的就是字符串。
 UNRECOVERABLE = frozenset({"write_boundary", "git_unwritable", "net_deny"})
+# The bridge reports every member of core.isolation.UNATTENDED_MINIMUM in
+# either enforced or missing_for_unattended. Missing observations are unknown.
+_UNATTENDED_MINIMUM = UNRECOVERABLE | {"walltime", "group_kill", "mem_cap", "pids_cap"}
+EXECUTION_BOUNDARY_UNKNOWN = "execution_boundary_unknown"
+
+
+def complete_boundary_record(record: object) -> bool:
+    """Only a complete probe can report that no unattended limits are missing."""
+    if not isinstance(record, dict):
+        return False
+    if not isinstance(record.get("policy"), str) or not record["policy"].strip():
+        return False
+    for key in ("enforced", "missing_for_unattended", "missing_for_attended"):
+        values = record.get(key)
+        if not isinstance(values, list) or not all(
+            isinstance(v, str) and v.strip() for v in values
+        ):
+            return False
+    enforced = set(record["enforced"])
+    missing = set(record["missing_for_unattended"])
+    if record.get("unavailable_reason"):
+        # A working probe can explicitly report that no backend was found.
+        return not enforced and UNRECOVERABLE <= missing
+    return (
+        isinstance(record.get("backend"), str) and bool(record["backend"].strip())
+        and not enforced.intersection(missing)
+        and _UNATTENDED_MINIMUM <= (enforced | missing)
+    )
+
 
 #: 在**用户自己的机器**上降为可恢复的那几条（#931，RFC_CAPABILITY_GRANTS_LAYERING D9）。
 #:
@@ -98,6 +127,16 @@ def judge_unattended(
     missing = sorted({str(item) for item in missing_for_unattended if str(item).strip()})
     if not missing:
         return UnattendedVerdict(allowed=True)
+    if EXECUTION_BOUNDARY_UNKNOWN in missing:
+        return UnattendedVerdict(
+            allowed=False,
+            reason=_say({
+                "zh": "未能确认这台电脑的执行保护是否生效。本次执行结束后不会自动开始下一次。"
+                      "请检查运行环境后重试。",
+                "en": "The execution safeguards on this computer could not be verified. "
+                      "The next run will not start automatically. Check the runtime and try again.",
+            }, lang),
+        )
 
     blocking = [
         item for item in missing

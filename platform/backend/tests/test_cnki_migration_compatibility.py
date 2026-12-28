@@ -84,6 +84,12 @@ def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, install
         # Other tables already exist at these historical revisions. Keep their
         # minimal pre-upgrade shape while exercising CNKI's data preservation.
         connection.execute("CREATE TABLE projects (id TEXT PRIMARY KEY)")
+        # 064 adds a replay cursor and a source-position index to these existing tables.
+        connection.execute("CREATE TABLE runs (id TEXT PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE execution_events (tenant_id TEXT, session_id TEXT, "
+            "byte_offset INTEGER, file_identity TEXT)"
+        )
         connection.execute(
             "CREATE TABLE model_backend_configs "
             "(id TEXT PRIMARY KEY, context_window_tokens INTEGER)"

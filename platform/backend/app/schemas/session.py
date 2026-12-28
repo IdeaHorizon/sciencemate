@@ -39,6 +39,7 @@ class SessionCreate(ApiModel):
     summary: str | None = None
     model_backend_id: str | None = None
     research_workspace_id: str | None = None
+    automatic_workspace: bool = False
 
 
 class SessionUpdate(ApiModel):
@@ -164,6 +165,7 @@ class PendingStudyOut(ApiModel):
 
 
 class RunObservationOut(ApiModel):
+    recording_delayed: bool = False
     worker_state: str
     heartbeat_at: datetime | None = None
     observer: Literal["connected", "recovering", "unknown"]

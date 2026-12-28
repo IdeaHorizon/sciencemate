@@ -17,7 +17,7 @@ from shared.tools.library.visual_source import (
     _DEFAULT_OUTPUT_TOKENS, _observe_visual_source, _read_result, _remember,
     _visual_invocation, _visual_output, _write_json,
 )
-from .w_common import paper_dir, read_json
+from .w_common import paper_dir, render_dir, read_json
 from .w_deliver import file_sha, render_freshness
 
 _QUESTION = (
@@ -203,7 +203,7 @@ def _subject(state, artifact_under_review=None):
     else:
         if artifact_under_review:
             raise ValueError("Only a reviewer can select an artifact_under_review")
-        render = read_json(paper_dir(state) / "render_report.json") or {}
+        render = read_json(render_dir(state) / "render_report.json") or {}
         identity = {"render_run_id": render.get("render_run_id")}
     path = render.get("pdf_path")
     if path and state.node_type == "_reviewer":
@@ -224,7 +224,7 @@ def _render_binding_observation(state):
     if state.node_type == "_reviewer":
         return {"applicable": False, "note": "The frozen review PDF is independent of later author edits."}
     try:
-        render = read_json(paper_dir(state) / "render_report.json") or {}
+        render = read_json(render_dir(state) / "render_report.json") or {}
         findings = render_freshness(state, render)
         return {"matches_working_revision_at_observation": not findings, "findings": findings}
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -296,7 +296,7 @@ async def _inspect_document_operation(state, *, invocation, call_id,
     # Only the same immutable PDF can supply a geometric observation for a
     # visual request. A later render may have entirely different page numbers.
     from .w_deliver import read_report_observation
-    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     outside = []
     if render.get("pdf_sha256") == subject["pdf_sha256"]:
         outside = (render.get("page_boundary_text") or {}).get("findings") or []

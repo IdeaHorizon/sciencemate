@@ -43,6 +43,90 @@ test("old workers' resource notes stay quiet without hiding network or downgrade
   assert.equal(projectRunActivity([event(1, "autonomy.downgraded", { reason: old })]).autonomyNotice?.reason, old);
 });
 
+test("the shell's authorization and its isolation capabilities are separate recorded facts", () => {
+  const call = { toolCallId: "shell", toolName: "run_bash" };
+  const started = event(1, "tool.started", { ...call, arguments: { cmd: "pip install torch" } });
+  const detail = projectRunActivityRaw([started, event(2, "tool.failed", {
+    ...call, errorCode: "network_unavailable_in_model_shell", errorMessage: "DNS lookup failed",
+    shellBoundary: { network_access: false, net_scope: "tcp", host_network_inferred: false },
+  })], false, "zh");
+  const tool = detail.steps[0].tools[0];
+  assert.match(tool.receipt?.boundary ?? "", /未获联网授权.*仅能限制 TCP/);
+  assert.match(tool.error?.recovery ?? "", /无法判断宿主机/);
+  assert.equal(tool.error?.message, "DNS lookup failed");
+  const weak = projectRunActivity([started, event(2, "tool.completed", {
+    ...call, shellBoundary: { network_access: false, net_scope: "none" },
+  })]).steps[0].tools[0];
+  assert.match(weak.receipt?.boundary ?? "", /not granted.*isolation unavailable/);
+  assert.equal(weak.receipt?.issue, undefined);
+  const legacy = projectRunActivity([started, event(2, "tool.completed", {
+    ...call, resultSummary: '{"shell_boundary":{"network_access":true},"publication_status":"published"}',
+  })]).steps[0].tools[0];
+  assert.equal(legacy.receipt, undefined);
+});
+
+test("a later success leaves a conflict and its exact archived outputs retrievable", () => {
+  const version = "a1".repeat(32);
+  const shell = { toolCallId: "shell", toolName: "run_bash", stepId: "work" };
+  const detail = projectRunActivity([
+    event(1, "step.started", { stepId: "work" }),
+    event(2, "tool.started", shell),
+    event(3, "tool.failed", {
+      ...shell, errorMessage: "Inputs changed", errorCode: "tool_error",
+      workspaceReceipt: {
+        publication_status: "conflict", changed_inputs: ["data/a.csv"], changed_outputs: ["paper/review.md"],
+        workspace_revision: version, candidates: ["paper/review.md", "/private/run", "C:\\private", "../up", "[REDACTED]"],
+        published: ["invalid.txt"], candidate_manifest: "/private/manifest",
+      },
+    }),
+    event(4, "tool.completed", {
+      ...shell, toolCallId: "other", resultStatus: "success",
+      workspaceReceipt: { publication_status: "published", published: ["other.txt"] },
+    }),
+    event(5, "step.completed", { stepId: "work" }),
+    event(6, "run.completed", {}),
+  ]);
+  const [original, other] = detail.steps[0].tools;
+  assert.match(original.error?.title ?? "", /conflict/);
+  const saved = original.receipt?.workspace;
+  assert.deepEqual(saved?.files.map(({ paths }) => paths), [["data/a.csv"], ["paper/review.md"], ["paper/review.md"]]);
+  assert.doesNotMatch(JSON.stringify(saved), /private|invalid|REDACTED/);
+  assert.deepEqual(JSON.parse(saved?.retrieval?.split("\n").at(-1) ?? "null"), {
+    inputs: ["paper/review.md"], from_revision: { id: version, files: "outputs" }, mode: "create",
+  });
+  assert.equal(other.receipt?.workspace?.status, "published");
+  assert.equal(other.receipt?.workspace?.retrieval, undefined);
+});
+
+test("a retained file without a validated revision cannot promise retrieval", () => {
+  for (const revision of [undefined, "0".repeat(63), "[REDACTED]"]) {
+    const tool = projectRunActivity([event(1, "tool.failed", {
+      toolName: "run_bash", errorMessage: "Save failed",
+      workspaceReceipt: {
+        publication_status: "failed", candidates: ["result.csv"], workspace_revision: revision,
+      },
+    })]).steps[0].tools[0];
+    assert.equal(tool.receipt?.workspace?.unpublished, true);
+    assert.equal(tool.receipt?.workspace?.retrieval, undefined);
+    assert.equal(tool.receipt?.workspace?.revision, undefined);
+  }
+});
+
+test("a resource limit is surfaced on the command that reached it, including a timeout envelope", () => {
+  const actions = projectRunActivity([
+    event(1, "tool.failed", {
+      toolName: "run_bash", errorCode: "sandbox_resource_exhausted", errorMessage: "137", resource: "memory",
+    }),
+    event(2, "tool.completed", { toolName: "execute_python", resultStatus: "timeout", resource: "walltime" }),
+    event(3, "tool.completed", { toolName: "request_network_access", resultStatus: "pause" }),
+  ]).steps.flatMap((step) => step.tools);
+  assert.equal(actions[0].error?.title, "Memory limit reached");
+  assert.match(actions[0].error?.recovery ?? "", /before retrying/);
+  assert.equal(actions[1].receipt?.issue?.title, "Run time limit reached");
+  assert.equal(actions[2].resultStatus, "pause");
+  assert.equal(actions[2].receipt, undefined);
+});
+
 test("completed backend fixture exposes recorded step, tool input, and output", () => {
   const fixture = readFileSync(
     new URL("../../../../../contracts/fixtures/completed-run.jsonl", import.meta.url),

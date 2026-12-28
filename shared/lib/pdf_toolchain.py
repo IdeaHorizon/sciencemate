@@ -278,6 +278,11 @@ def _write_samples(work: Path) -> None:
 ACQUIRE_TIMEOUT_S = 900
 
 
+def needs_offline_bundle() -> bool:
+    # Native Windows refuses networked processes that need restricted reads.
+    return sys.platform == "win32"
+
+
 async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] | None = None,
                            trigger: dict[str, Any] | None = None,
                            host_tools: HostTexTools | None = None) -> str | CompileRun:
@@ -318,6 +323,42 @@ async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] 
         except OSError:
             pass
     try:
+        if (execution_target.current().kind == "local" and host_tools is not None
+                and host_tools.kind == "tectonic"
+                and needs_offline_bundle()):
+            import httpx
+
+            from core.cancellation import execution_for
+            from shared.lib import tectonic_bundle
+
+            record["kind"] = "pinned_tectonic_bundle"
+            interruption = execution_for(state).event
+            if interruption.is_set():
+                stopped = "cancelled"
+                return latex.CompileRun(stopped, None, [], b"", b"TeX download cancelled",
+                                        "tectonic", host_tools.binary, dependency_acquisitions=(record,))
+            download = asyncio.create_task(tectonic_bundle.install(state))
+            cancel = asyncio.create_task(interruption.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    (download, cancel), timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel in done or not done:
+                    stopped = "cancelled" if cancel in done else "timeout"
+                    return latex.CompileRun(stopped, None, [], b"", b"TeX download interrupted",
+                                            "tectonic", host_tools.binary, dependency_acquisitions=(record,))
+                path = download.result()
+                record["resources"].append({"name": path.name, "network": True, "status": "done"})
+                return ""
+            except (ValueError, OSError, httpx.HTTPError) as exc:
+                said.append(f"TeX bundle download failed: {exc}")
+                return said[0]
+            finally:
+                for task in (download, cancel):
+                    task.cancel()
+                await asyncio.gather(download, cancel, return_exceptions=True)
+
         for name, source in ACQUISITION_PROBES.items():
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:

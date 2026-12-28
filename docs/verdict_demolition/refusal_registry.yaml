@@ -29,6 +29,75 @@
 #
 entries:
   - file: shared/tools/run_node.py
+    class: A
+    why: Editor 只接受 Writing 在受管阶段发起的只读委托，防止直接派单获取稿件或写入项目。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 新委托须在收到同版版面与证据材料后，按约定字段返回结构、证据、图表和待办信息，旧委托仍兼容。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 编辑工具共用的错误返回须与成功读取、修改和交稿的回执区分。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: editor_read 只能读取本次仍在编辑的稿件版本，不能沿用已提交或其他版本的草稿。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 分页位置必须是非负整数字符偏移。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 记录独立初读意见前只返回原稿，防止把查阅样稿和证据后的判断记作初读意见。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 读取请求须指明原稿、候选稿、证据或样稿中的一类。
+  - file: nodes/editor/tools/manuscript.py
+    class: A
+    why: 单文件读取仅限该类委托材料列出的文件名。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 请求位置超出所选材料时提示有效起点，不能把空页当成已返回的内容。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 同版初读记录只写入一次，防止查阅补充材料后覆盖原始判断。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 原稿还有未返回的分页时提供续读位置，避免把局部阅读登记成全文初读。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 同一批请求中模型尚未看到末页返回值，不能将同批计划登记为已读完末页后的判断。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 初读记录的诊断和计划须为非空文本，计划可说明为何保留原文。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: editor_edit 在本版初读意见登记后才开放，防止把已修改的候选稿计作首次阅读的原稿。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 越界、含敏感文本或无法唯一应用的修改须返回失败并记录批次，不能记为已改写候选。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: editor_submit 须引用当前开放草稿的初读记录，不能重复提交或跨版本交稿。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 同批编辑失败后，模型须先看到结果，防止提交时把失败的替换也算入已完成改动。
+  - file: nodes/editor/tools/manuscript.py
+    class: C
+    why: 交接的改动说明与科学疑问须为字符串列表，两者均可用空列表表示没有对应条目。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 候选内容发生改变时不能提交空改动记录，原样交还无需改动说明。
+  - file: nodes/editor/tools/manuscript.py
+    class: B
+    why: 超出文本编辑权限或改变受保护数据的候选须修正或还原。语义疑问交主笔判断，不阻断原稿交付。
+  - file: nodes/editor/tools/manuscript.py
+    class: A
+    why: 候选稿或交接记录含敏感信息时禁止写入交接文件。
+  - file: shared/tools/research_library.py
+    class: A
+    why: 只有总调度器可按本轮授权查阅跨研究证据。来源超出授权范围、无法核实或内容已变更时，拒绝读取，避免泄露其他研究的材料。
+  - file: shared/tools/run_node.py
+    class: A
+    why: 指定续跑的编号必须是单个目录名，且运行记录须属于当前研究工作区。校验失败时拒绝续跑，避免切换研究后接管其他研究的任务。
+  - file: shared/tools/run_node.py
     class: B
     why: 只有本轮总调度器实际发出的 run_node 调用可以选择评估，防止其他调用冒用派单记录或替换评估输入。
   - file: shared/tools/run_node.py
@@ -93,7 +162,7 @@ entries:
     why: 普通项目交付要求同一个已授权项目的协调者身份。
   - file: core/workspace_files.py
     class: C
-    why: 工作区参数只描述输入和输出。
+    why: 工作区参数仅允许输入、输出和输出模式。
   - file: core/workspace_files.py
     class: B
     why: 两个名字指向同一目标时无法独立发布。
@@ -2433,6 +2502,12 @@ entries:
     class: A
     why: 资源可见性不授予执行权限；App 账号探测或基本监督能力无法验证时不写提交意图。
   - file: nodes/experiment/tools/managed_ssh.py
+    class: C
+    why: 指定远端已有脚本的只读检查未取得执行回执时，返回 SSH 探测失败，尚未提交作业。不能把断线报成脚本换行错误。
+  - file: nodes/experiment/tools/resource_manager.py
+    class: C
+    why: 远端 Slurm 登录节点脚本检查时传输中断或目标身份未能核实时，不发送 sbatch。保留传输错误原因。
+  - file: nodes/experiment/tools/managed_ssh.py
     class: B
     why: 持久意图、输入暂存或提交前观测失败时在启动前收束；若已有提交标记则查询原身份，避免重复副作用。
 
@@ -2567,6 +2642,9 @@ entries:
   - file: nodes/experiment/tools/safe_bash.py
     class: B
     why: 只验收已有结果时不覆盖现有文件；保留原证据及既往报告，允许在节点工作区写新的报告。
+  - file: nodes/experiment/tools/shell_plan.py
+    class: C
+    why: POSIX 或 WSL 直接调用当前目录、明确暂存或已获授权的远端工作目录中的 Shell 脚本时，命令行尾或直接执行的解释器行含 CRLF 可能写错路径且返回成功。启动前报告 shell_script_crlf 和行号，保留原件并允许用 LF 副本重试。仅数据含 CRLF、动态路径和内容未知不据此拒绝。
 
   # Research workflow integration. These entries describe individual tool failures.
   - file: core/child_dispatch.py
@@ -3291,3 +3369,135 @@ entries:
   - file: nodes/writing/revision_evidence.py
     class: B
     why: 引文或页码无法和当前原件匹配时保留未核验状态，仍可写稿和记录阻塞。
+  - file: core/workspace_files.py
+    class: A
+    why: "只读任务不可发布对共享项目的修改。"
+  - file: core/workspace_files.py
+    class: C
+    why: "工作区模式必须是 edit、create 或 regenerate。"
+  - file: core/workspace_files.py
+    class: B
+    why: "新建和重算时同名输入会将旧输出预置为计算结果。"
+  - file: core/workspace_files.py
+    class: B
+    why: "新建目标已存在时不能替换用户文件。"
+  - file: core/workspace_files.py
+    class: A
+    why: "存放候选结果的运行目录不能被重定向。"
+  - file: core/workspace_files.py
+    class: A
+    why: "发布时尊重原件自身的只读权限，包括拥有父目录写权限的情形。"
+  - file: core/project_workspace.py
+    class: B
+    why: "隐式写入与已有读取路径分叉时，要求选定项目原件或工作区副本。"
+  - file: core/sandbox.py
+    class: A
+    why: "只读任务不能授予未经验证的临时目录写权限。"
+  - file: core/sandbox.py
+    class: A
+    why: "启动时再次核实任务是否允许外部检索及下载。"
+  - file: core/sandbox.py
+    class: A
+    why: "只读任务禁止执行适配器把写权限扩大到临时目录之外。"
+  - file: core/side_effect_contract.py
+    class: A
+    why: "只读承诺下无法确定文件是新建时不得写入。"
+  - file: core/side_effect_contract.py
+    class: A
+    why: "节点目录不能证明已有文件的归属，只读承诺禁止覆盖。"
+  - file: shared/tools/library/python_exec.py
+    class: C
+    why: "基础包的发行版本无法证明 extras 依赖已满足。要求逐项列出，以免误报。"
+  - file: shared/tools/builtin.py
+    class: A
+    why: "节点交接说明只能写到授权的 README 文件，不可跟随链接重定向。"
+  - file: core/project_workspace.py
+    class: A
+    why: "节点临时工作路径不能超出本节点的工作区。"
+  - file: core/project_workspace.py
+    class: A
+    why: "只读任务的私有工作目录不能被链接替代。"
+  - file: core/project_workspace.py
+    class: A
+    why: "无法确认节点中间文件写授权时保留原件。"
+  - file: core/project_workspace.py
+    class: A
+    why: "临时路径必须同时满足归属与无重定向条件。"
+  - file: core/project_workspace.py
+    class: A
+    why: "专用输出不跟随重定向目录。"
+  - file: core/project_workspace.py
+    class: A
+    why: "专用输出不能写入特殊文件或共享硬链接。"
+  - file: core/project_workspace.py
+    class: A
+    why: "只读目标即使可以由父目录替换也不可覆盖。"
+  - file: core/sandbox.py
+    class: B
+    why: "挂载身份必须唯一且逐一对应声明路径。"
+  - file: core/sandbox.py
+    class: A
+    why: "原目录被替换后旧授权不能继续生效。"
+  - file: core/sandbox.py
+    class: C
+    why: "无法读取挂载点信息时不能固定目录身份。"
+  - file: core/sandbox.py
+    class: A
+    why: "无法证明对象身份或路径为链接时不能授予稳定挂载。"
+  - file: core/sandbox.py
+    class: B
+    why: "取用挂载与派发进程时都要核对冻结清单摘要。"
+  - file: core/workspace_files.py
+    class: C
+    why: "Git 工作区无法打开项目材料池时不能生成可恢复版本。"
+  - file: core/workspace_files.py
+    class: B
+    why: "对象键必须是规范内容摘要。"
+  - file: core/workspace_files.py
+    class: A
+    why: "对象池路径不能通过重定向指向池外。"
+  - file: core/workspace_files.py
+    class: B
+    why: "固定版本时源内容发生变化。"
+  - file: core/workspace_files.py
+    class: B
+    why: "复用的历史对象与摘要不符，不能作为原件。"
+  - file: core/workspace_files.py
+    class: C
+    why: "历史回放需要版本号、输入清单和独占新建的输出。"
+  - file: core/workspace_files.py
+    class: A
+    why: "引用的版本必须属于本工作区。"
+  - file: core/workspace_files.py
+    class: B
+    why: "历史清单替换或损坏时必须终止回放。"
+  - file: core/workspace_files.py
+    class: B
+    why: "仅可取用指定版本及角色已经记录的文件。"
+  - file: core/workspace_files.py
+    class: B
+    why: "只读输入链接或其内容在计算中发生变化。"
+  - file: core/workspace_files.py
+    class: B
+    why: "发布复制过程中重新验证封存结果摘要，失败时不替换目标。"
+  - file: core/workspace_files.py
+    class: B
+    why: "历史输入缺失或损坏时不允许以当前内容代替。"
+  - file: shared/tools/library/materials_extract.py
+    class: A
+    why: "待解压材料必须位于登记的普通路径。"
+  - file: shared/tools/library/materials_extract.py
+    class: A
+    why: "解压目录不能指向授权区域之外。"
+  - file: core/workspace_files.py
+    class: B
+    why: "异步任务取消后停止快照和发布，在退出前等待回滚完成。"
+  - file: shared/tools/library/python_exec.py
+    class: B
+    why: "依赖探测前后必须属于同一运行、解释器和执行目标。准备期间路径重定向或目标变化时，不能签发可复用的环境记录。"
+  - file: core/managed_command.py
+    class: A
+    why: "受管 Python 启动脚本只可绑定已验证的解释器。控制目录或脚本被重定向、替换或无法执行时，停止提交。"
+  - file: core/sandbox.py
+    class: A
+    why: "已绑定研究的命令必须具备对应的工作区目录。缺失目录时停止执行，防止回退到可读取其他研究的宿主环境。"

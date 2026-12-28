@@ -210,6 +210,12 @@ def test_forwarded_file_is_found_at_the_worktree_anchor(tmp_path: Path) -> None:
 #: 光看形状会误判（我第一版就把 data 的 `_delivery_path` 错判成拼错了，
 #: 实际它解的 package 按设计就锚在 run 根：core/paths.py 的 LEGACY_IN_PLACE 段）。
 _RUN_LOCAL_BY_DESIGN = {
+    ("nodes/writing/editorial.py",
+     "handoff 以本次作者运行和轮次读写 writing_editor_<轮次>.json 及对应的差异记录。"
+     "两者是私有续跑快照，均由本模块在同一 run 根下 write_snapshot 写入。"),
+    ("nodes/writing/publication.py",
+     "record_proof 只在本次作者运行根下按轮次读写 writing_proofs_<轮次>.json。"
+     "同一文件记录选稿、送审和终稿的观察，不是交付物路径。"),
     ("nodes/data/data_agent_loop.py",
      "_delivery_path 解的是 preprocessing package；写方（package_publisher / "
      "execute_preprocessing_plan / atomic_structure_recovery）全部锚在 run 根 "

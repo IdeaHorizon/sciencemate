@@ -209,7 +209,7 @@ async def test_a_terminal_disk_result_is_settled_without_a_new_execution(
     )
 
     async def replay(*args, **kwargs):
-        return None
+        assert kwargs["request_id"] == "original"
 
     monkeypatch.setattr(harness_sessions, "_replay_worker_events", replay)
     calls = []

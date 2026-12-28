@@ -91,6 +91,16 @@ async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
                        backend_name, marker, payload_status, payload_returncode, owner_action_id=None) -> dict:
     """Close the existing synchronous owner before making its result terminal."""
     errors = []
+    stop_argv = getattr(launch, "stop_argv", ()) if launch is not None else ()
+    if payload_status in {"timeout", "cancelled"} and not stop_argv:
+        # A full host census (including the in-flight sample below) can take
+        # seconds under load. Stop the verified local group before waiting for
+        # it, then still discover and settle every observed descendant.
+        try:
+            if _observe_owned_scope(tree.owns_group):
+                kill_group()
+        except Exception:
+            log.warning("Early group stop failed, retrying during settlement", exc_info=True)
     if observer is not None:
         observer.cancel()
         observed = await asyncio.gather(observer, return_exceptions=True)
@@ -101,7 +111,6 @@ async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
         await asyncio.to_thread(_observe_owned_scope, tree.discover)
     except Exception as exc:
         errors.append(f"tree_discovery_failed:{type(exc).__name__}")
-    stop_argv = getattr(launch, "stop_argv", ()) if launch is not None else ()
     stopped = False
     if launch is not None and (stop_argv or payload_status in {"timeout", "cancelled"}):
         try:
@@ -315,6 +324,9 @@ async def spawn_and_wait(
     sandbox_home: str = "host",
     sandbox_ephemeral: bool = False,
     sandbox_private_cache: bool = False,
+    sandbox_staged_workspace: bool = False,
+    sandbox_restricted_reads: bool = False,
+    sandbox_read_grants: "list[Any] | None" = None,
     owner_action_id: str | None = None,
 ) -> tuple[str, int | None, bytes, bytes]:
     """起子进程并等它**退出**。返回 (status, returncode, stdout, stderr)。
@@ -367,6 +379,7 @@ async def spawn_and_wait(
         # Synchronous commands have no device request. Only a managed GPU
         # job can consume the run's GPU approval.
         try:
+            private_cache = _sandbox.check_command_grants(state, writable_roots, network_access=network_access)
             backend = _isolation.select_backend()
             backend_name = getattr(backend, "name", None)
             windows_native = getattr(backend, "name", "") == "win32"
@@ -379,12 +392,14 @@ async def spawn_and_wait(
                 limits=limits,
                 environment=sandbox_environment,
                 home=sandbox_home,
-                # Only framework-built acquisition commands set this; regular
-                # model commands are permanently networkless.
+                # Only framework-built acquisition commands request this grant.
                 network_access=bool(network_access),
                 ephemeral=bool(sandbox_ephemeral),
                 withheld_files=tuple(sorted(withheld_files(state))) if sandbox_ephemeral else (),
-                private_cache=sandbox_private_cache,
+                private_cache=private_cache or sandbox_private_cache or sandbox_staged_workspace,
+                staged_workspace=sandbox_staged_workspace,
+                restricted_reads=sandbox_restricted_reads,
+                read_grants=tuple(_Path(p) for p in (sandbox_read_grants or ())),
             )
             # 这条 run 跑在什么墙后面 —— 第一条命令之前记一次，进 transcript。
             # 记账层永不杀轮：记不上吵一声，命令照起（墙在 prepare 里，不在账本里）。
@@ -393,9 +408,8 @@ async def spawn_and_wait(
             except Exception as exc:
                 log.warning("isolation enforcement record failed: %s", exc)
             sandbox_launch = backend.prepare(spec, state=state)
-            # 有些边界是**逐条命令**才知道守没守住（典型：可写根内部的只读洞在纯放行
-            # 清单后端上超了规则预算）。后端把它挂在 launch 上，这里如实写进 transcript
-            # —— 沉默的话，账面看起来和"守住了"一模一样。同样是记账层，同样永不杀轮。
+            # Report remaining per-command limitations, e.g. creating files
+            # directly inside a parent containing a protected subtree.
             for invariant, why in tuple(getattr(sandbox_launch, "unmet", ()) or ()):
                 try:
                     state.append_transcript("isolation_gap", invariant=invariant, reason=why)

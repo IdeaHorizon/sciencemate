@@ -151,6 +151,7 @@ class Settings(BaseSettings):
     #: Project records may name one of these keys through ``workspace_binding``;
     #: they can never supply or widen a host path themselves. Environment form:
     #: SANDBOX_MOUNT_BINDINGS='{"md17":{"path":"/srv/datasets/md17","mode":"ro"}}'
+    #: An optional identity ("device:inode") pins the same directory across new runs.
     sandbox_mount_bindings: dict[str, dict[str, str]] = {}
     #: 科研资讯流的采集调度。默认开 —— 一个默认关着的开关就是"机制存在但
     #: 没接到路径"（同 `harness_control_socket` 的理由）。关掉它，资讯流仍

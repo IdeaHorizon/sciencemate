@@ -24,6 +24,7 @@ from app.middleware import RequestBodyCapMiddleware, RequestLoggingMiddleware, d
 from app.services.project_repository import WorkspaceCatalogueError
 from app.services.remote_relay import PersonalProjectsRelay, RuntimeAuthentication
 from app.services.remote_servers import register_provider
+from app.services.unattended import EXECUTION_BOUNDARY_UNKNOWN, complete_boundary_record
 from app.services.user_interface import language_on_screen
 from app import assembly
 
@@ -256,11 +257,18 @@ async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
     unavailable: set[str] = set()
     stranded: dict[str, int] = {}
     mismatched = []
+    from app.services.project_locations import ProjectLocationError
+
     for project_id, sessions in by_project.items():
-        project = repository.project_path(project_id)
-        catalogue = (
-            repository.workspace_catalogue(project_id) if (project / ".git").is_dir() else None
-        )
+        try:
+            project = repository.project_path(project_id)
+            catalogue = (
+                repository.workspace_catalogue(project_id) if (project / ".git").is_dir() else None
+            )
+        except (ProjectLocationError, WorkspaceCatalogueError):
+            logger.exception("Project %s storage could not be verified", project_id)
+            unavailable.add(project_id)
+            continue
         try:
             data = catalogue.read() if catalogue else {}
         except WorkspaceCatalogueError:
@@ -411,7 +419,7 @@ def _boundary_unavailable(reason: str) -> dict:
     return {
         "backend": None,
         "enforced": [],
-        "missing_for_unattended": [],
+        "missing_for_unattended": [EXECUTION_BOUNDARY_UNKNOWN],
         "missing_for_attended": [],
         "unavailable_reason": reason,
     }
@@ -492,12 +500,15 @@ async def _record_what_this_machine_enforces() -> None:
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
     except TimeoutError:
-        proc.kill()
+        with suppress(ProcessLookupError):
+            proc.kill()
         await proc.wait()
         record = _boundary_unavailable("execution boundary probe timed out after 45s")
+    except OSError as exc:
+        record = _boundary_unavailable(f"could not read the execution boundary probe: {exc}")
     else:
         if proc.returncode != 0:
-            detail = (stderr or stdout).decode("utf-8", errors="replace").strip()
+            detail = (stderr or stdout or b"").decode("utf-8", errors="replace").strip()
             record = _boundary_unavailable(detail or f"probe exited {proc.returncode}")
         else:
             text = (stdout or b"").decode("utf-8", errors="replace").strip()
@@ -505,6 +516,12 @@ async def _record_what_this_machine_enforces() -> None:
                 record = json.loads(text.splitlines()[-1]) if text else {}
             except (ValueError, IndexError):
                 record = _boundary_unavailable(f"probe printed non-JSON: {text[:200]}")
+            else:
+                if not complete_boundary_record(record):
+                    reason = record.get("unavailable_reason") if isinstance(record, dict) else None
+                    record = _boundary_unavailable(
+                        str(reason or "incomplete execution boundary probe")
+                    )
 
     app.state.execution_boundary = record
     reason = record.get("unavailable_reason")

@@ -252,3 +252,75 @@ async def test_completed_lookup_does_not_claim_a_missing_file(tmp_path, monkeypa
                            deliverable=target)
     assert result["deliverable_receipt"] == {**target, "status": "not_saved"}
     assert not (state.project_worktree / target["path"]).exists()
+
+
+def test_read_only_delivery_cannot_replace_a_competing_file(tmp_path, monkeypatch):
+    from core.project_workspace import project_deliverable
+    from core.side_effect_contract import declare_read_only
+
+    state, root = _literature(tmp_path, None)
+    declare_read_only(state)
+    target = root / "literature" / "summary.txt"
+
+    def competing_writer(state, root, path):
+        assert path == target
+        path.write_text("user")
+        return True
+
+    monkeypatch.setattr("core.sandbox.delivery_path_authorized", competing_writer)
+    with pytest.raises(ProjectWorkspaceError, match="changed before publication"):
+        project_deliverable(state, "literature/summary.txt", "agent")
+    assert target.read_text() == "user"
+    assert not list(target.parent.glob(".publish-*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,outcome", [("clean.txt", "success"), ("manifest.json", "partial")])
+async def test_registration_cannot_replace_present_or_previous_members(tmp_path, name, outcome):
+    from nodes.data.tools.deliver import deliver_data
+
+    root = _worktree(tmp_path)
+    state = State.new("data", tmp_path / "runs", project_worktree=root)
+    source = root / "data" / name
+    original = b'{"score":17}\n'
+    source.write_bytes(original)
+    other = root / "data/another.txt"
+    other.write_bytes(b"another")
+    state.hook_state["_deliverable_projection"] = {
+        "path": f"data/{name}", "artifact_type": "dataset",
+    }
+    for member in (name, other.name, name):
+        result = await deliver_data(state, files=[member], summary="measurements", outcome=outcome)
+        assert result["status"] == "error" and "独立路径" in result["error"]
+        assert state.hook_state["_deliverable_receipt"]["status"] == "failed"
+        assert source.read_bytes() == original
+        archive = Path(result["files"][0]["path"])
+        assert archive.read_bytes() == (root / "data" / member).read_bytes()
+        assert state.read_artifact(result["artifact"]["id"])
+
+
+def test_result_publication_requires_ownership_and_unchanged_previous_bytes(tmp_path):
+    root = _worktree(tmp_path)
+    state = State.new("experiment", tmp_path / "runs", project_worktree=root)
+    path = "experiments/score.json"
+    dest = root / path
+    dest.parent.mkdir(exist_ok=True)
+    dest.write_bytes(b'{"score":17}')
+    state.hook_state["_deliverable_projection"] = {"path": path, "artifact_type": "clean_results"}
+
+    def save(body, name="summary"):
+        return state.save_artifact("clean_results", name, body,
+                                   metadata={"record_kind": "experiment_delivery"})
+
+    assert "deliverable_projection_error" in save('{"delivery":1}')
+    assert dest.read_bytes() == b'{"score":17}'
+    state.hook_state["_deliverable_projection"]["path"] = "experiments/report.json"
+    report = dest.with_name("report.json")
+    for version in (2, 3):
+        body = json.dumps({"delivery": version})
+        assert save(body)["deliverable_projected_to"] == "experiments/report.json"
+        assert report.read_text() == body
+    assert "deliverable_projection_error" in save("other", "different")
+    report.write_bytes(b"local edit")
+    assert "deliverable_projection_error" in save("next")
+    assert report.read_bytes() == b"local edit"

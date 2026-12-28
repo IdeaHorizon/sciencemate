@@ -90,7 +90,9 @@ def goal_sources(state):
 def _directory(state):
     # This is the host's tasks area, never a study/workspace file. Never interpolate
     # a project, session or dispatch string into a file name.
-    return Path(state.project_root) / "tasks" / "study_dispatches" / _digest(
+    from core.tasks import task_directory
+
+    return task_directory(state) / "study_dispatches" / _digest(
         [state.project_id, state.session_id])
 
 

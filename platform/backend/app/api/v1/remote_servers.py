@@ -9,7 +9,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, StrictBool, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
@@ -95,12 +95,13 @@ async def describe_runtime(request: Request, db: AsyncSession = Depends(get_db))
         if settings.remote_runtime_token else None,
         "version": installed_version(),
         "operation_modes": [mode.value for mode in OperationMode],
-        "capabilities": ["desktop_model_defaults", "desktop_model_catalog"],
+        "capabilities": ["desktop_model_defaults", "desktop_model_catalog", "manual_restart"],
     }
 
 
 class PrepareUpdate(BaseModel):
     expected_version: str
+    confirm_busy: StrictBool = False
 
 
 @runtime_router.post("/remote-runtime/prepare-update")
@@ -114,7 +115,9 @@ async def prepare_update(
         raise HTTPException(403, "Only available on a personal SSH runtime.")
     if not data.expected_version or installed_version() != data.expected_version:
         raise HTTPException(409, "The server version has changed.")
-    if not await request.state.runtime_updates.idle(db, reserve=True):
+    gate = request.state.runtime_updates
+    ready = gate.reserve_restart() if data.confirm_busy else await gate.idle(db, reserve=True)
+    if not ready:
         raise HTTPException(423, "The server is busy.")
     return {"ready": True}
 
@@ -239,6 +242,7 @@ class RuntimeUpdate(BaseModel):
     remote_version: str
     desktop_version: str
     automatic: bool = False
+    confirm_busy: StrictBool = False
 
 
 @router.post("/{server_id}/update", status_code=202)
@@ -261,7 +265,12 @@ async def update_runtime(
     # An older runtime cannot close admission at the switch. Its original
     # manual update remains available, but it must never be auto-restarted.
     guard = data.automatic or versions["update_idle"] is not None
-    if guard and versions["update_idle"] is not True:
+    if data.confirm_busy and (data.automatic or versions["update_idle"] is None):
+        raise HTTPException(409, say({
+            "zh": "请重新检查服务器状态并手动确认更新。",
+            "en": "Check the server again and confirm the update manually.",
+        }, lang))
+    if guard and versions["update_idle"] is not True and not data.confirm_busy:
         raise HTTPException(423 if versions["update_idle"] is False else 409, say({
             "zh": "服务器忙碌或无法确认空闲，请稍后再试。",
             "en": "The server is busy or idle status is unavailable. Try again later.",
@@ -270,6 +279,7 @@ async def update_runtime(
         record, store.credentials_for(server_id), lang,
         remember_secret=None, target_version=data.desktop_version,
         expected_version=data.remote_version if guard else None,
+        confirm_busy=data.confirm_busy and versions["update_idle"] is False,
     )
 
 
@@ -285,6 +295,7 @@ def _start_install(
     record: dict, credentials: dict, lang: Language, *,
     remember_secret: bool | None, target_version: str | None = None,
     expected_version: str | None = None,
+    confirm_busy: bool = False,
 ) -> dict:
     _require_idle(record["id"], lang)
     operation_id = str(uuid4())
@@ -306,6 +317,7 @@ def _start_install(
             installed, secrets = await provision(
                 record, credentials, target_version=target_version, on_progress=progress,
                 expected_version=expected_version,
+                confirm_busy=confirm_busy,
             )
             await tunnels.disconnect(installed["id"])
             operation["phase"] = "checking"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import json
 
@@ -51,7 +52,7 @@ async def test_requirements_are_resolved_inside_the_image_not_from_host_metadata
     assert result["status"] == "success"
     installer_calls = [c for c in calls if "install" in c]
     assert len(installer_calls) == 1
-    assert installer_calls[0][0:3] == [sys.executable, "-m", "pip"]  # harness venv 的解释器，不是 PATH 上碰巧的 python3
+    assert installer_calls[0][:4] == [sys.executable, "-I", "-m", "pip"]  # harness venv 的解释器，不是 PATH 上碰巧的 python3
     assert "--target" in installer_calls[0]
     assert calls[-1][0:2] == [sys.executable, "-c"]
     assert probes == 2
@@ -60,7 +61,7 @@ async def test_requirements_are_resolved_inside_the_image_not_from_host_metadata
 
 
 @pytest.mark.asyncio
-async def test_networked_resolver_cannot_see_project_or_run_data(
+async def test_installer_uses_private_home_cache_and_separate_download_and_install_grants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[tuple[tuple, dict]] = []
@@ -75,14 +76,24 @@ async def test_networked_resolver_cannot_see_project_or_run_data(
     assert len(seen) == 2
     download_args, download = seen[0]
     install_args, install = seen[1]
-    assert download_args[:4] == (sys.executable, "-m", "pip", "download")
+    for args, options in seen:
+        assert args[:4] == (sys.executable, "-I", "-m", "pip")
+        assert "--isolated" in args
+        assert options["sandbox_home"] == "own"
+        assert options["sandbox_private_cache"] is True
+        assert options["sandbox_environment"]["PIP_CONFIG_FILE"] == os.devnull
+        if sys.platform.startswith("linux"):
+            assert options["sandbox_environment"]["UNIXCONFDIR"] == "/usr/lib"
+        else:
+            assert "UNIXCONFDIR" not in options["sandbox_environment"]
+    assert download_args[4] == "download"
     assert "--only-binary=:all:" in download_args
     assert download["network_access"] is True
     assert len(download["writable_roots"]) == 1
     assert download["readonly_roots"] == []
     assert target not in download["writable_roots"]
     assert Path(download["writable_roots"][0]).parent == target.parent
-    assert install_args[:4] == (sys.executable, "-m", "pip", "install")
+    assert install_args[4] == "install"
     assert "--no-index" in install_args
     assert install["network_access"] is False
     assert install["writable_roots"] == [target]
@@ -308,3 +319,90 @@ async def test_unknown_process_cleanup_never_becomes_success_or_reinstall(tmp_pa
     assert result["status"] == "unknown" and result["outcome"] == "unknown", result
     assert result["do_not_resubmit"] and not result["safe_to_retry"]
     assert calls[-1] == phase
+
+
+@pytest.mark.asyncio
+async def test_offline_pip_installs_a_run_local_wheel_visible_to_user_code(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+    from shared.tools.library import python_exec as pe
+
+    state = State.new("analysis", tmp_path / "runs")
+    original = pe.spawn_and_wait
+    target = state.root / ".harness" / "python-packages"
+
+    async def local_wheel(*args, **kwargs):
+        if "download" not in args:
+            assert not kwargs.get("network_access")
+            return await original(*args, **kwargs)
+        # Only the index response is simulated. The offline installer, metadata
+        # check and payload all use the actual sandbox and selected interpreter.
+        wheel = Path(kwargs["cwd"]) / "fixture_local_harness-1.0-py3-none-any.whl"
+        metadata = "fixture_local_harness-1.0.dist-info"
+        with ZipFile(wheel, "w") as archive:
+            archive.writestr("fixture_local_harness.py", "VALUE = 37\n")
+            archive.writestr(f"{metadata}/METADATA",
+                             "Metadata-Version: 2.1\nName: fixture-local-harness\nVersion: 1.0\n")
+            archive.writestr(f"{metadata}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            archive.writestr(f"{metadata}/RECORD", "\n".join(
+                f"{name},," for name in [*archive.namelist(), f"{metadata}/RECORD"]))
+        return "done", 0, b"", b""
+
+    monkeypatch.setattr(pe, "spawn_and_wait", local_wheel)
+    config = tmp_path / "bad-pip.conf"
+    config.write_text("invalid user config", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(config))
+    result = await _execute_python(
+        state, "import fixture_local_harness as f; print(f.VALUE)",
+        requirements=["fixture-local-harness==1.0"], timeout=30)
+    assert result["status"] == "success", result.get("installer_error") or result
+    assert result["stdout_tail"].strip() == "37"
+    assert (target / "fixture_local_harness.py").is_file()
+    assert result["environment"]["observed_distributions"] == [
+        {"name": "fixture-local-harness", "version": "1.0"}]
+
+    # Reopening a run must recheck the environment, never invoke pip. Exercise
+    # both exec and nested POSIX shells, without modifying a caller's interpreter.
+    from core import job_wait, task_constraints
+    from shared.tools.builtin import _run_bash
+
+    monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setattr(job_wait, "_POLL_BACKOFF", (0.03,))
+    reopened = State.reopen("analysis", state.root.parent, state.run_id)
+    reopened.hook_state["_current_tool_call_id_being_executed"] = "run"
+    task_constraints.save(reopened, task_constraints.TaskConstraints(external_download=False))
+
+    async def no_install(*args, **kwargs):
+        pytest.fail("a managed job must not reinstall dependencies")
+    monkeypatch.setattr(pe, "_install_requirements", no_install)
+    job = await _run_bash(
+        reopened,
+        """python -c 'import fixture_local_harness as f; print(f.VALUE)' &&
+           /usr/bin/env python3 -c 'import fixture_local_harness as f; print(f.VALUE)' &&
+           exec python3 -c 'import sys; print(sys.executable)'""",
+        cwd=result["workspace"], managed=True, timeout=20)
+    assert job["status"] == "success", job
+    assert job["stdout_tail"].splitlines() == ["37", "37", result["environment"]["interpreter"]]
+    assert job["environment"]["runtime_ref"] == result["environment"]["runtime_ref"]
+    assert job_wait.load(reopened)["identity"]["runtime_ref"] == result["environment"]["runtime_ref"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail,expected", [
+    ("Could not find a version that satisfies the requirement pkg>=4 (from versions: 1.0, 2.0)",
+     "dependency_version_mismatch"),
+    ("No matching distribution found for pkg", "dependency_no_matching_distribution"),
+    ("ReadTimeoutError: Read timed out.\nNo matching distribution found for pkg",
+     "dependency_connection_timeout"),
+    ("Failed to establish a new connection\nNo matching distribution found for pkg",
+     "dependency_connection_failed"),
+    ("mysterious failure", "dependency_install_failed"),
+])
+async def test_installer_diagnostics_prioritize_connection_evidence(tmp_path, monkeypatch, detail, expected):
+    async def fail(*args, **kwargs):
+        return "done", 1, b"", detail.encode()
+    monkeypatch.setattr("shared.tools.library.python_exec.spawn_and_wait", fail)
+    result = await _install_requirements(["pkg"], _state(tmp_path), tmp_path / "runstate/deps")
+    assert result["reason"] == expected
+    assert result["installer_stage"] == "download"
+    assert result["installer_error"] == detail
+    assert "禁止" not in result["error"]

@@ -209,18 +209,15 @@ async def build_coordinate_profile(
     if not quality.get("chord") or quality["chord"] <= 0:
         return {"status": "error", "error": "combined profile has zero chord", "quality": quality}
 
-    workspace = getattr(state, "workspace_root", None) or state.root
-    out_dir = paths.data_workspace_dir(
-        Path(str(workspace)).expanduser().resolve(),
-        "derived_geometry",
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
+    from core.project_workspace import mutable_node_path, working_directory
+    out_dir = paths.data_workspace_dir(working_directory(state, create=False), "derived_geometry")
     safe_name = re.sub(r"[^A-Za-z0-9._+-]+", "_", output_name or "closed_profile.dat").strip("._")
     if not safe_name:
         safe_name = "closed_profile.dat"
     if Path(safe_name).suffix.lower() not in {".dat", ".txt", ".csv"}:
         safe_name += ".dat"
-    out_path = out_dir / safe_name
+    out_path = mutable_node_path(state, out_dir / safe_name)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as handle:
         handle.write(f"# {profile_name}\n")
         handle.write("# Combined 2D profile from coordinate_files; columns: x y\n")

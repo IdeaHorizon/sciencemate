@@ -133,6 +133,7 @@ function adaptObservation(raw: unknown): SessionExecutionView["observation"] {
   return {
     workerState: data.workerState,
     observer: data.observer,
+    recordingDelayed: data.recordingDelayed === true,
     heartbeatAt: date(data.heartbeatAt),
     lastProgressAt: date(data.lastProgressAt),
     disconnectCount: Number.isSafeInteger(data.disconnectCount) ? Math.max(0, Number(data.disconnectCount)) : 0,

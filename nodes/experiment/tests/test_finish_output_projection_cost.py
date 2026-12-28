@@ -14,7 +14,7 @@ from nodes.experiment.tests.test_060_directory_member_lineage import (
 
 def test_directory_delivery_projects_ledger_by_snapshot_not_member(directory_run, monkeypatch):
     _payload(directory_run,
-             "p.mkdir(); [(p / f'{i}.txt').write_text('49\\n') for i in range(24)]")
+             "p.mkdir(); [(p / f'{i}.txt').write_bytes(b'49\\n') for i in range(24)]")
     calls = []
     original = ledger.project_output_observations
 

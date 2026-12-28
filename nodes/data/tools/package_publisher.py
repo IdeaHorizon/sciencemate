@@ -11,10 +11,13 @@ import json
 import os
 import re
 import shutil
+import tempfile
+from uuid import uuid4
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from core import paths
+from core.project_workspace import checked_output_path
 from core.state import State
 from nodes.data.workspace import work_root, require_writable_output
 from nodes.data.delivery_contract import (
@@ -133,7 +136,7 @@ def stage_runtime_mesh_asset(
     if not source_poly.is_dir():
         return assets
     source_poly = source_poly.resolve()
-    target_poly = (staging / "constant" / "polyMesh").resolve()
+    target_poly = checked_output_path(staging.resolve() / "constant" / "polyMesh")
     if source_poly == target_poly:
         return assets
     target_poly.parent.mkdir(parents=True, exist_ok=True)
@@ -176,9 +179,7 @@ def publish_package(staging: Path, final: Path) -> list[str]:
     staging = staging.expanduser().resolve()
     final = final.expanduser().resolve()
     final.parent.mkdir(parents=True, exist_ok=True)
-    backup = final.with_name(f".{final.name}.previous")
-    if backup.exists():
-        shutil.rmtree(backup)
+    backup = final.with_name(f".{final.name}.previous-{uuid4().hex}")
     if final.exists():
         os.replace(final, backup)
     try:
@@ -202,6 +203,7 @@ def publish_dataset_delivery(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Publish one reviewed package and save its canonical dataset artifact."""
+    final = require_writable_output(state, final)
     request_id = str(content.get("request_id") or "").strip()
     request_hash = str(content.get("request_spec_hash") or "").strip()
     review_profile = str(content.get("review_profile") or "").strip()
@@ -256,7 +258,7 @@ def publish_dataset_delivery(
     published_metadata.update(fields)
     manifest_path = Path(published_content.get("manifest_path") or final / "manifest.json")
     manifest_relative = manifest_path.resolve().relative_to(final.resolve())
-    staged_manifest = staging / manifest_relative
+    staged_manifest = checked_output_path(staging.resolve() / manifest_relative)
     if not staged_manifest.resolve().is_relative_to(staging.resolve()):
         raise ValueError("Delivery manifest escapes staging")
     if any((staging / str(item.get("path") or "")).resolve() == staged_manifest.resolve()
@@ -276,7 +278,7 @@ def publish_dataset_delivery(
         relative = PurePosixPath(entry["destination"])
         if relative.is_absolute() or ".." in relative.parts or not relative.parts or relative.parts[0] != root.name:
             raise ValueError("Project export must stay within the Data workspace: " + str(relative))
-        target = root.joinpath(*relative.parts[1:]).resolve()
+        target = require_writable_output(state, root.joinpath(*relative.parts[1:]))
         source = (staging / entry["package_path"]).resolve()
         if not target.is_relative_to(root) or target == root or not source.is_relative_to(staging.resolve()):
             raise ValueError("Export path escapes its authorized workspace")
@@ -290,16 +292,30 @@ def publish_dataset_delivery(
             expected.add(baseline["sha256"])
         if target.exists() and (not target.is_file() or existing_hash not in expected):
             raise ValueError("Export would overwrite an unrelated existing file: " + str(target))
-        exports.append({**entry, "path": str(target), "source": str(final / entry["package_path"])})
+        exports.append({**entry, "path": str(target), "source": str(final / entry["package_path"]),
+                        "_previous": existing_hash})
     # Validate every destination before writing aliases. Keep staging intact
     # until exports succeed, so an export I/O failure cannot force regeneration.
     for entry in exports:
-        target = Path(entry["path"])
+        target = require_writable_output(state, Path(entry["path"]))
+        previous = entry.pop("_previous")
+        if previous == entry["sha256"]:
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(target.name + "." + state.run_id + ".tmp")
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temporary = Path(stream.name)
         try:
             shutil.copyfile(staging / entry["package_path"], temporary)
-            temporary.replace(target)
+            if hashlib.sha256(temporary.read_bytes()).hexdigest() != entry["sha256"]:
+                raise ValueError("Export source changed after review")
+            if previous is None:
+                os.link(temporary, target)
+            else:
+                if not os.access(target, os.W_OK) or not target.stat().st_mode & 0o222:
+                    raise ValueError("Export target is read-only: " + str(target))
+                if hashlib.sha256(target.read_bytes()).hexdigest() != previous:
+                    raise ValueError("Export target changed after review: " + str(target))
+                temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
         if hashlib.sha256(target.read_bytes()).hexdigest() != entry["sha256"]:
@@ -308,7 +324,7 @@ def publish_dataset_delivery(
     if exports:
         manifest["workspace_exports"] = exports
         staged_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-    written_files = publish_package(staging, final)
+    written_files = publish_package(staging, require_writable_output(state, final))
     # Promotion preserves reviewed bytes and their hashes. Only framework-owned
     # metadata is remapped; caller files must never be rewritten after review.
     published_content.update({
@@ -348,19 +364,19 @@ def save_failed_review(
     package_review: dict[str, Any],
 ) -> Path:
     """Keep the failed candidate available for inspection and targeted repair."""
-    from core.project_workspace import working_directory
-    audit_root = working_directory(state).resolve()
-    audit_dir = audit_root / "audit" / Path(state.root).name
-    audit_dir.mkdir(parents=True, exist_ok=True)
+    from core.project_workspace import mutable_node_path, working_directory
+    audit_dir = working_directory(state, create=False) / "audit" / Path(state.root).name
     content = json.dumps({**package_review, "run_id": state.run_id, "staging_dir": str(staging)}, indent=2, ensure_ascii=False, default=str)
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
-    report = audit_dir / f"preprocessing_review_{digest}.json"
-    report.write_text(content, encoding="utf-8")
+    report = mutable_node_path(state, audit_dir / f"preprocessing_review_{digest}.json")
+    report.parent.mkdir(parents=True, exist_ok=True)
+    if not report.is_file() or report.read_text(encoding="utf-8") != content:
+        with report.open("x", encoding="utf-8") as stream:
+            stream.write(content)
     return report
 
 
 def cleanup_generated_workspaces(state: State, *, downloads_only: bool = False) -> list[str]:
-    root = Path(str(state.root)).expanduser().resolve()
     removed: list[str] = []
     business_root = work_root(state)
     if downloads_only:
@@ -370,22 +386,12 @@ def cleanup_generated_workspaces(state: State, *, downloads_only: bool = False) 
     if business_root.is_dir():
         shutil.rmtree(business_root)
         removed.append(str(business_root))
-    if downloads_only:
-        return removed
-    from core.project_workspace import working_directory
-    data_root = working_directory(state).resolve() / DELIVERY_ROOT_NAME
-    if data_root.is_dir():
-        for metadata in data_root.rglob(".DS_Store"):
-            try:
-                metadata.unlink()
-            except OSError:
-                pass
     return removed
 
 
 def discard_incomplete_delivery(state: State) -> list[str]:
     """Discard only run-local staging; never touch an earlier published request."""
-    staging = work_root(state) / STAGING_NAME
+    staging = checked_output_path(work_root(state) / STAGING_NAME)
     if not staging.is_dir():
         return []
     shutil.rmtree(staging)

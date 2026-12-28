@@ -44,6 +44,18 @@ test("internal orchestration and Decision tools never become ordinary tool rows"
   assert.equal(isVisibleResearchTool("platform_internal_transport"), false);
 });
 
+test("editor actions describe work on a copy and returning a candidate", () => {
+  for (const [tool, zh, en] of [
+    ["editor_read", "查阅稿件与材料", "Reading manuscript and sources"],
+    ["editor_plan", "拟定编辑方案", "Planning revisions"],
+    ["editor_edit", "修订稿件副本", "Editing manuscript copy"],
+    ["editor_submit", "交回候选稿", "Returning candidate draft"],
+  ]) {
+    assert.equal(titleIn(tool, undefined, undefined, "zh"), zh);
+    assert.equal(researchToolRunningStatus(tool), en);
+  }
+});
+
 test("visible tools use a human action and attributable object", () => {
   assert.equal(
     researchToolTitle("semantic_scholar_search", { query: "agentic materials discovery" }),

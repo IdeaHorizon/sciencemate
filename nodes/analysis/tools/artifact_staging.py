@@ -6,7 +6,7 @@ from pathlib import Path
 from core import paths
 from core.kb_history import atomic_write
 from core.ledger import sha256_text
-from core.project_workspace import resolve_tool_path, tool_relpath
+from core.project_workspace import mutable_node_path, resolve_tool_path, tool_relpath
 from core.secrets import is_sensitive_path
 from core.state import State
 
@@ -32,7 +32,10 @@ def draft_filename(artifact_type: str) -> str:
 
 def draft_path(state: State, artifact_type: str) -> Path:
     """草稿的绝对落点 —— 写方和读方都问这里，不各自拼。"""
-    return paths.analysis_drafts_dir(state) / draft_filename(artifact_type)
+    name = draft_filename(artifact_type)
+    if Path(name).name != name or "\\" in name:
+        raise ValueError("Draft type must name a single file")
+    return mutable_node_path(state, paths.analysis_drafts_dir(state) / name)
 
 
 def read_selected_draft(state: State, selected_path: str) -> str:
@@ -53,7 +56,8 @@ def stage_draft(state: State, artifact_type: str, content: str) -> dict:
     if artifact_type == "research_plan":
         # A subsequent staging call (including another Analysis caller) may
         # replace the editable working copy before its owner audits or submits.
-        source = path.parent / "by-content" / digest / path.name
+        source = mutable_node_path(
+            state, paths.analysis_drafts_dir(state) / "by-content" / digest / path.name)
         if not source.is_file() or source.read_bytes() != data:
             atomic_write(source, data)
     changed = not path.is_file() or path.read_bytes() != data

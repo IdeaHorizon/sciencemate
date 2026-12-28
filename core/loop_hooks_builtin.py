@@ -26,6 +26,18 @@ from .loop_hooks import HookContext, LoopHook, register_loop_hook
 log = logging.getLogger(__name__)
 
 
+def _answer_after_lookup(ctx):
+    from .coordinator_answer import after_lookup
+    return after_lookup(ctx)
+
+
+register_loop_hook(LoopHook(
+    name="answer_after_lookup",
+    description="查阅材料后把当前问题放回最近证据旁边，问答详略仍由用户决定。",
+    on_turn_start=_answer_after_lookup, context_slot="answer_after_lookup",
+))
+
+
 # ── memory_delta ─────────────────────────────────────────────────────────────
 
 _MEMORY_DELTA_KEY = "memory_delta_last_check"
@@ -1222,6 +1234,15 @@ def build_orientation_snapshot(state) -> str | None:
 
     root = Path(worktree)
 
+    # Full manuscript readers need file locations and execution facts, without
+    # the project's account of what they should conclude. Applies on rescan too.
+    hooks = getattr(state, "hook_state", {})
+    inputs = hooks.get("node_inputs") or {}
+    reading_paper = (getattr(state, "node_type", "") == "_reviewer"
+                     and inputs.get("source_node_type") == "writing"
+                     and hooks.get("_review_reader_subject") ==
+                     [inputs.get("artifact_id"), inputs.get("subject_version")])
+
     # 1) 各节点交付面（机械事实）+ 节点自述 README 头（叙事，自愿维护 ——
     #    写了就会被带给所有后续节点看：可见性激励，不是又一道门）
     # 各目录下有哪些记录：问账本，不扫盘（正文文件本身不带类型和出处）。
@@ -1237,7 +1258,7 @@ def build_orientation_snapshot(state) -> str | None:
         ids = sorted(ids_by_dir.get(node_dir.name, []))
         readme_line = ""
         readme = node_dir / "README.md"
-        if readme.is_file():
+        if not reading_paper and readme.is_file():
             try:
                 first = next((l.strip() for l in
                               readme.read_text(encoding="utf-8").splitlines()
@@ -1274,7 +1295,7 @@ def build_orientation_snapshot(state) -> str | None:
     # 空项目（画图/调研一次性任务的开局）什么都不注入 —— 没内容的定向是噪音。
     from core.memory import legacy_orientation_lines
 
-    notes = legacy_orientation_lines(state)
+    notes = [] if reading_paper else legacy_orientation_lines(state)
     if not rows and not notes:
         return None
 
@@ -1295,7 +1316,7 @@ def build_orientation_snapshot(state) -> str | None:
     try:
         from core import research_state_reader as _rs
 
-        best = _rs.latest_located(root, state=state)
+        best = None if reading_paper else _rs.latest_located(root, state=state)
         if best is not None:
             version, record, source = best
             meta = _rs.metadata_of(record)

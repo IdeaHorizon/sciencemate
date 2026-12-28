@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,9 @@ from typing import Any
 from core.tool_registry import ToolDefinition, register_tool
 
 from .w_common import clip, paper_dir, read_json, worktree_root, write_json
+from .w_reference_sources import index_reference_works, structured_references
 
+_INDEX_VERSION = 3
 _DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"<>)\]]+")
 _ARXIV_RE = re.compile(r"(?:arXiv[:\s]*|arxiv\.org/abs/)(\d{4}\.\d{4,5}(?:v\d+)?)", re.I)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -37,6 +40,7 @@ def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], 
     cur_lines: list[str] = []
     in_refs = False
     table_buf: list[str] = []
+    table_start = 0
 
     def flush_section() -> None:
         nonlocal cur_lines
@@ -52,14 +56,14 @@ def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], 
             tab_n += 1
             tid = f"{doc_id}.T{tab_n}"
             entries[tid] = {
-                "id": tid, "kind": "table", "doc": doc_id, "path": rel,
+                "id": tid, "kind": "table", "doc": doc_id, "path": rel, "line": table_start,
                 "section": section_id, "heading": (entries.get(section_id) or {}).get("heading"),
                 "text": "\n".join(table_buf), "chars": sum(len(x) for x in table_buf),
                 "rows": len([x for x in table_buf if not re.match(r"^\s*\|?\s*:?-{2,}", x)]) - 1,
             }
         table_buf = []
 
-    for line in lines:
+    for line_no, line in enumerate(lines, 1):
         m = _HEADING_RE.match(line)
         if m:
             flush_table(cur_id)
@@ -81,6 +85,8 @@ def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], 
                                "path": rel, "level": 0, "heading": "Document text",
                                "path_titles": rel}
         if line.strip().startswith("|"):
+            if not table_buf:
+                table_start = line_no
             table_buf.append(line)
         else:
             flush_table(cur_id)
@@ -89,7 +95,7 @@ def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], 
             fid = f"{doc_id}.F{fig_n}"
             entries[fid] = {"id": fid, "kind": "figure_ref", "doc": doc_id, "path": rel,
                             "section": cur_id, "alt": fm.group(1), "src": fm.group(2)}
-        if in_refs:
+        if in_refs and Path(rel).suffix.casefold() not in (".json", ".tsv"):
             rm = _REF_ITEM_RE.match(line)
             if rm:
                 num = rm.group(1) or rm.group(2)
@@ -97,7 +103,10 @@ def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], 
                 doi = _DOI_RE.search(body)
                 arx = _ARXIV_RE.search(body)
                 rid = f"{doc_id}.R{num}"
+                if rid in entries:
+                    rid += f".L{line_no}"
                 entry = {"id": rid, "kind": "reference", "doc": doc_id, "num": int(num),
+                         "path": rel, "line": line_no, "locator": f"L{line_no}",
                          "text": body, "doi": doi.group(0).rstrip(".,;`'\"") if doi else None,
                          "arxiv": arx.group(1) if arx else None}
                 entries[rid] = entry
@@ -174,7 +183,7 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
             suffix in _TEXT_EXT and (size < 4_000_000 or rel.startswith("figures/figure__"))
         )
         signature[rel] = _sha(path) if indexed else size
-    if not force and previous.get("source_signature") == signature:
+    if not force and previous.get("index_version") == _INDEX_VERSION and previous.get("source_signature") == signature:
         return previous
     unreadable: list[dict] = []
     # 图记录完整性（#1200，框架侧代改，owner: qinp）：读图与图题这一步跑一次完整的
@@ -217,7 +226,7 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
         figure_location = rel.startswith("figures/") or p.is_relative_to(author_figures)
         is_document = p.suffix.lower() in _TEXT_EXT or (p.suffix.lower() == ".pdf" and not figure_location)
         if is_document and p.stat().st_size < 4_000_000:
-            sha = signature[rel][:12]
+            sha = signature[rel]
             if sha in seen_sha:
                 docs.append({"doc_id": None, "path": rel, "duplicate_of": seen_sha[sha]})
                 continue
@@ -229,20 +238,30 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
                 used_nums.add(n)
                 doc_id = f"D{n}"
                 doc_ids[rel] = doc_id
-            seen_sha[sha] = doc_id
             try:
                 from .w_author import source_text
-                text, extraction = source_text(p)
+                raw = p.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != sha:
+                    raise ValueError("source changed during indexing, reopen the dossier")
+                text, extraction = source_text(p, raw=raw)
             except Exception as exc:
                 unreadable.append({"path": rel, "reason": f"{type(exc).__name__}: {exc}"})
                 continue
             if not text.strip():
                 unreadable.append({"path": rel, "reason": "No extractable text; use a native reader or OCR"})
                 continue
+            seen_sha[sha] = doc_id
             ents, rs = _parse_markdown(doc_id, text, rel)
+            structured, warnings = structured_references(doc_id, rel, text, ents)
+            if warnings:
+                unreadable.append({"path": rel, "reason": "Reference navigation: " + " | ".join(warnings[:5])})
+            rs.extend(structured)
+            for ref in rs:
+                ref["source_sha256"] = sha
+                ents[ref["id"]] = ref
             entries.update(ents)
             refs.extend(rs)
-            docs.append({"doc_id": doc_id, "path": rel, "chars": len(text), "sha": sha, "extraction": extraction,
+            docs.append({"doc_id": doc_id, "path": rel, "chars": len(text), "sha": sha[:12], "extraction": extraction,
                          "sections": sum(1 for e in ents.values() if e["kind"] == "section"),
                          "tables": sum(1 for e in ents.values() if e["kind"] == "table"),
                          "refs": len(rs)})
@@ -275,7 +294,8 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
             unreadable.append({"path": rel, "reason": "Too large for automatic indexing" if is_document else "Not automatically indexed; inspect with its native reader"})
     dossier = {"docs": docs, "doc_ids": doc_ids, "figure_ids": figure_ids, "entries": entries, "refs": refs, "figures": figures,
                "withheld_figures": withheld, "unindexed": unreadable,
-               "index_version": 2, "source_signature": signature,
+               "reference_works": index_reference_works(refs),
+               "index_version": _INDEX_VERSION, "source_signature": signature,
                "scope": "Navigation over sources/notes/figures and explicitly opened sources; not a complete project inventory or verification."}
     write_json(state, out_path, dossier)
     return dossier
@@ -311,6 +331,28 @@ def _index_text(dossier: dict, max_chars: int) -> str:
     return clip("\n".join(lines), max_chars)
 
 
+def _reference_text(ref: dict, *, details: bool = False) -> str:
+    location = f"{ref['path']}#{ref['locator']}"
+    if ref.get("table"):
+        location += f" ({ref['table']})"
+    text = f"- {ref['id']} [{ref['num']}] {ref['text']} · {location}"
+    if ref.get("work_id"):
+        text += f" · {ref['work_id']}"
+    elif ref.get("doi"):
+        text += f" (doi:{ref['doi']})"
+    if ref.get("arxiv"):
+        text += f" (arXiv:{ref['arxiv']})"
+    if details:
+        text += f" · SHA-256 {ref['source_sha256']}"
+        if "schema_version" in ref:
+            text += f" · schema_version={ref['schema_version']}"
+    if reported := ref.get("source_reported"):
+        preview = reported if details else {k: reported[k] for k in ("reading_state", "topic") if k in reported}
+        if preview:
+            text += " · 来源自述（未独立核验）" + json.dumps(preview, ensure_ascii=False)
+    return text
+
+
 async def _dossier_payload(state: Any, part: str = "index", ids: list[str] | None = None,
                         query: str = "", max_chars: int = 24000, rebuild: bool = False,
                         **_: Any) -> dict:
@@ -331,12 +373,12 @@ async def _dossier_payload(state: Any, part: str = "index", ids: list[str] | Non
     if part == "index":
         return {"status": "success", "index": _index_text(dossier, max_chars)}
     if part == "refs":
-        register_sources(dossier.get("refs", []))
-        text = "\n".join(
-            f"- {r['id']} [{r['num']}] {r['text']}" + (f"  (doi:{r['doi']})" if r.get("doi") else "")
-            + (f"  (arXiv:{r['arxiv']})" if r.get("arxiv") else "")
-            for r in dossier.get("refs", []))
-        return {"status": "success", "refs": clip(text, max_chars), "count": len(dossier.get("refs", []))}
+        refs = dossier.get("refs", [])
+        register_sources(refs)
+        text = "\n".join(_reference_text(r) for r in refs)
+        return {"status": "success", "refs": clip(text, max_chars), "count": len(refs),
+                "work_count": len(dossier.get("reference_works", {})),
+                "scope": "Work count uses stable identifiers only. Read entries by ID for source-reported checks."}
     if part == "figures":
         text = "\n".join(f"- {f['id']} {f['path']} ({f['format']}, {f['bytes']} B)" + (f" · 图题：{f['caption']}" if f.get("caption") else "")
                          for f in dossier.get("figures", []))
@@ -369,7 +411,8 @@ async def _dossier_payload(state: Any, part: str = "index", ids: list[str] | Non
                 continue
             register_sources([e])
             head = f"### {i} · {e.get('path_titles') or e.get('heading') or e['kind']}"
-            chunks.append(head + "\n" + (e.get("text") or ""))
+            body = _reference_text(e, details=True) if e["kind"] == "reference" else e.get("text") or ""
+            chunks.append(head + "\n" + body)
         text = "\n\n".join(chunks)
         return {"status": "success", "entries": clip(text, max_chars), "missing": missing,
                 "total_chars": len(text)}
@@ -387,7 +430,7 @@ register_tool(
         description=(
             "读证据卷宗。卷宗由框架从用户材料（sources/）与外来件（notes/）机械拆出：节、表、"
             "图引用、参考文献、图文件，每条有 id。先 part='index' 看目录，再 part='entries' 按 id 取正文，"
-            "part='refs' 取参考文献，part='figures' 取图文件清单，part='search' 按关键词找。"
+            "part='refs' 按标识列出参考文献与来源位置，按 id 读取来源自述的核查记录。part='figures' 取图文件清单，part='search' 按关键词找。"
             "这是导航，不是验证结论；也可直接读项目原件。提纲 evidence 可用条目 id 或现存项目路径#定位。"
         ),
         parameters_schema={

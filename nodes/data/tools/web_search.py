@@ -10,6 +10,7 @@ import asyncio
 import html
 import hashlib
 import json
+import os
 import re
 import time
 import zipfile
@@ -21,6 +22,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
+from core.project_workspace import checked_output_path
 from core.state import State
 from shared.tools.web import _web_search as _shared_web_search
 from nodes.data.planning.schemas import canonical_filename_identity
@@ -269,7 +271,7 @@ def _clean_html(value: str) -> str:
 def _safe_download_dir(state: State) -> Path:
     from nodes.data.workspace import work_root
 
-    return work_root(state) / "downloads"
+    return checked_output_path(work_root(state) / "downloads")
 
 
 def _safe_filename(value: str, default: str = "downloaded_file") -> str:
@@ -284,7 +286,7 @@ def _extract_mesh_archive(archive: Path) -> dict[str, Any]:
     """Safely extract a ZIP and identify reusable computational mesh assets."""
     if archive.suffix.lower() != ".zip":
         return {"status": "skipped"}
-    target = archive.parent / archive.stem
+    target = checked_output_path(archive.parent.resolve() / archive.stem)
     target.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
     total_size = 0
@@ -301,9 +303,11 @@ def _extract_mesh_archive(archive: Path) -> dict[str, Any]:
             total_size += int(member.file_size)
             if total_size > 250_000_000:
                 return {"status": "error", "error": "archive expands beyond 250 MB safety limit"}
-            output = (target / Path(*parts)).resolve()
-            if target.resolve() not in output.parents:
+            member_path = target / Path(*parts)
+            output = Path(os.path.abspath(member_path))
+            if target not in output.parents or member_path.resolve() != output:
                 return {"status": "error", "error": "archive member escapes extraction directory"}
+            checked_output_path(output)
             output.parent.mkdir(parents=True, exist_ok=True)
             with bundle.open(member) as source, output.open("wb") as destination:
                 destination.write(source.read())
@@ -927,7 +931,7 @@ async def data_web_download(
         emit_progress(state, "web_download_done", "blocked_url")
         return {"status": "error", "error": reason, "url": url}
     download_dir = _safe_download_dir(state)
-    index_path = download_dir / "download_index.json"
+    index_path = checked_output_path(download_dir / "download_index.json")
     try:
         download_index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
     except (OSError, json.JSONDecodeError):
@@ -1232,14 +1236,14 @@ async def data_web_download(
             # 判决拆除 O11（ws:2402 降格，2026-08-31）：丢弃已下载字节让 agent
             # 无法诊断 —— 落 quarantine（字节保留、可检视），不计交付物、
             # 不进 download index、不注册为科学资产。
-            quarantine_dir = download_dir / "quarantine"
+            quarantine_dir = checked_output_path(download_dir / "quarantine")
             quarantine_dir.mkdir(parents=True, exist_ok=True)
             quarantine_path = quarantine_dir / filename
             if quarantine_path.exists():
                 digest8 = hashlib.sha256(str(response.url).encode()).hexdigest()[:8]
                 quarantine_path = quarantine_path.with_name(
                     f"{quarantine_path.stem}_{digest8}{quarantine_path.suffix}")
-            quarantine_path.write_bytes(data)
+            checked_output_path(quarantine_path).write_bytes(data)
             try:
                 state.append_transcript(
                     "web_download_quarantined",
@@ -1273,7 +1277,7 @@ async def data_web_download(
             destination = destination.with_name(f"{stem}_{digest}{suffix}")
         sha256 = hashlib.sha256(data).hexdigest()
         for existing in download_dir.iterdir():
-            if not existing.is_file() or existing == index_path or existing.stat().st_size != len(data):
+            if existing.is_symlink() or not existing.is_file() or existing == index_path or existing.stat().st_size != len(data):
                 continue
             try:
                 if hashlib.sha256(existing.read_bytes()).hexdigest() == sha256:
@@ -1309,7 +1313,7 @@ async def data_web_download(
                     return result
             except OSError:
                 continue
-        destination.write_bytes(data)
+        checked_output_path(destination).write_bytes(data)
         archive_result = _extract_mesh_archive(destination)
         archive_assets = (
             _scientific_archive_assets(archive_result, asset_kind)

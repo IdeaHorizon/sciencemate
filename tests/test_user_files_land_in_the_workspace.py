@@ -18,7 +18,7 @@
 ## 闸
 
 - G1 全仓只有一条落盘的上传路径
-- G2 落点形状：字节在池里、worktree 里是硬链接（或同 sha 的拷贝）、gitignored
+- G2 落点形状：字节在池里、worktree 里是同 sha 的独立副本、gitignored
 - G3 新会话 worktree 拿得到字节（`.ref` 过来了、字节没有 → materialize 补齐）
 - G4 模型看得见：注入里出现**绝对路径**
 - G6 上限只有一个数，且送到调用方手上
@@ -30,7 +30,6 @@ import ast
 import hashlib
 import json
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -83,7 +82,7 @@ def _commit_material(root: Path, paths) -> None:
 # ── G2 落点形状 ─────────────────────────────────────────────────────────────
 
 
-def test_the_bytes_live_in_the_pool_and_the_worktree_holds_a_hardlink(project, tmp_path):
+def test_editing_a_project_copy_cannot_mutate_the_pooled_upload(project, tmp_path):
     source = tmp_path / "podsys_asc_log.tar.gz"
     source.write_bytes(b"log" * 100_000)
     reference, _ = materials.place(project, source.name, source, uploaded_by="u1")
@@ -92,11 +91,85 @@ def test_the_bytes_live_in_the_pool_and_the_worktree_holds_a_hardlink(project, t
     pooled = materials.pool_root(project) / reference.sha256[:2] / reference.sha256
     assert entity.is_file(), "用户交来的文件必须是工作区里一个真实文件"
     assert pooled.is_file(), "字节必须在池里，池才是跨 worktree 共用的那份"
-    assert entity.stat().st_ino == pooled.stat().st_ino, (
-        "worktree 里的实体应当是池对象的硬链接 —— 拷贝会让一份 800MB 的材料"
-        "在每个会话里各占一份盘"
-    )
+    assert not entity.samefile(pooled)
     assert hashlib.sha256(entity.read_bytes()).hexdigest() == reference.sha256
+    entity.chmod(0o600)
+    entity.write_bytes(b"local edit")
+    assert pooled.read_bytes() == source.read_bytes()
+    with pytest.raises(ValueError, match="differ"):
+        materials.verified_upload(project, materials.pool_root(project), reference)
+    with pytest.raises(materials.MaterialError):
+        materials.place(project, source.name, source, uploaded_by="u1")
+    assert entity.read_bytes() == b"local edit"
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_legacy_hardlinks_are_split_when_that_material_is_restored_or_replayed(project, tmp_path, replay):
+    source = tmp_path / "legacy.csv"
+    source.write_bytes(b"original")
+    ref, _ = materials.place(project, source.name, source, uploaded_by="u1")
+    pooled = materials.pool_root(project) / ref.sha256[:2] / ref.sha256
+    entity = project / ref.path
+    entity.chmod(0o600)
+    entity.unlink()
+    entity.hardlink_to(pooled)
+    if replay:
+        materials.place(project, source.name, source, uploaded_by="u2")
+    else:
+        materials.materialize(project)
+    assert not entity.samefile(pooled)
+    entity.chmod(0o600)
+    entity.write_bytes(b"local edit")
+    assert pooled.read_bytes() == source.read_bytes()
+    assert materials.materialize(project) == ([], [])
+    assert entity.read_bytes() == b"local edit"
+
+
+def test_materialize_never_publishes_wrong_or_partial_bytes(project, tmp_path, monkeypatch):
+    source = tmp_path / "original.txt"
+    source.write_bytes(b"original")
+    ref, paths = materials.place(project, source.name, source, uploaded_by="u1")
+    _commit_material(project, paths)
+    session = _session(project)
+    target = session / ref.path
+    directory = target.parent
+    before = set(directory.iterdir())
+
+    def failed_copy(original, staged):
+        staged.write_bytes(b"partial!")
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(materials, "_copy_bytes", failed_copy)
+        with pytest.raises(OSError, match="disk full"):
+            materials.materialize(session)
+    assert set(directory.iterdir()) == before
+
+    pooled = materials.pool_root(project) / ref.sha256[:2] / ref.sha256
+    pooled.chmod(0o600)
+    pooled.write_bytes(b"altered!")
+    restored, missing = materials.materialize(session)
+    assert not restored and [item.name for item in missing] == [source.name]
+    assert set(directory.iterdir()) == before
+    assert (project / ref.path).read_bytes() == source.read_bytes()
+
+
+def test_a_new_local_file_is_not_overwritten_while_copying(project, tmp_path, monkeypatch):
+    source = tmp_path / "new.csv"
+    source.write_bytes(b"original")
+    target = materials.materials_dir(project) / source.name
+    copy = materials._copy_bytes
+
+    def concurrent_edit(original, staged):
+        copy(original, staged)
+        target.write_bytes(b"local edit")
+
+    monkeypatch.setattr(materials, "_copy_bytes", concurrent_edit)
+    with pytest.raises(materials.MaterialError):
+        materials.place(project, source.name, source, uploaded_by="u1")
+    assert target.read_bytes() == b"local edit"
+    assert not list(target.parent.glob("*.ref"))
+    assert not list(target.parent.glob(".material-*"))
 
 
 def test_the_pool_is_shared_by_every_worktree_of_the_project(project):

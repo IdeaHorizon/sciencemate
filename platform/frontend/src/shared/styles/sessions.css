@@ -826,30 +826,150 @@
 .session-inspector-header > button { display: inline-flex; padding: 3px; border: 0; border-radius: 5px; background: transparent; color: var(--color-fg-subtle); cursor: pointer; }
 .session-inspector-header > button:hover { background: var(--color-bg-subtle); color: var(--color-fg); }
 .session-inspector-runs { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 10px 0 22px; }
-.session-inspector-empty, .research-map-empty { margin: 14px 2px; color: var(--color-fg-subtle); font-size: var(--font-size-meta); }
+.session-inspector-empty { margin: 14px 2px; color: var(--color-fg-subtle); font-size: var(--font-size-meta); }
 .session-inspector-toggle { display: inline-flex; align-items: center; gap: 6px; }
 .session-inspector-toggle.is-active { color: var(--color-fg); background: var(--color-surface-pill); border-color: transparent; font-weight: 540; }
 
-/* 高度由组件按内容现算、并用内联 max-height 封在 1:1（见 ResearchMap.tsx
-   文件头）：这里只给宽度，height 保持 auto —— 面板拖宽时被 max-height 截住，
-   图不再跟着等比长高；窄面板下 auto 仍让它整体缩，不会横向溢出。 */
-.research-map { display: block; width: 100%; height: auto; flex: 0 0 auto; }
-.research-map-label { fill: var(--color-fg); font-size: 13px; font-weight: 560; paint-order: stroke; stroke: var(--color-bg-elevated); stroke-width: 3px; stroke-linejoin: round; }
-.research-map-caption { fill: var(--color-fg-muted); font-size: 11px; paint-order: stroke; stroke: var(--color-bg-elevated); stroke-width: 3.5px; stroke-linejoin: round; }
-/* 服务用量行：安静的灰字；正在跑的那个服务用主题强调色呼吸，带背景描边防止与弧线重叠难读。 */
-.research-map-service { fill: var(--color-fg-subtle); font-size: 10px; paint-order: stroke; stroke: var(--color-bg-elevated); stroke-width: 3.5px; stroke-linejoin: round; }
-.research-map-service-running { fill: var(--color-accent); animation: research-map-service-pulse calc(var(--motion-status-cycle) * 0.64) ease-in-out infinite; }
-@keyframes research-map-service-pulse { 50% { opacity: 0.4; } }
-.research-map-flow { stroke-dasharray: 5 7; animation: research-map-flow calc(var(--motion-status-cycle) * 0.64) linear infinite; }
-@keyframes research-map-flow { to { stroke-dashoffset: -12; } }
-/* 纯装饰性的常量运动（走 stroke-dashoffset，不是 transform，--motion-shift
-   管不到），减少动效时直接停掉。两个来源都要响应。 */
-@media (prefers-reduced-motion: reduce) {
-  :root:not([data-reduce-motion="false"]) .research-map-flow,
-  :root:not([data-reduce-motion="false"]) .research-map-service-running { animation: none; }
+/* Only the connectors scale with the panel. Labels, icons and hit targets
+   use normal document layout, including when the interface font is enlarged. */
+.research-map {
+  flex: none;
+  border: 1px solid var(--color-hairline);
+  border-radius: 11px;
+  background: var(--color-surface-card);
+  font-size: var(--font-size-caption);
+  color: var(--color-fg-muted);
 }
-:root[data-reduce-motion="true"] .research-map-flow,
-:root[data-reduce-motion="true"] .research-map-service-running { animation: none; }
+.research-map button, .rf-map-filter button, .rf-caller-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.research-map button:hover, .rf-map-filter button:hover, .rf-caller-link:hover {
+  background: var(--color-bg-subtle);
+  color: var(--color-fg);
+}
+.research-map button:focus-visible, .rf-map-filter button:focus-visible, .rf-caller-link:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.research-map .research-map-head {
+  display: flex;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 10px;
+  color: var(--color-fg-subtle);
+}
+.research-map-head strong { font-size: var(--font-size-meta); color: var(--color-fg); font-weight: 600; }
+.research-map-head span { margin-left: auto; }
+.research-map-head[aria-expanded="false"] svg:last-child { transform: rotate(-90deg); }
+.research-map-caption { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.research-map-caption button { color: var(--color-accent); padding: 2px 5px; flex: none; }
+.research-map-label { font-size: var(--font-size-caption); color: var(--color-fg-subtle); }
+.research-map-route { padding: 0 10px 7px; }
+.research-map-track { max-width: 520px; margin: 2px auto 0; }
+.research-map-arcs { display: block; width: 100%; }
+.research-map-flow { stroke-dasharray: 5 5; animation: research-map-flow calc(var(--motion-status-cycle) * 0.64) linear infinite; }
+@keyframes research-map-flow { to { stroke-dashoffset: -10; } }
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-reduce-motion="false"]) .research-map-flow { animation: none; }
+}
+:root[data-reduce-motion="true"] .research-map-flow { animation: none; }
+.research-map-stations {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+.research-map-stations button {
+  flex-direction: column;
+  padding: 3px 1px;
+  justify-self: center;
+  min-width: min(76px, 100%);
+  max-width: 100%;
+  line-height: 1.2;
+  color: var(--color-fg);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.research-map-stations button > span {
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  column-gap: 3px;
+}
+.research-map-stations span > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.research-map-stations i {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  color: var(--color-fg-muted);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border);
+  border-radius: 50%;
+}
+.research-map small { font-size: 0.92em; font-weight: 500; color: var(--color-fg-subtle); }
+.research-map-stations .is-running { color: var(--color-success); }
+.research-map-stations .is-running i {
+  color: var(--color-success);
+  background: var(--color-success-bg);
+  border-color: currentColor;
+  box-shadow: 0 0 0 3px var(--color-success-bg);
+}
+.research-map-calls {
+  margin: 0 10px;
+  padding: 6px 0 9px;
+  border-top: 1px solid var(--color-hairline);
+  display: grid;
+  grid-template-columns: fit-content(28%) 14px minmax(0, 1fr);
+  gap: 5px 8px;
+}
+.research-map-calls .research-map-label { grid-column: 1 / -1; }
+.research-map-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: start;
+}
+.research-map-caller { padding-top: 4px; overflow-wrap: anywhere; line-height: 1.35; font-weight: 550; }
+.research-map-row > svg { margin-top: 5px; color: var(--color-fg-subtle); }
+.research-map-children { display: flex; gap: 4px; flex-wrap: wrap; }
+.research-map-children button {
+  background: var(--color-bg-subtle);
+  padding: 4px 7px;
+  line-height: 1.35;
+  max-width: 100%;
+  color: var(--color-fg);
+}
+.research-map-children button:hover { box-shadow: inset 0 0 0 1px var(--color-border); }
+.research-map-children button span { overflow-wrap: anywhere; }
+.research-map-children svg { flex: none; color: var(--color-warning); }
+.research-map-children .is-running { color: var(--color-success); background: var(--color-success-bg); }
+.research-map-children i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--color-success); }
+.research-map button[aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-accent-bg);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+}
+.rf-map-filter {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-caption);
+}
+.rf-map-filter button { flex: none; color: var(--color-accent); padding: 4px 6px; }
+.rf-map-filter strong { color: var(--color-fg); font-weight: 560; overflow-wrap: anywhere; }
+.rf-caller-link { font-size: var(--font-size-caption); padding: 2px 4px; color: var(--color-fg-muted); }
 
 /* 右栏节点卡：语境行（派发时说的那句话）+ 可展开的运行细节。 */
 .session-inspector-card { padding: 10px 13px; border: 1px solid var(--color-hairline); border-radius: 12px; background: var(--color-surface-card); box-shadow: var(--shadow-sm); }
@@ -1107,6 +1227,7 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
    Research Flow View（右栏新版因果研究流程图）
    ═══════════════════════════════════════════════════════════════════════════ */
 .rf-root {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1114,15 +1235,19 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
   gap: 0;
 }
 
-/* 顶部固定摘要区：现状 + 4 阶段进度 + 假说条 + 筛选 */
+/* A long call map or an open hypothesis list must leave room for the timeline. */
 .rf-pinned {
   flex: 0 0 auto;
+  min-height: 0;
+  max-height: 60%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 6px 0 10px;
-  border-bottom: 1px solid var(--color-hairline);
+  padding: 6px 0 0;
 }
+.rf-pinned > * { flex: none; }
 
 /* 现状焦点卡 */
 .rf-focus {
@@ -1385,8 +1510,14 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
 }
 
 /* 筛选分段条 */
+.rf-filters, .rf-map-filter {
+  flex: none;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-hairline);
+}
 .rf-filters {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -1422,6 +1553,13 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
 .rf-filters button > span.is-live-count {
   background: var(--color-success-bg);
   color: var(--color-success);
+}
+
+@container (max-width: 350px) {
+  .rf-stage { justify-content: center; gap: 3px; padding-inline: 3px; }
+  .rf-stage-count { display: none; }
+  .rf-filters { gap: 2px; }
+  .rf-filters button { padding-inline: 5px; gap: 3px; }
 }
 
 /* ── 主体竖向因果画布 ── */
@@ -1832,10 +1970,12 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
   background: var(--color-bg-elevated);
 }
 .rf-chip.is-service {
+  cursor: pointer;
   border: 0;
   background: var(--color-bg-subtle);
   color: var(--color-fg-subtle);
 }
+.rf-chip.is-service:hover,
 .rf-chip.is-service.is-running {
   background: var(--color-accent-bg);
   color: var(--color-accent);

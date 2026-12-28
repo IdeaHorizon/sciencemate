@@ -2,20 +2,17 @@
 
 ## 不变量
 
-**用户给的文件，就是会话 worktree 里 `sources/<name>` 这个真实文件。
-路径即身份。**
+用户在工作区里通过 `sources/<name>` 读取材料。登记的摘要标识上传时的内容。
 
 模型不需要任何新工具、新协议、新前缀：`read_file` 读它、`run_bash` 里 `tar`
 解它、`import_artifact` 收它（`sources/` 就是"位置即来源"认定的外来材料位：
-用户带进来的原件一个门进来、永不改，角色靠引用而不是靠搬家）。沙箱把 worktree 以**同一路径** bind 进容器，所以工作区里的路径在
-容器里也是那条路径 —— 反过来说，worktree 之外的任何落点（对象存储、runtime
-目录、临时目录）在沙箱里根本不存在，那正是 2026-09-04 "上传了 agent 找不到"
-的结构性原因。
+用户带进来的原件按内容登记，工作区里的文件可独立恢复）。同一工作区内的会话共享路径。
+独立工作区各自持有副本。文件工具与子进程使用实际工作区路径，读取范围由执行后端决定。
 
 ## 字节与指针分离
 
     <git-common-dir>/harness-materials/<aa>/<sha256>   字节池，0444，只增
-    <worktree>/sources/<name>                          hardlink 到池对象（gitignored）
+    <worktree>/sources/<name>                          独立只读副本（gitignored）
     <worktree>/sources/<name>.ref                      跟踪的指针（JSON）
     <worktree>/sources/.gitignore                      由本模块维护
 
@@ -28,11 +25,10 @@ tarball 走**同一条规则**，不再有"附件 64 MiB / 材料 10 MB / checkp
 为什么池在 `<git-common-dir>` 下而不是一个配置项：一个项目的全部 worktree
 （canonical 主干 + 每个会话）共用同一个 git common dir，所以池的位置**可以
 从 worktree 自己推出来**，不需要第二个真相源，也不会出现"平台进程和 CLI 进程
-各算出一个池"。它同时保证同文件系统（hardlink 的前提），跨设备时按 EXDEV
-回退成拷贝并如实记账。
+各算出一个池"。
 
-为什么 hardlink 不是 symlink：checkpoint 硬拒 symlink；容器里 symlink 会悬空；
-hardlink 在 bind mount 里就是一个普通文件。
+项目和会话里的实体必须独立于原件。只读权限阻止不了文件属主改权限后原地写入。
+支持写时复制的文件系统可以共享未修改的数据块，其余情况每份副本单独占用空间。
 
 ## 一个文件一份指针，不要清单
 
@@ -48,12 +44,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
+
+from core.kb_history import atomic_write
 
 #: 材料在 worktree 里的位置（相对 worktree 根，POSIX 写法）。
 #: 2026-09-12 从 `resources/materials` 改名：`resources/` 同时装着算力注册表和
@@ -176,6 +175,10 @@ def materials_dir(worktree: Path | str) -> Path:
     return Path(worktree) / MATERIALS_RELATIVE
 
 
+def _valid_digest(digest: str) -> bool:
+    return len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+
+
 def _object_path(pool: Path, digest: str) -> Path:
     return pool / digest[:2] / digest
 
@@ -209,31 +212,111 @@ def safe_name(filename: str) -> str:
 def ensure_gitignore(worktree: Path | str) -> str:
     """确保材料目录存在且带着那条承重的 `.gitignore`。返回它的相对路径。"""
     directory = materials_dir(worktree)
+    if directory.is_symlink():
+        raise MaterialError("材料目录不能是符号链接", en="The materials directory cannot be a symbolic link.")
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / ".gitignore"
-    if not target.is_file() or target.read_text(encoding="utf-8") != _GITIGNORE_BODY:
-        target.write_text(_GITIGNORE_BODY, encoding="utf-8")
+    if target.is_symlink() or not target.is_file() or target.read_text(encoding="utf-8") != _GITIGNORE_BODY:
+        atomic_write(target, _GITIGNORE_BODY.encode("utf-8"))
     return f"{MATERIALS_RELATIVE}/.gitignore"
 
 
-def _link_or_copy(object_path: Path, target: Path) -> bool:
-    """把池对象接进 worktree。返回 True = hardlink，False = 跨设备回退成拷贝。"""
-    if target.exists():
-        if target.samefile(object_path):
-            return True
-        with target.open("rb") as existing, object_path.open("rb") as original:
-            if hashlib.file_digest(existing, "sha256").digest() == hashlib.file_digest(original, "sha256").digest():
-                return False
-        raise MaterialError(f"材料内容与已登记对象不一致，不能覆盖：{target}",
-                            en=f"The material differs from the registered object and cannot be overwritten: {target}")
+def clone_file_descriptor(source: int, staged: Path) -> bool:
+    """Clone one already-open file to an exclusive private name, or stream instead."""
+    if sys.platform == "darwin":
+        import ctypes
+        clone = getattr(ctypes.CDLL(None), "fclonefileat", None)
+        if clone is not None:
+            clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            parent = os.open(staged.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                return clone(source, parent, os.fsencode(staged.name), 0) == 0
+            finally:
+                os.close(parent)
+    elif sys.platform == "linux" and hasattr(os, "copy_file_range"):
+        # Leave the caller's file offset intact for its independent digest.
+        # A filesystem can offload this copy. Short transfers are permitted.
+        size = os.fstat(source).st_size
+        offset = 0
+        with staged.open("xb") as stream:
+            try:
+                while offset < size:
+                    count = os.copy_file_range(source, stream.fileno(), min(size - offset, 16 << 20),
+                                               offset_src=offset)
+                    if not count:
+                        break
+                    offset += count
+                if offset == size:
+                    return True
+            except OSError as exc:
+                import errno
+                if exc.errno not in {errno.EXDEV, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}:
+                    raise
+        staged.unlink()
+    return False
+
+
+def _copy_bytes(original: Path, staged: Path) -> None:
+    # On APFS clone into a new inode. A different device or filesystem can
+    # still use the ordinary file copy, with the same integrity check below.
+    if sys.platform == "darwin":
+        import ctypes
+        clone = ctypes.CDLL(None).clonefile
+        clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        if clone(os.fsencode(original), os.fsencode(staged), 0) == 0:
+            return
+    if hasattr(original, "copy"):  # Python 3.14+ can use FICLONE on Linux.
+        original.copy(staged)
+    else:
+        shutil.copyfile(original, staged)
+
+
+def _version(path: Path) -> tuple[int, ...] | None:
+    """Reading a large file may change its atime. That isn't a competing edit."""
     try:
-        os.link(object_path, target)
-        return True
-    except OSError:
-        # 跨文件系统（EXDEV）或不支持硬链接：拷一份，如实告诉调用方。
-        shutil.copy2(object_path, target)
-        os.chmod(target, _OBJECT_MODE)
-        return False
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _copy_material(original: Path, target: Path, *, digest: str, size: int) -> None:
+    """Publish only a verified private copy. Leave an existing local edit alone."""
+    from core.artifact_provenance import hash_file
+
+    expected = (digest, size)
+    if (original.is_symlink() or original.parent.is_symlink() or not original.is_file()
+            or target.is_symlink() or target.parent.is_symlink()):
+        raise MaterialError(f"材料必须是登记位置的普通文件：{target}",
+                            en=f"The material must be a regular file at its registered location: {target}")
+    existing = _version(target)
+    if existing is not None and not target.samefile(original):
+        if not target.is_file() or hash_file(target) != expected:
+            raise MaterialError(f"材料已改动，不能覆盖：{target}",
+                                en=f"The material has been edited and cannot be overwritten: {target}")
+        if target.stat().st_nlink == 1 and hash_file(original) == expected:
+            return
+
+    # Stage on the destination volume. Failed copies never appear under the
+    # registered name, and an old hardlink is replaced without writing through it.
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".material-") as scratch:
+        staged = Path(scratch) / "bytes"
+        _copy_bytes(original, staged)
+        if hash_file(staged) != expected:
+            raise MaterialError(f"材料与已登记的版本不一致：{target}",
+                                en=f"Material bytes differ from the registered version: {target}")
+        if _version(target) != existing:
+            raise MaterialError(f"复制期间材料已更改：{target}",
+                                en=f"The material changed while it was being copied: {target}")
+        staged.chmod(_OBJECT_MODE)
+        os.replace(staged, target)
+
+
+def object_lock(pool: Path, target: Path):
+    """All worktrees and uploaders serialize the check and rename on this shard."""
+    from shared.lib import filelock
+
+    return filelock.exclusive(pool / (".publication-" + target.name[:2] + ".lock"))
 
 
 def _absorb(pool: Path, stream: IO[bytes], *, max_bytes: int | None) -> tuple[str, int, Path]:
@@ -267,15 +350,37 @@ def _absorb(pool: Path, stream: IO[bytes], *, max_bytes: int | None) -> tuple[st
         sha = digest.hexdigest()
         object_path = _object_path(pool, sha)
         object_path.parent.mkdir(parents=True, exist_ok=True)
-        if object_path.exists():
-            temporary.unlink(missing_ok=True)      # 同内容已在池里，幂等
-        else:
-            os.chmod(temporary, _OBJECT_MODE)
-            os.replace(temporary, object_path)
+        with object_lock(pool, object_path):
+            if object_path.exists():
+                temporary.unlink(missing_ok=True)
+            else:
+                temporary.chmod(_OBJECT_MODE)
+                os.replace(temporary, object_path)
         return sha, size, object_path
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def stage(project, filename, stream, *, uploaded_by, note, max_bytes):
+    """Absorb bytes without publishing a file into any research worktree."""
+    name = safe_name(filename)
+    digest, size, obj = _absorb(pool_root(project), stream, max_bytes=max_bytes)
+    path = f"{MATERIALS_RELATIVE}/{name}"
+    return MaterialRef(name=name, path=path, ref_path=path + REF_SUFFIX, sha256=digest,
+                       size_bytes=size, uploaded_by=uploaded_by, uploaded_at=datetime.now(UTC).isoformat(),
+                       source="upload", note=note, present=True, absolute_path=obj)
+
+
+def staged_original(root: Path, digest: str) -> Path:
+    pool = pool_root(root)
+    if _valid_digest(digest):
+        obj = _object_path(pool, digest)
+        if obj.resolve() == obj and obj.is_file():
+            with obj.open("rb") as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() == digest:
+                    return obj
+    raise MaterialError("暂存的原件无法核验，请重新上传。", en="Cannot verify staged original. Upload again.")
 
 
 def place(
@@ -338,7 +443,7 @@ def place(
                f"Rename yours, or move that file away first.",
         )
 
-    linked = _link_or_copy(object_path, target)
+    _copy_material(object_path, target, digest=sha, size=size)
     reference = MaterialRef(
         name=name,
         path=relative,
@@ -358,7 +463,6 @@ def place(
         reference = _ref_from_document(root, name, existing)
     else:
         _write_ref(ref_target, reference)
-    del linked   # 跨设备回退成拷贝仍是合法形状（闸 G2 认 nlink≥2 **或** sha 与指针一致）
     return reference, (ref_relative, gitignore_path)
 
 
@@ -378,12 +482,8 @@ def _read_ref(ref_path: Path) -> dict | None:
 
 
 def _write_ref(ref_path: Path, reference: MaterialRef) -> None:
-    ref_path.parent.mkdir(parents=True, exist_ok=True)
-    ref_path.write_text(
-        json.dumps(reference.as_ref_document(), ensure_ascii=False, indent=2, sort_keys=True)
-        + "\n",
-        encoding="utf-8",
-    )
+    document = json.dumps(reference.as_ref_document(), ensure_ascii=False, indent=2, sort_keys=True)
+    atomic_write(ref_path, (document + "\n").encode("utf-8"))
 
 
 def _ref_from_document(worktree: Path, name: str, document: dict) -> MaterialRef:
@@ -447,7 +547,7 @@ def verified_upload(root: Path, pool: Path, ref: MaterialRef) -> dict:
 
     path = root / ref.path
     if (not ref.present or path.resolve() != path or is_sensitive_path(path)
-            or not path.is_file() or len(ref.sha256) != 64 or any(c not in "0123456789abcdef" for c in ref.sha256)):
+            or not path.is_file() or not _valid_digest(ref.sha256)):
         raise ValueError("An uploaded original is unavailable at its safe registered location. Restore it or select available originals.")
     original = _object_path(pool, ref.sha256)
     if not original.is_file() or original.resolve() != original:
@@ -481,16 +581,20 @@ def materialize(worktree: Path | str) -> tuple[list[MaterialRef], list[MaterialR
     missing: list[MaterialRef] = []
     for reference in inventory(root):
         entity = root / reference.path
-        if entity.is_file():
+        if entity.is_file() and not entity.is_symlink() and entity.stat().st_nlink == 1:
             continue
-        if not reference.sha256:
+        if not _valid_digest(reference.sha256):
             missing.append(reference)
             continue
         object_path = _object_path(pool, reference.sha256)
         if not object_path.is_file():
             missing.append(reference)
             continue
-        _link_or_copy(object_path, entity)
+        try:
+            _copy_material(object_path, entity, digest=reference.sha256, size=reference.size_bytes)
+        except MaterialError:
+            missing.append(reference)
+            continue
         restored.append(reference)
     return restored, missing
 

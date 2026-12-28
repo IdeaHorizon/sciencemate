@@ -363,7 +363,7 @@ def research_under_way(state: Any) -> bool:
             from core import run_history
 
             runs = run_history.load_runs(
-                root.parent, project_id=getattr(state, "project_id", None),
+                root.parent, scope_state=state, project_id=getattr(state, "project_id", None),
                 exclude_run_id=getattr(state, "run_id", None),
                 include_in_flight=True)
             if any(r.node_type and not r.is_system_node for r in runs):

@@ -28,6 +28,9 @@ _WINDOWS = os.name == "nt"
 class _ShellPaths:
     # Explicit scheduler payloads have their own execution host and mount table.
     target: execution_target.ExecutionTarget | None
+    # Only an actual SSH workspace has POSIX coordinates on a Windows host.
+    # Local batch CLI projection still checks submit-host paths.
+    posix_cwd: bool = False
     wsl: TargetPaths | None = None
     mapped: dict[str, str | None] = field(default_factory=dict)
 
@@ -45,18 +48,20 @@ def bash_execution_target() -> execution_target.ExecutionTarget:
 
 
 @contextmanager
-def shell_path_resolution(*, remote: bool | None = None) -> Iterator[None]:
+def shell_path_resolution(*, remote: bool | None = None, posix_cwd: bool = False) -> Iterator[None]:
     """Reuse observations within one analysis, never across runtime changes.
 
     Nested analyzers inherit the context unless they change the execution host.
     Native tool parameters are already in Core's coordinates.
     """
     current = _RESOLUTION.get()
-    if current is not None and (remote is None or remote == (current.target is None)):
+    if current is not None and (
+        remote is None or (remote == (current.target is None) and posix_cwd == current.posix_cwd)
+    ):
         yield
         return
     target = None if remote else execution_target.current()
-    context = _ShellPaths(target)
+    context = _ShellPaths(target, posix_cwd=posix_cwd)
     if _WINDOWS and target is not None and target.kind == "wsl":
         from core.isolation import target_paths
 
@@ -105,8 +110,13 @@ def uses_wsl_paths() -> bool:
     return target is not None and target.kind == "wsl"
 
 
+def uses_posix_cwd() -> bool:
+    context = _RESOLUTION.get()
+    return context is not None and context.posix_cwd
+
+
 def is_bash_absolute(path: str) -> bool:
-    return posixpath.isabs(path) if uses_wsl_paths() else os.path.isabs(path)
+    return posixpath.isabs(path) if uses_posix_cwd() or uses_wsl_paths() else os.path.isabs(path)
 
 
 def _wsl_cwd(path: str) -> str | None:
@@ -125,6 +135,10 @@ def _wsl_cwd(path: str) -> str | None:
 
 def resolve_bash_cwd(path: str, base: str | None) -> str | None:
     """Resolve a literal cd operand without leaving the shell's coordinates."""
+    if uses_posix_cwd():
+        if posixpath.isabs(path):
+            return posixpath.normpath("/" + path.lstrip("/"))
+        return posixpath.normpath(posixpath.join(base, path)) if base else None
     if not uses_wsl_paths():
         return normalize_bash_path(path, base) if base or os.path.isabs(path) else None
     if posixpath.isabs(path):

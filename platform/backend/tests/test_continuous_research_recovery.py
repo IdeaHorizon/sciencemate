@@ -62,6 +62,9 @@ async def test_recovery_transport_preserves_one_authorized_assignment(
 ):
     client, factory = runtime_client
     monkeypatch.setattr(settings, "harness_bridge_enabled", True)
+    monkeypatch.setattr(
+        runtime.app.state, "execution_boundary", runtime._verified_execution_boundary(), raising=False,
+    )
     monkeypatch.setattr(settings, "harness_state_root", str(tmp_path))
     headers = runtime._headers(await runtime._token(client, "researcher@atrium.local"))
     backend = await client.post("/api/v1/settings/model-backends", headers=headers, json={
@@ -105,6 +108,12 @@ async def test_recovery_transport_preserves_one_authorized_assignment(
     launch = restart_resume.resume_interrupted_continuous_runs
     original = requests[0]
     assert not original["system_continuation"]
+    # Re-check the host at recovery. A missing probe must block automatic
+    # dispatch without consuming the original assignment.
+    with monkeypatch.context() as unverified:
+        unverified.setattr(runtime.app.state, "execution_boundary", None)
+        assert not await launch(factory)
+        assert len(requests) == 1
     assert await launch(factory) == [original["run_id"]]
     await drain()
     failed = requests[1]

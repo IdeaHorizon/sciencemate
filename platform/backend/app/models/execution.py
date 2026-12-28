@@ -380,6 +380,9 @@ class Run(Base):
 
     summary: Mapped[dict | None] = mapped_column(_json_type(), nullable=True)
 
+    # Recovery hint for a committed, contiguous worker journal prefix.
+    replay_cursor: Mapped[dict | None] = mapped_column(_json_type(), nullable=True)
+
     #: 交付对账观测到的**不可达证据**，不是"别再试了"的判决。
     #:
     #: ``{missing_path, probe, error, detected_at}``。写它的只有交付对账
@@ -510,6 +513,9 @@ class ExecutionEvent(Base):
         ),
         CheckConstraint("sequence >= 1", name="ck_events_sequence_positive"),
         CheckConstraint("schema_version = 1", name="ck_events_schema_v1"),
+        Index(
+            "ix_events_source_position", "tenant_id", "session_id", "byte_offset", "file_identity",
+        ),
         Index("ix_events_session_sequence", "tenant_id", "session_id", "sequence"),
         Index("ix_events_tenant_run", "tenant_id", "run_id"),
     )

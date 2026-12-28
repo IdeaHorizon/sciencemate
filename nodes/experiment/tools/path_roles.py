@@ -218,8 +218,18 @@ def experiment_output_dir(
     （withheld 并如实报告），文件仍在磁盘上供本 session 内的下游节点读取。
     """
     from core.paths import node_output_dir
+    from core.project_workspace import mutable_node_path
+    from core.side_effect_contract import promised_read_only
 
-    return node_output_dir(state, "experiment", kind, create=create)
+    path = node_output_dir(state, "experiment", kind)
+    # Other nodes query experiment paths when looking up read-only path roles.
+    if (getattr(state, "node_type", None) == "experiment" and promised_read_only(state)) or (
+        create and getattr(state, "project_worktree", None)
+    ):
+        path = mutable_node_path(state, path)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def default_stage_workdir(state: Any, stage: str, *, create: bool = False) -> Path:

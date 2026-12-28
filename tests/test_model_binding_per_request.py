@@ -303,6 +303,9 @@ async def test_dispatch_explanation_uses_active_coordinator_without_tools_or_str
             "node_type": "experiment", "task": "Hold utility constant and compare the two orders.",
             "node_inputs": {"private_context": "not part of the question"}})}}
         messages = [LLMMessage("user", "Does the order still matter?"),
+                    LLMMessage("tool", json.dumps({"child_status": "completed",
+                        "returned_assessment": {"finding": "Matched utility differed."}}),
+                        name="run_node", tool_call_id="previous"),
                     LLMMessage("assistant", tool_calls=[call], reasoning_content="private reasoning")]
         await explain(state, messages, await client.for_request(), 2, call=call)
         (body, auth), = server.calls

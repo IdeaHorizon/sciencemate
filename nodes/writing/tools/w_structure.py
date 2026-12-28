@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from core.tool_registry import ToolDefinition, register_tool
-from .w_common import bib_keys, cite_keys, read_json, paper_dir
+from .w_common import bib_keys, cite_keys, read_json, render_dir
 from .w_claims import _mask_comments, _brace_end
 from .w_project import project_spec, project_bibliography_sources
 
@@ -141,7 +141,7 @@ def structure_observation(state):
         findings.append({"kind": "possible_template_residue", "text": value})
     if not body:
         findings.append({"kind": "empty_manuscript_body"})
-    render = read_json(paper_dir(state) / "render_report.json") or {}
+    render = read_json(render_dir(state) / "render_report.json") or {}
     return {"status": "success", "manuscript_project": spec, "sources": files,
             "literal_author_metadata": front, "headings_in_literal_order": headings, "body_characters_approx": len(body),
             "abstract_characters_approx": sum(len(s) for s in abstract_only),

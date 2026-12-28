@@ -20,6 +20,7 @@ export type PanelFileTab = {
   projectId: string;
   /** 从哪个会话的工作区读 —— 树和预览必须同源，否则"树里有、点开 404"。 */
   sessionId: string;
+  runId?: string;
   path: string;
 };
 
@@ -39,7 +40,8 @@ const CONTENT_TABS = new Set([
 ]);
 
 export function fileTabId(tab: PanelFileTab): string {
-  return `file:${tab.projectId}:${tab.sessionId}:${tab.path}`;
+  const run = tab.runId ? "@"+tab.runId : "";
+  return `file:${tab.projectId}:${tab.sessionId}${run}:${tab.path}`;
 }
 
 type WorkspacePanelStore = {

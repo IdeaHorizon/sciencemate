@@ -13,8 +13,9 @@ import {
   readCanonicalRunEventsAfter,
 } from "@/features/execution/lib/run-event-reader";
 import { createHistoryQueue, publicationChanged } from "../lib/inspector-history";
+import { matchesMapTarget } from "@/features/execution/lib/research-map";
 import { projectResearchFlow } from "@/features/execution/lib/research-flow";
-import { ResearchFlowView } from "@/features/execution/components/ResearchFlowView";
+import { ResearchFlowView, type FlowFilterMode } from "@/features/execution/components/ResearchFlowView";
 import { useT, useLanguage } from "@/shared/i18n";
 
 function combineHistories(queries: readonly { isLoading: boolean; data?: ExecutionEvent[] }[]) {
@@ -59,6 +60,8 @@ export function SessionInspectorPanel({
   const { settings } = useInterfaceSettings();
   const containerRef = useRef<HTMLDivElement>(null);
   const openedFocus = useRef<typeof focus>(null);
+  const [filter, setFilter] = useState<FlowFilterMode>("all");
+  const [jumpId, setJumpId] = useState<string | null>(null);
   const [expandedStepIds, setExpandedStepIds] = useState<Set<string>>(() => new Set());
 
   const client = useMemo(() => createExecutionReadClient({
@@ -129,45 +132,42 @@ export function SessionInspectorPanel({
     });
   }, []);
 
-  const highlightElement = useCallback((el: Element | null) => {
-    if (!el) return false;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.classList.add("is-focused");
-    window.setTimeout(() => el.classList.remove("is-focused"), 2000);
-    return true;
-  }, []);
-
+  // The target can be hidden by a filter or folded into a service chip.
+  // Reveal its dispatch before querying the rendered cards.
   const jumpToId = useCallback((id: string) => {
-    const root = containerRef.current;
-    if (!root) return;
-    const byFlowId = root.querySelector(`[data-flow-id="${CSS.escape(id)}"]`);
-    const byStepId = root.querySelector(`[data-step-id="${CSS.escape(id)}"]`);
-    highlightElement(byFlowId ?? byStepId);
-  }, [highlightElement]);
+    const call = flow.calls.find(c => c.stepId === id);
+    setFilter(call && !flow.items.includes(call)
+      ? {nodeType: call.nodeType, callerType: call.callerType}
+      : "all");
+    setJumpId(id);
+  }, [flow.calls, flow.items]);
 
-  // 左栏状态卡点击「查看详情」→ 精确定位到本次派发卡片、展开其执行过程并高亮。
   useEffect(() => {
     if (!focus || openedFocus.current === focus) return;
-    const root = containerRef.current;
-    if (!root) return;
-    const stepItems = flow.items.filter((item) => item.kind === "step");
     const target = focus.stepId
-      ? stepItems.find((item) => item.stepId === focus.stepId)
-      : stepItems.findLast((item) => item.nodeType === focus.nodeType);
+      ? flow.calls.find(item => item.stepId === focus.stepId)
+      : flow.calls.findLast(item => item.nodeType === focus.nodeType);
     if (!target) return;
+    openedFocus.current = focus;
+    setExpandedStepIds(prev => new Set(prev).add(target.stepId));
+    jumpToId(target.stepId);
+  }, [focus, flow.calls, jumpToId]);
 
-    setExpandedStepIds((prev) => {
-      if (prev.has(target.stepId)) return prev;
-      const next = new Set(prev);
-      next.add(target.stepId);
-      return next;
-    });
-
-    const el = root.querySelector(`[data-step-id="${CSS.escape(target.stepId)}"]`);
-    if (highlightElement(el)) {
-      openedFocus.current = focus;
+  useEffect(() => {
+    if (!jumpId) return;
+    const el = containerRef.current?.querySelector(`[data-flow-id="${CSS.escape(jumpId)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.add("is-focused");
+      window.setTimeout(() => el.classList.remove("is-focused"), 2000);
     }
-  }, [focus, flow.items, highlightElement]);
+    setJumpId(null);
+  }, [jumpId]);
+
+  // An initially unknown caller may resolve when a delayed transcript arrives.
+  const filterAvailable = typeof filter === "object"
+    ? flow.calls.some(call => matchesMapTarget(call, filter))
+    : filter !== "active" || flow.counts.activeSteps > 0;
 
   return (
     <div
@@ -177,6 +177,8 @@ export function SessionInspectorPanel({
     >
       <ResearchFlowView
         model={flow}
+        filter={filterAvailable ? filter : "all"}
+        onFilter={setFilter}
         loading={loading}
         trace={settings.execution_detail === "trace"}
         expandedStepIds={expandedStepIds}

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # ruff: noqa: F811
 import json
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -99,15 +100,25 @@ def _lock_holder(tmp_path, monkeypatch, token: str) -> list[int]:
 def test_the_reaper_kills_our_orphan(ledger, tmp_path, monkeypatch) -> None:
     spawn_ledger.record_spawn("p", "s", TOKEN, 4242)
     terminated = _lock_holder(tmp_path, monkeypatch, TOKEN)
-    assert hs.reap_orphaned_session_worker("p", "s") == "pid 4242 terminated"
+    with hs.harness_module("shared.lib.filelock").exclusive(tmp_path / "session.lock"):
+        assert hs.reap_orphaned_session_worker("p", "s") == "pid 4242 terminated"
     assert terminated == [4242]
+
+
+def test_reused_pid_of_another_worker_is_not_reaped(ledger, tmp_path, monkeypatch) -> None:
+    spawn_ledger.record_spawn("p", "s", TOKEN, 4242)
+    terminated = _lock_holder(tmp_path, monkeypatch, TOKEN)
+    # A matching command line and old spawn token, but no owner of this session.
+    assert hs.reap_orphaned_session_worker("p", "s") is None
+    assert terminated == []
 
 
 def test_the_reaper_leaves_a_worker_it_did_not_spawn(ledger, tmp_path, monkeypatch) -> None:
     spawn_ledger.record_spawn("p", "s", TOKEN, 4242)
     terminated = _lock_holder(tmp_path, monkeypatch, "d" * 32)
-    with pytest.raises(hs.NotOurWorker, match="不是本应用派出的"):
-        hs.reap_orphaned_session_worker("p", "s")
+    with hs.harness_module("shared.lib.filelock").exclusive(tmp_path / "session.lock"):
+        with pytest.raises(hs.NotOurWorker, match="不是本应用派出的"):
+            hs.reap_orphaned_session_worker("p", "s")
     assert terminated == [], "不是自己派的进程不许杀"
 
 
@@ -159,7 +170,11 @@ async def test_the_sweep_reaps_ours_and_records_why_it_left_the_other(runtime_cl
         monkeypatch.setattr(hs, "harness_module",
                             lambda name: _Control if name == "shared.lib.process_control" else real(name))
 
-        changed = await hs.mark_orphaned_harness_runs(db, reap_workers=True)
+        with ExitStack() as stack:
+            filelock = hs.harness_module("shared.lib.filelock")
+            for sid in locks:
+                stack.enter_context(filelock.exclusive(tmp / f"{sid}.lock"))
+            changed = await hs.mark_orphaned_harness_runs(db, reap_workers=True)
         await db.commit()
         await db.refresh(ours)
         await db.refresh(foreign)

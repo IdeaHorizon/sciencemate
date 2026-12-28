@@ -477,7 +477,9 @@ def assignment_for_state(state: Any) -> tuple[TaskContractRevision | None, str]:
     project_root = getattr(state, "project_root", None)
     if not uuid or not digest or project_root is None:
         return None, ASSIGNMENT_PENDING
-    revision = TaskContractLog(Path(project_root) / "tasks").get(uuid, digest)
+    from core.tasks import task_directory
+
+    revision = TaskContractLog(task_directory(state)).get(uuid, digest)
     if revision is None:
         return None, ASSIGNMENT_PENDING
     return revision, revision.assignment_kind

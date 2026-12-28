@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -48,6 +49,7 @@ from ._native import (
     git_paths_inside_writable,
     payload_environment,
     private_scratch,
+    runtime_read_roots,
     run_ok,
     write_layers,
 )
@@ -128,10 +130,12 @@ _PROBE_UDP = (
 )
 
 
-def _landlock_argv(roots: list[str], *, network: bool, withheld_files: tuple[Path, ...] = ()) -> list[str]:
+def _landlock_argv(roots: list[str], *, network: bool, reads: list[str] | None = None,
+                   withheld_files: tuple[Path, ...] = ()) -> list[str]:
     withheld = ["--withhold", json.dumps(list(map(str, withheld_files)))] if withheld_files else []
+    grants = roots if reads is None else {"write": roots, "read": reads}
     return [sys.executable, "-I", "-B", str(_LANDLOCK_EXEC),
-            "--network", "allow" if network else "deny", *withheld, json.dumps(roots), "--"]
+            "--network", "allow" if network else "deny", *withheld, json.dumps(grants), "--"]
 
 
 def _probe_landlock() -> tuple[int, bool, str, str]:
@@ -447,6 +451,11 @@ class LinuxBackend:
         return "denied" if self._landlock_net else "host_shared"
 
     @property
+    def restricted_read_mechanism(self) -> str:
+        self._probe()
+        return "bwrap" if self._bwrap else "landlock" if self._landlock else "none"
+
+    @property
     def write_boundary_scope(self) -> str:
         """WRITE_BOUNDARY 的口径，进记账（``isolation_enforcement.write_boundary_scope``）。
 
@@ -530,8 +539,34 @@ class LinuxBackend:
         return out
 
     def _bwrap_argv(self, layers: WriteLayers, *, network: bool,
+                    reads: tuple[Path, ...] | None = None,
                     minors: tuple[int, ...] = (), withheld_files: tuple[Path, ...] = ()) -> list[str]:
         assert self._bwrap
+        if reads is not None:
+            # Some nested containers cannot mount proc at all. Bind only the
+            # named system facts, never a host-wide /proc with other processes.
+            argv = [self._bwrap, "--die-with-parent", "--unshare-pid", "--dev", "/dev"]
+            for device in _device_paths(minors):
+                argv += ["--dev-bind", device, device]
+            mounted = {Path("/dev")}
+            for path in sorted(reads, key=lambda p: len(p.parts)):
+                if any(path.is_relative_to(parent) for parent in mounted):
+                    continue
+                argv += ["--ro-bind", str(path), str(path)]
+                mounted.add(path)
+            for path, mode in layers.ordered:
+                if mode == "rw" or any(path.is_relative_to(root) for root in layers.writable):
+                    argv += ["--bind" if mode == "rw" else "--ro-bind", str(path), str(path)]
+            for path in layers.git:
+                argv += ["--ro-bind", str(path), str(path)]
+            for mountpoint in self._always_hidden:
+                argv += ["--tmpfs", mountpoint]
+            for path in withheld_files:
+                if any(path.is_relative_to(root) for root in (*reads, *layers.writable)):
+                    argv += ["--ro-bind", "/dev/null", str(path)]
+            if not network:
+                argv.append("--unshare-net")
+            return argv
         argv = _bwrap_base(self._bwrap, minors)
         if not network:
             # 先铺 tmpfs，再发声明的根 —— 后挂的罩住前面的，所以**声明过**的路径
@@ -572,6 +607,9 @@ class LinuxBackend:
             resolved = Path(root).resolve()
             if resolved == Path("/") or resolved.is_relative_to("/dev") or resolved.is_relative_to("/proc"):
                 raise IsolationContractError("Process mounts cannot replace the device or PID namespace")
+        reads = runtime_read_roots(spec) if spec.restrict_reads else None
+        if reads is not None and not (self._bwrap or self._landlock):
+            raise IsolationContractError("This command requires a Linux filesystem read boundary")
         # 私有 scratch 现在是**所有**分支的事，不再只有 Landlock：共享 /tmp 一挂就等于
         # 把别的 run 的状态目录和 /tmp/hf-jobs/*/record.json 交出去（#872）。
         scratch_dir = private_scratch()
@@ -591,6 +629,7 @@ class LinuxBackend:
             hits = self._git_paths_inside(layers.own)
             if hits:
                 root, git_path = hits[0]
+                shutil.rmtree(scratch_dir, ignore_errors=True)
                 raise IsolationContractError(
                     f"GIT_UNWRITABLE cannot be enforced: writable root {root} contains "
                     f"{git_path} (Landlock is an allow-list; there is no rule that can "
@@ -600,25 +639,25 @@ class LinuxBackend:
             # 可写根内部声明的只读洞：Landlock 没有 deny 原语，只能靠**补集覆盖**
             # 表达（放行到洞这条链上的兄弟条目）。超出规则预算时必须收窄工作目录。
             allowed, honored, why = layers.allow_list()
-            roots = [str(p) for p in allowed]
             if not honored:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
                 raise IsolationContractError(
-                    f"readonly_carveout_unavailable: {why}; select a narrower working directory"
+                    f"readonly_carveout_unavailable: Cannot protect read-only inputs: {why}; select a narrower working directory"
                 )
-            else:
-                # 洞守住了，但代价要说出来：补集覆盖放行的是**兄弟条目**，链上的
-                # 目录本身不在清单里，于是"在可写根里直接新建文件"这项能力没了。
-                # 不记的话，节点只会看到一个没有理由的 FileNotFoundError —— 而那
-                # 正是 2026-09-15 在 CI 上花了几轮才认出来的形状。
-                for chain in layers.chain_dirs():
-                    unmet.append((
-                        "writable_root_new_entries",
-                        f"{chain}: 里面原有的条目仍可写，但**不能在它下面直接新建** —— "
-                        "这个根挖了只读洞，而纯放行清单表达洞的唯一办法是只放行兄弟条目。"
-                        "要在这里新建，请把可写根选在洞的外面。",
-                    ))
+            roots = [str(p) for p in allowed]
+            # 洞守住了，但代价要说出来：补集覆盖放行的是**兄弟条目**，链上的
+            # 目录本身不在清单里，于是"在可写根里直接新建文件"这项能力没了。
+            # 不记的话，节点只会看到一个没有理由的 FileNotFoundError —— 而那
+            # 正是 2026-09-15 在 CI 上花了几轮才认出来的形状。
+            for chain in layers.chain_dirs():
+                unmet.append((
+                    "writable_root_new_entries",
+                    f"{chain}: 里面原有的条目仍可写，但**不能在它下面直接新建** —— "
+                    "这个根挖了只读洞，而纯放行清单表达洞的唯一办法是只放行兄弟条目。"
+                    "要在这里新建，请把可写根选在洞的外面。",
+                ))
             roots.extend(_device_paths(spec.gpu_minors))
-            if "gpu_runtime" in spec.capabilities:
+            if reads is None and "gpu_runtime" in spec.capabilities:
                 # #1174（lujy 实证）：CUDA 驱动初始化时给它新建的辅助线程写
                 # /proc/self/task/<tid>/comm，Landlock 拒了就 cuInit=304。那些线程起在 Landlock
                 # 规则之后、可能在任意子进程里，所以只能放行整个 /proc 的写 —— 能写到的是同一
@@ -629,7 +668,9 @@ class LinuxBackend:
                     "本 run 批到了 GPU：/proc 在墙里可写（CUDA 运行时要写线程名），同一用户"
                     "自己进程的 comm / oom_score_adj 等因此也改得动",
                 ))
-            inner = [*_landlock_argv(roots, network=spec.network_access,
+            readable = (list(dict.fromkeys(str(p.resolve()) for p in (*reads, *layers.writable)))
+                        if reads is not None else None)
+            inner = [*_landlock_argv(roots, network=spec.network_access, reads=readable,
                                      withheld_files=spec.withheld_files), *inner]
         else:
             # bwrap 自己 execvp 载荷失败 → `bwrap: execvp X: …` + rc 1，从咽喉看和"命令跑完
@@ -637,16 +678,26 @@ class LinuxBackend:
             # 说；这一支的最内层换成 _exec.py 垫片来说，咽喉据此报 spawn_failed。
             inner = [*exec_shim_argv(), *inner]
         if self._bwrap:
-            inner = [*self._bwrap_argv(layers, network=spec.network_access,
+            inner = [*self._bwrap_argv(layers, network=spec.network_access, reads=reads,
                                          minors=spec.gpu_minors, withheld_files=spec.withheld_files),
                      "--", *inner]
         unit = None
         stop: list[str] = []
         witness = None
+        environment = payload_environment(spec.environment, scratch_dir=scratch_dir, home=spec.home,
+                                          persistent_cache=spec.persistent_cache,
+                                          restricted=spec.restrict_reads)
         if self._systemd:
             limits = spec.limits
             systemd_argv, unit, slice_unit = _systemd_run_argv(self._systemd, uuid.uuid4().hex[:12])
             memory = int(getattr(limits, "memory_bytes", 0) or 0)
+            if spec.restrict_reads:
+                # The user manager needs its bus address. Strip it again before
+                # entering the sandbox, preserving the process cleanup marker.
+                for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                    if key in os.environ:
+                        environment[key] = os.environ[key]
+                        inner = ["/usr/bin/env", "-u", key, *inner]
             inner = [*systemd_argv, *_cgroup_properties(limits), "--", *inner]
             systemctl = shutil.which("systemctl")
             if systemctl:
@@ -657,8 +708,7 @@ class LinuxBackend:
         return NativeLaunch(
             argv=inner,
             cwd=spec.cwd,
-            env=payload_environment(spec.environment, scratch_dir=scratch_dir, home=spec.home,
-                                    persistent_cache=spec.persistent_cache),
+            env=environment,
             unit=unit,
             stop_argv=stop,
             limit_witness=witness,

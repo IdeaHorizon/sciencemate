@@ -2753,7 +2753,8 @@ def create_run_manifest(
     if contract.get("contract_warning"):
         manifest["contract_warning"] = contract["contract_warning"]
 
-    path = experiment_output_dir(state, "repro", create=True) / "run_manifest.json"
+    from core.project_workspace import checked_output_path
+    path = checked_output_path(experiment_output_dir(state, "repro", create=True).resolve() / "run_manifest.json")
     # The artifact store hashes UTF-8 bytes. Text-mode output on Windows
     # would otherwise change the bytes of the run-local copy to CRLF.
     content = json.dumps(manifest, ensure_ascii=False, indent=2)

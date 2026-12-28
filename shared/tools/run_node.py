@@ -48,6 +48,7 @@ from core.naming import (
     canonical_node_type,
     same_node,
 )
+from core.paths import research_scope, run_in_scope
 from core.state import State
 from core.tool_registry import HandoffView, ToolDefinition, register_tool
 
@@ -275,8 +276,9 @@ def _resolve_task_identity(state, node_type: str,
             "error": "这个 run 没有 project_root，任务账本无处可读（任务是项目级的）。",
         }
     from core.task_contract import TaskContractLog
+    from core.tasks import task_directory
 
-    log_ = TaskContractLog(Path(project_root) / "tasks")
+    log_ = TaskContractLog(task_directory(state))
     revisions = log_.revisions_for(uuid)
     if not revisions:
         return None, {
@@ -1140,6 +1142,11 @@ async def _run_node_tool(
     from core.project_workspace import note_delegated_workspace
 
     node_type = canonical_node_type(node_type)
+    if node_type == "editor":
+        from core.runtime_phase import current
+        if state.node_type != "writing" or not current(state) or not read_only:
+            return {"status": "error", "error_code": "editor_assignment_required",
+                    "error": "Only Writing can hand the editor a frozen read-only assignment."}
     if "pending_post_node_flow" in state.hook_state:
         for entry in state.hook_state["pending_post_node_flow"] or []:
             if isinstance(entry, dict):
@@ -1738,6 +1745,10 @@ async def _run_node_tool(
         state.append_transcript(
             "run_node_fresh_requested", node_type=node_type)
     elif resume_run_id:
+        if (Path(resume_run_id).name != resume_run_id or resume_run_id in (".", "..")
+                or not run_in_scope(base_dir / resume_run_id, research_scope(state))):
+            return {"status": "error", "error_code": "resume_workspace_mismatch",
+                    "error": "The requested run is not available in this research workspace."}
         # 指名的 run 还有执行者 = 它没被打断，续它就是同一个 run 上两个 loop（#1164）。
         if run_has_live_executor(resume_run_id):
             return {
@@ -3433,7 +3444,10 @@ def recorded_child_dispatch(state, tool_call_id, node_type, *, after=None):
                     yield event
 
     starts = []
+    scope = research_scope(state)
     for event in events(state.transcript_path, "subagent_call_start"):
+        if event.get("research_scope") != scope:
+            continue
         try:
             at = datetime.fromisoformat(event["at"].replace("Z", "+00:00"))
         except (ValueError, KeyError, TypeError):
@@ -3447,7 +3461,7 @@ def recorded_child_dispatch(state, tool_call_id, node_type, *, after=None):
     dispatch = starts[0]
     matches = {}
     for path in state.root.parent.glob("*/transcript.jsonl"):
-        if path == state.transcript_path:
+        if path == state.transcript_path or not run_in_scope(path.parent, scope):
             continue
         for event in events(path, "run_start"):
             if (event.get("parent_dispatch_id") == dispatch["dispatch_id"]
@@ -3719,6 +3733,10 @@ _DELEGATED_INPUTS_SCHEMA = {
                       "description": "standalone_document creates a new results brief, report, summary or handout, including a finished PDF with editable source. complete_manuscript authors or revises an entire research article for publication. Each can use any output format."},
             "brief_source": {"type": "string", "enum": ["session_request"],
                              "description": "Select session_request to bind the actual human brief. An optional task is attributed separately to the coordinator. Use material_paths and native assessment references for scientific evidence. Set scope to the document or edit to be delivered."},
+            "editing_mode": {"type": "string", "enum": ["copyedit", "substantive", "developmental", "off"],
+                             "description": "For a complete paper, restrict or authorize independent editing according to the user's brief. Omit for defaults."},
+            "style_samples": {"type": "array", "items": {"type": "string"},
+                              "description": "Only user-authorized prose examples also in material_paths. Use for voice, never as evidence."},
             "material_paths": {"type": "array", "items": {"type": "string"},
                                "description": "Optional existing project paths to locate material already available to the author."},
             "final_review_scope": {"type": "string", "enum": ["full"],
@@ -4120,7 +4138,7 @@ async def _read_external_artifact(state: State, run_id: str, artifact_id: str, *
     from core.ledger import RecordStore
 
     from core.paths import project_run_path
-    run_dir = project_run_path(state, run_id)
+    run_dir = project_run_path(state, run_id, legacy_evidence=False)
     if run_dir is None:
         return {
             "status": "error",
@@ -4204,8 +4222,17 @@ async def _query_project_status(state: State, **_: Any) -> dict:
     # 自身 artifact
     out["artifacts"] = state.list_artifacts()
 
-    # 项目级 memory / KB 统计
-    if state.project_root and state.project_root.exists():
+    if research_scope(state):
+        from core.api import kb_stats as study_stats
+        from core.memory import manual_entries
+
+        out["memory_count"] = len(manual_entries(state))
+        stats = (study_stats(state.project_id, workspace=state.project_worktree)
+                 if state.project_id else {})
+        out["kb_stats"] = {
+            name: stats.get(name, 0) for name in ("concepts", "claims", "experiments", "chunks")
+        }
+    elif state.project_root and state.project_root.exists():
         # v2 存储：未消化的候选数 = "这个项目还欠多少记忆整理"。
         # 此前数的是 v1 的 memory.jsonl —— 那个文件自 2026-05 起没有写入方，
         # 所以这个计数对任何新项目都恒为 0。
@@ -4249,7 +4276,7 @@ register_tool(
         description=(
             "查询本项目的总体状态：当前 artifact / 项目级 KB+memory 统计 / 最近的子 run 列表。"
             "orchestrator 处理'状态查询'意图时优先用这个工具一次拿全。"
-            "返回的 recent_runs 来自同一 project_id 的兄弟 run 的 summary.json。"
+            "受管研究只列当前工作区的运行，可跨会话查看该研究的历史。"
         ),
         parameters_schema={
             "type": "object",
@@ -4509,7 +4536,7 @@ register_tool(
             "读**你自己**上一次 run 产出的 artifact，作为本次修订的基线。"
             "被重新调起（revise/retry）时**先调它**：在上一版基础上改，"
             "比从零重做又快又稳 —— 重做会丢掉上一版已经做对的部分。"
-            "⚠️ 只能读你自己（同 node_type + 同 project）的历史产物；"
+            "⚠️ 只能读同一研究中本节点的历史产物；"
             "别人节点的产物走正常的上游 artifact 转发。"
         ),
         parameters_schema={

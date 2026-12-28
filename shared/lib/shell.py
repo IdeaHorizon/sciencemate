@@ -18,7 +18,8 @@ import shutil
 import sys
 from pathlib import Path
 
-__all__ = ["posix_shell", "posix_shell_argv", "bash_shell", "msys_runtime_bin"]
+__all__ = ["posix_shell", "posix_shell_argv", "bash_shell", "msys_runtime_bin",
+           "prepare_source", "prepare_for_execution"]
 
 _WINDOWS = sys.platform == "win32"
 
@@ -143,3 +144,66 @@ def resolve_bash_executable(name: str) -> str | None:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate.absolute())
     return None
+
+
+def prepare_source(source: str) -> str:
+    """Normalize statement boundaries before planning, approval or execution.
+
+    Parse an LF *view* for row coordinates only. Copy quoted and heredoc rows
+    from the original source. Transport, on-disk scripts and file tools never
+    pass through this policy.
+    """
+    if "\r\n" not in source:
+        return source
+    from tree_sitter import Parser
+
+    from shared.lib.shell_risk import _language
+
+    lines = source.split("\n")
+    crlf = {i for i, line in enumerate(lines[:-1]) if line.endswith("\r")}
+    view = source.replace("\r\n", "\n")
+    root = Parser(_language()).parse(view.encode("utf-8")).root_node
+    protected = set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        start, end = node.start_point.row, node.end_point.row
+        if node.is_error or node.is_missing:
+            raise ValueError(f"第 {start + 1} 行附近无法确认 shell 换行边界。请检查引号并用 LF。")
+        if node.type in {"string", "raw_string", "ansi_c_string", "heredoc_body"}:
+            protected.update(range(start, end))
+        if node.type == "heredoc_redirect":
+            closing = next((n for n in node.named_children if n.type == "heredoc_end"), None)
+            if closing is None or not closing.text or (
+                closing.end_point.row < len(lines) - 1
+                and (start in crlf) != (closing.end_point.row in crlf)
+            ):
+                raise ValueError(f"第 {start + 1} 行的 here-document 边界不明确。请用 LF 标明起止行。")
+        if node.has_error or end > start:
+            pending.extend(node.children)
+    for row in crlf - protected:
+        if lines[row].endswith("\r\r"):
+            raise ValueError(f"第 {row + 1} 行含连续回车。请用 LF 分隔语句并将数据放入引号内。")
+        lines[row] = lines[row][:-1]
+    return "\n".join(lines)
+
+
+def prepare_for_execution(source: str) -> str:
+    """Check the normalized command against the bound interpreter before approval.
+
+    MSYS2 Bash drops literal CR in shell_getc, even inside quoted data and
+    here-documents. Its argv is intact, so changing process quoting cannot
+    restore those bytes. WSL uses Linux Bash even on a Windows host.
+    Keep prepare_source target-independent for replay of past invocations.
+    """
+    command = prepare_source(source)
+    if _WINDOWS and "\r" in command:
+        from core import execution_target
+
+        if execution_target.current().is_local:
+            line = command.count("\n", 0, command.index("\r")) + 1
+            raise ValueError(
+                f"第 {line} 行仍含回车字符，Windows 原生 Git Bash 会丢弃它。"
+                r"请用 LF 分隔语句。需要输出回车时可用 printf '\r'，或通过文件传入原始数据。"
+            )
+    return command

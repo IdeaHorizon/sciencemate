@@ -176,7 +176,7 @@
 .chat-run-tool-heading { display: flex; align-items: baseline; min-width: 0; gap: 7px; }
 .chat-run-tool-heading strong { overflow: hidden; color: var(--color-fg-muted); font-size: var(--font-size-label); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .chat-run-tool-heading code { overflow: hidden; color: var(--color-fg-subtle); font: var(--font-size-caption)/1.3 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.chat-run-tool-heading em { flex: none; margin-left: auto; color: var(--color-fg-subtle); font-size: var(--font-size-caption); font-style: normal; }
+.chat-run-tool-heading em { flex: none; max-width: 65%; overflow-wrap: anywhere; margin-left: auto; color: var(--color-fg-subtle); font-size: var(--font-size-caption); font-style: normal; }
 .chat-run-tool.state-failed .chat-run-tool-heading em { color: var(--color-danger); }
 /* 框架按设计驳回 = ReAct 循环的正常一步，不上红色（wangd 2026-08-21）。 */
 .chat-run-tool.state-declined .chat-run-tool-heading em { color: var(--color-fg-subtle); }
@@ -306,6 +306,10 @@
 .chat-run-failure-history article strong { color: var(--color-fg-muted); font-size: var(--font-size-meta); font-weight: 540; }
 .chat-run-failure-history article p { margin: 2px 0; max-height: 220px; overflow: auto; color: var(--color-fg-subtle); font-size: var(--font-size-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
 .chat-run-failure-history article small { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
+.chat-run-receipts code { font: var(--font-size-caption)/1.55 var(--font-mono); user-select: all; }
+.chat-run-retrieval button { padding: 0; margin-right: 8px; color: var(--color-accent); font-size: var(--font-size-caption); cursor: pointer; }
+.chat-run-retrieval button:hover { text-decoration: underline; }
+.chat-run-retrieval p { user-select: all; }
 .chat-run-failure-history a { display: inline-block; margin: 5px 0; color: var(--color-fg-muted); font-size: var(--font-size-caption); text-decoration: underline; text-underline-offset: 2px; }
 .message-system-alert {
   display: flex;
@@ -855,16 +859,6 @@ button.chat-run-node-toggle:focus-visible {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.chat-run-node-live-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 5px;
-  color: var(--color-accent);
-  font-size: var(--font-size-caption);
-  line-height: 1.4;
-}
-.chat-run-node-live-action > svg { flex: none; }
 .chat-run-node-chevron,
 .chat-run-node-arrow {
   flex: none;
@@ -876,36 +870,6 @@ button.chat-run-node-toggle:focus-visible {
 .chat-run-node-card.is-expanded .chat-run-node-chevron { transform: rotate(90deg); opacity: 1; }
 button.chat-run-node-toggle:hover .chat-run-node-chevron,
 button.chat-run-node-toggle:hover .chat-run-node-arrow { opacity: 1; }
-.chat-run-node-trail {
-  margin: 0;
-  padding: 7px 13px 9px 37px;
-  list-style: none;
-  border-top: 1px solid var(--color-hairline);
-  background: color-mix(in srgb, var(--color-bg-elevated) 48%, transparent);
-  display: grid;
-  gap: 4px;
-}
-.chat-run-node-trail li {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-  color: var(--color-fg-subtle);
-  font-size: var(--font-size-caption);
-  line-height: 1.45;
-}
-.chat-run-node-trail em {
-  flex: none;
-  font-family: var(--font-mono);
-  font-style: normal;
-  font-size: 10.5px;
-  opacity: 0.75;
-}
-.chat-run-node-trail span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .chat-run-node-files {
   display: flex;
   flex-wrap: wrap;

@@ -18,30 +18,28 @@ worker 也一直在往 `events.jsonl` 落盘。但全后端**没有一个生产�
 不补**转瞬即逝的东西**：token 流、进度百分比。它们是给当时盯着屏幕的人看的，
 补回来只会在时间线上塞进一堆早已过期的噪音。
 
-## 断点在哪：不存第二份
+## 先认请求，再看断点
 
-"读到哪了"不落盘。每次恢复时从事实表读出已经提交的源记录位置，
-只跳过确实存在的记录。最大 offset 不能证明它前面的每条都已提交：
-实时流可能先记下后面的记录，或者先前摄取曾失败。
+`events.jsonl` 跨 run 追加。恢复时只认正在接回的 RPC，不能把上次遗漏、
+换盘后文件身份变化的记录交给当前 run。子节点也跟随外层 RPC，插话会改变
+原生记录的 submission_id，答复则会为同一 run 开一个新的 RPC。
 
-存一列 offset 会是第二个真相源，而它一定会和事件表分叉：一次半途失败的补齐
-把 offset 推上去了、记录却没落库，从此那段历史永远补不回来，且没有人报错。
-现算的版本反过来：补一半崩了，下次接着补，**幂等且自愈**。
-
-代价是每次恢复要顺序扫一遍 `events.jsonl`。顺序读一个几十 MB 的文件，
-换一个不会分叉的判据，这笔交易划算。
+断点仅是已经核对过的连续前缀。每页的源记录先逐条提交，最后才保存断点。
+崩溃时断点可以落后，重读由源记录键去重。实时写入可能跳过缺口，不能推进断点。
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.execution import ExecutionEvent
+from app.models.execution import ExecutionEvent, Run
 from app.services.execution_ingest import ExecutionIngestService, IngestContext
 from app.services.harness_transcript_ingest import (
     commit_transcript_wrapper,
@@ -49,9 +47,17 @@ from app.services.harness_transcript_ingest import (
     ingest_transcript_wrapper,
     resolve_wrapper,
 )
-from app.services.session_event_log import read_events
+from app.services.session_event_log import (
+    EVENT_BATCH_BYTES,
+    emitted_since,
+    journal_cursor,
+    previous_turn_end,
+    read_events,
+    resume_offset,
+)
 
 logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class ReplayReport:
@@ -69,13 +75,19 @@ class ReplayReport:
     malformed: int = 0
     #: 摄取失败；停止本轮补录，保留已提交记录，下一轮重试缺口。
     failed: int = 0
+    #: 日志中不属于当前请求的 transcript 数，不算补录失败。
+    skipped: int = 0
 
     @property
     def worth_logging(self) -> bool:
         return bool(self.ingested or self.failed or self.malformed)
 
 
-async def _known_source_positions(db: AsyncSession, context: IngestContext) -> set[tuple[str, int]]:
+async def _known_source_positions(
+    db: AsyncSession,
+    context: IngestContext,
+    positions: set[int],
+) -> set[tuple[str, int]]:
     """这个 session 已经提交过哪些源记录位置。
 
     按 **session** 而不是按 run 取：`events.jsonl` 是会话级的，里面躺着这个
@@ -91,11 +103,14 @@ async def _known_source_positions(db: AsyncSession, context: IngestContext) -> s
             ExecutionEvent.project_id == context.project_id,
             ExecutionEvent.session_id == context.session_id,
             ExecutionEvent.file_identity.is_not(None),
+            ExecutionEvent.byte_offset.in_(positions),
         )
         .distinct()
     )
     return {
-        (str(identity), int(offset))
+        # Narration, standby events and rejection witnesses can be the only
+        # stored projection. All suffixes follow the physical device:inode.
+        (str(identity).partition("#")[0], int(offset))
         for identity, offset in rows.all()
         if identity is not None and offset is not None
     }
@@ -107,6 +122,8 @@ async def replay_missed_events(
     service: ExecutionIngestService,
     context: IngestContext,
     events_path: Path | str,
+    request_id: str = "",
+    run_created_at: datetime | None = None,
 ) -> ReplayReport:
     """把 `events_path` 里还没进库的 transcript 记录补进来。
 
@@ -116,74 +133,146 @@ async def replay_missed_events(
     if not path.is_file():
         return ReplayReport(events_file=False)
 
-    known_sources = await _known_source_positions(db, context)
+    # A live reader is already registered. Do not chase an ever-growing journal.
+    end = path.stat().st_size
+    requests = (
+        (request_id,)
+        if request_id
+        else (
+            f"turn-{context.run_id}",
+            f"unattended-{context.run_id}",
+        )
+    )
+    scope = (
+        Run.id == context.run_id,
+        Run.tenant_id == context.tenant_id,
+        Run.workspace_id == context.workspace_id,
+        Run.project_id == context.project_id,
+        Run.session_id == context.session_id,
+    )
+    journal = file_identity_of(path)
+    saved = await db.scalar(select(Run.replay_cursor).where(*scope)) if request_id else None
+    offset = resume_offset(path, request_id, saved)
+    if not offset:
+        offset = await asyncio.to_thread(previous_turn_end, path, request_id, run_created_at)
     harness_states: dict[str, dict] = {}
-    offset = 0
-    scanned = ingested = already_known = malformed = failed = 0
+    scanned = ingested = already_known = skipped = malformed = failed = 0
 
-    while True:
-        batch = read_events(path, offset=offset)
-        if batch.truncated:
-            # 文件比断点还短 —— 它被换过（新 worker 重建了会话目录）。从头再来
-            # 是安全的：事实表会把已知的记录挡掉。
-            offset = 0
-            continue
-        malformed += batch.malformed
-        if not batch.events:
+    async def checkpoint(position: int) -> None:
+        if not request_id or not position:
+            return
+        cursor = journal_cursor(path, request_id, position)
+        if cursor is None or cursor["file"] != journal:
+            raise RuntimeError("Worker journal changed during replay")
+        # Never imply research activity by maintaining a recovery hint.
+        await db.execute(
+            update(Run)
+            .where(*scope)
+            .values(replay_cursor=cursor, updated_at=Run.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+
+    def belongs(record: dict) -> bool:
+        rpc = record.get("request_id")
+        if rpc not in (None, ""):
+            return rpc in requests
+        return run_created_at is None or emitted_since(
+            record.get("at") or record["event"].get("at"), run_created_at
+        )
+
+    while offset < end:
+        batch = await asyncio.to_thread(
+            read_events,
+            path,
+            offset=offset,
+            max_bytes=min(EVENT_BATCH_BYTES, end - offset),
+        )
+        if batch.truncated or file_identity_of(path) != journal:
+            failed += 1
             break
-        offset = batch.offset
-        for record in batch.events:
+        malformed += batch.malformed
+        if batch.offset <= offset:
+            # A partial tail stays pending. A full page with no newline
+            # cannot be skipped or treated as successful replay.
+            if end - offset >= EVENT_BATCH_BYTES:
+                failed += 1
+            break
+        # Each query is bounded by this page, even for a multi-year session.
+        page: list[tuple[dict, int]] = []
+        for record, position in zip(batch.events, batch.ends, strict=True):
             scanned += 1
-            if record.get("type") != "transcript" or not isinstance(
-                record.get("event"), dict
-            ):
+            if record.get("type") != "transcript" or not isinstance(record.get("event"), dict):
                 continue
-            try:
-                transcript_path, byte_start, _ = resolve_wrapper(
-                    record, project_id=context.project_id, session_id=context.session_id
-                )
-                identity = file_identity_of(transcript_path)
-            except (RuntimeError, OSError):
-                failed += 1
+            if not belongs(record):
+                skipped += 1
                 continue
-            if (identity, byte_start) in known_sources:
-                already_known += 1
-                continue
-            try:
-                await commit_transcript_wrapper(
-                    db,
-                    ingest=ingest_transcript_wrapper,
-                    service=service,
-                    context=context,
-                    event=record,
-                    harness_states=harness_states,
-                    wait_for_writer=True,
-                )
-                # Match live ingestion: one source fact, one transaction.
-                # A failed flush must never poison a batch containing other
-                # records, or be followed by work on an inactive Session.
-            except Exception:
-                await db.rollback()
-                logger.exception(
-                    "Could not replay one worker event (run=%s offset=%s)",
-                    context.run_id,
-                    byte_start,
-                )
-                failed += 1
-                # Do not advance the durable prefix past a missing fact.
-                # The next reconciliation retries this record, using fresh
-                # adapter state and the already committed source history.
-                return ReplayReport(
-                    events_file=True, scanned=scanned, ingested=ingested,
-                    already_known=already_known, malformed=malformed, failed=failed,
-                )
-            ingested += 1
-            known_sources.add((identity, byte_start))
+            page.append((record, position))
+
+        for start in range(0, len(page), 256):
+            rows = page[start : start + 256]
+            positions = {
+                row.get("byte_start", 0)
+                for row, _ in rows
+                if type(row.get("byte_start", 0)) is int and 0 <= row.get("byte_start", 0) < 2**63
+            }
+            known = await _known_source_positions(db, context, positions)
+            for record, position in rows:
+                try:
+                    transcript_path, byte_start, _ = resolve_wrapper(
+                        record,
+                        project_id=context.project_id,
+                        session_id=context.session_id,
+                    )
+                    source = (file_identity_of(transcript_path), byte_start)
+                    if source in known:
+                        already_known += 1
+                    else:
+                        outcomes = []
+                        native = await commit_transcript_wrapper(
+                            db,
+                            ingest=ingest_transcript_wrapper,
+                            service=service,
+                            context=context,
+                            event=record,
+                            harness_states=harness_states,
+                            run_created_at=run_created_at,
+                            wait_for_writer=True,
+                            outcomes=outcomes,
+                        )
+                        if native is None or (outcomes and not outcomes[-1].emitted_event_ids):
+                            skipped += 1
+                        elif outcomes and outcomes[-1].duplicate:
+                            already_known += 1
+                        else:
+                            ingested += 1
+                            known.add(source)
+                except Exception:
+                    await db.rollback()
+                    logger.exception(
+                        "Cannot replay worker fact (run=%s journal_end=%s)",
+                        context.run_id,
+                        position,
+                    )
+                    failed += 1
+                    break
+                offset = position
+            if failed:
+                break
+            if start + len(rows) < len(page):
+                await checkpoint(offset)
+            await asyncio.sleep(0)
+        if not failed:
+            offset = batch.offset
+        await checkpoint(offset)
+        if failed:
+            break
     return ReplayReport(
         events_file=True,
         scanned=scanned,
         ingested=ingested,
         already_known=already_known,
+        skipped=skipped,
         malformed=malformed,
         failed=failed,
     )

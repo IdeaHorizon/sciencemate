@@ -9,7 +9,7 @@ r"""Windows 写边界启动器：用**完整性级别（Low IL）**把命令关�
 
 机制（RFC #848 §11 真机验证过）：
   * **write_boundary** = 把载荷令牌降到 Low IL（降自己令牌不需要管理员），可写根打 Low
-    强制标签（`icacls /setintegritylevel (OI)(CI)L`）让 Low-IL 可写；其余 Medium 对象
+    强制标签。逐对象读取真实标签，仅改动和最终策略不符的对象。其余 Medium 对象
     Low-IL 写不了。**不是**合成受限 SID（那要真实本地主体 = 管理员）。
   * **git_unwritable** = 可写根下的 `.git` 打 **Medium** 标签（不是 High —— 把标签升到
     比自己令牌还高需要 SeRelabelPrivilege=管理员；Medium 已经 ≥ Low，Low-IL 写不进，
@@ -31,11 +31,15 @@ import ctypes
 import hashlib
 import json
 import os
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
+from itertools import islice
 
 V = ctypes.c_void_p
 
@@ -196,49 +200,235 @@ def _make_job(k, *, memory_bytes: int, pids: int) -> V:
 _JOURNAL: str | None = None
 
 
-def _icacls_text(path: str) -> str | None:
+@contextmanager
+def _journal_stream():
+    if not _JOURNAL:
+        yield None
+        return
     try:
-        done = subprocess.run(["icacls", path], capture_output=True, timeout=15, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return (done.stdout or b"").decode("utf-8", "replace").strip() or None
+        os.makedirs(os.path.dirname(_JOURNAL) or ".", exist_ok=True)
+        stream = open(_JOURNAL, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        yield None
+        return
+    try:
+        yield stream
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
-def _journal(record: dict) -> None:
+def _journal(record: dict, stream=None) -> None:
     if not _JOURNAL:
         return
     try:
         import datetime as _dt
-        record = {"at": _dt.datetime.now(_dt.UTC).isoformat(), **record}
-        os.makedirs(os.path.dirname(_JOURNAL) or ".", exist_ok=True)
-        with open(_JOURNAL, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        record = {"at": _dt.datetime.now(_dt.UTC).isoformat(), "pid": os.getpid(),
+                  "spawn_token": os.environ.get("HARNESS_SPAWN_TOKEN", "")[:8],
+                  "run_id": os.environ.get("HARNESS_RUN_ID"), **record}
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        if stream is not None:
+            stream.write(line)
+        else:
+            with _journal_stream() as fh:
+                if fh:
+                    fh.write(line)
     except OSError:
         pass   # 账记不上不该让命令跑不成；账本自己的缺席在快照比对里看得见
 
 
-def _icacls(path: str, level: str, *, strict: bool = False) -> None:
-    """给 path 打强制完整性标签。level 'L'=Low(放行 Low-IL 写)、'M'=Medium(拒 Low-IL 写)。
-    只降/平级：给对象打不高于自己令牌的标签不需要管理员（打 High 才要 SeRelabelPrivilege）。
-    对自己拥有的对象失败不抛（探针会把真结果反映出来）—— 但**每一次都记账**：路径、改前、改后、
-    返回码、哪个 run / spawn token。"""
-    before = _icacls_text(path) if _JOURNAL else None
-    try:
-        done = subprocess.run(["icacls", path, "/setintegritylevel", f"(OI)(CI){level}"],
-                              capture_output=True, timeout=15, check=False)
-        rc, err = done.returncode, (done.stderr or b"").decode("utf-8", "replace").strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        rc, err = None, f"{type(exc).__name__}: {exc}"
-    if _JOURNAL:
-        _journal({
-            "op": "setintegritylevel", "path": path, "level": level,
-            "before": before, "after": _icacls_text(path), "returncode": rc, "stderr": err[:2000],
-            "spawn_token": (os.environ.get("HARNESS_SPAWN_TOKEN") or "")[:8],
-            "run_id": os.environ.get("HARNESS_RUN_ID") or None,
-            "pid": os.getpid(),
-        })
-    if strict and rc != 0:
-        raise OSError(f"Cannot establish {level} integrity for {path!r}: rc={rc}, {err[:500]}")
+_LABEL = 0x10  # LABEL_SECURITY_INFORMATION, never the DACL or audit policy
+_LOW, _MEDIUM = 4096, 8192
+
+
+def _label(raw: bytes) -> tuple[int, int]:
+    """Decode only the self-relative, single mandatory label returned by Windows.
+
+    An absent label has effective Medium integrity. A nonstandard policy is
+    not permission to replace the owner's additional access restrictions.
+    """
+    if len(raw) >= 20 and raw[0] == 1 and raw[3] & 0x80:
+        offset = struct.unpack_from("<I", raw, 12)[0]
+        if offset == 0 and not raw[2] & 0x10:
+            return _MEDIUM, 0
+        if offset >= 20 and offset + 28 <= len(raw) and raw[2] & 0x10:
+            count, kind, flags, size, policy, sid, level = struct.unpack_from("<H2xBBHI8sI", raw, offset + 4)
+            if (count == 1 and kind == 0x11 and size == 20 and policy == 1
+                    and sid == b"\x01\x01\0\0\0\0\0\x10" and not flags & ~0x13):
+                return level, flags
+    raise OSError("unsupported mandatory integrity descriptor")
+
+
+class _Integrity:
+    """One descriptor at a time. Inheritance applies to future children.
+
+    SetFileSecurityW deliberately does not recursively propagate a parent
+    change to existing objects. That would cross carve-outs, miss explicit
+    grants and touch every unrelated Git object each time.
+    """
+    def __init__(self, k, a):
+        self.k, self.a = k, a
+        a.GetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, V, wintypes.DWORD,
+                                       ctypes.POINTER(wintypes.DWORD)]
+        a.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, V]
+        a.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(V), ctypes.POINTER(wintypes.DWORD)]
+        k.LocalFree.argtypes = [V]
+        k.LocalFree.restype = V
+        self.descriptors = {}
+        self.seen = self.changed = 0
+        self.journal = None
+
+    def read(self, path):
+        # Each read owns its output buffer, including concurrent lookups.
+        buf = ctypes.create_string_buffer(512)
+        size = wintypes.DWORD()
+        if not self.a.GetFileSecurityW(path, _LABEL, buf, len(buf), size):
+            error = ctypes.WinError(ctypes.get_last_error())
+            raise OSError(f"Cannot read mandatory label for {path!r}: {error}") from error
+        return _label(buf[:size.value])
+
+    def read_batch(self, batch):
+        return [self.read(path) for path, _, _ in batch]
+
+    def descriptor(self, level, directory):
+        key = level, directory
+        if key not in self.descriptors:
+            sd, size = V(), wintypes.DWORD()
+            sddl = f"S:(ML;{'OICI' if directory else ''};NW;;;S-1-16-{level})"
+            if not self.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, sd, size):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                self.descriptors[key] = ctypes.string_at(sd, size.value)
+            finally:
+                self.k.LocalFree(sd)
+        return self.descriptors[key]
+
+    def enforce(self, path, directory, mode, observed=None):
+        self.seen += 1
+        level, flags = observed if observed is not None else self.read(path)
+        if mode == "ro" and level >= _MEDIUM:
+            return
+        if mode == "rw" and level == _LOW and (not directory or flags & 3 == 3):
+            return
+        if level not in (_LOW, _MEDIUM):
+            raise OSError(f"Cannot replace custom integrity level {level} on {path!r}")
+        target = _LOW if mode == "rw" else _MEDIUM
+        # Keep the name stable during an update. No reparse traversal,
+        # relabeling an alias of another file, or changing an ancestor's ACL.
+        handle = self.k.CreateFileW(path, 0x80, 3, None, 3, 0x02200000, None)
+        if handle in (None, V(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        after = None
+        error = None
+        try:
+            info = os.lstat(path)
+            if (_reparse(info) or directory != stat.S_ISDIR(info.st_mode)
+                    or (not directory and info.st_nlink != 1)):
+                raise OSError(f"Cannot relabel an alias or replaced object: {path!r}")
+            if observed is not None and self.read(path) != observed:
+                raise OSError(f"Integrity changed during inspection: {path!r}")
+            if not self.a.SetFileSecurityW(path, _LABEL, self.descriptor(target, directory)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            after = self.read(path)
+            if after != (target, 3 if directory else 0):
+                raise OSError(f"Integrity readback failed for {path!r}: {after}")
+            self.changed += 1
+        except OSError as exc:
+            error = str(exc)
+            raise
+        finally:
+            self.k.CloseHandle(handle)
+            if _JOURNAL:
+                _journal({"op": "setintegritylevel", "path": path, "level": "L" if mode == "rw" else "M",
+                          "before": f"IL={level} flags={flags}", "after": str(after) if after else None,
+                          "returncode": 1 if error else 0, "stderr": error}, self.journal)
+
+
+def _reparse(info):
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _walk_layers(rules, files):
+    """Visit each object under its final policy, including stale explicit grants.
+
+    Single-file exceptions are pinned by _hold_input. Do not reuse a
+    previous traversal: another hard link can change a file's integrity
+    without notifying the directory we would be watching.
+    """
+    modes = {os.path.normcase(os.path.abspath(path)): mode for path, mode in rules}
+    pinned = {os.path.normcase(os.path.abspath(path)) for path in files}
+    roots = {}
+    for path, _ in sorted(rules, key=lambda pair: len(str(pair[0]))):
+        path = os.path.abspath(path)
+        key = os.path.normcase(path)
+        if key not in pinned and not any(key.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+            roots[key] = path
+    visited = set()
+    pending = [(path, modes[key], os.lstat(path), os.path.basename(key) == ".git")
+               for key, path in roots.items()]
+    while pending:
+        path, mode, info, git = pending.pop()
+        key = os.path.normcase(path)
+        if _reparse(info):
+            raise OSError(f"Cannot verify integrity through a reparse point: {path!r}")
+        directory = stat.S_ISDIR(info.st_mode)
+        if key in modes:
+            visited.add(key)
+        if git:
+            mode = "ro"
+        yield path, directory, mode
+        if not directory:
+            continue
+        with os.scandir(path) as entries:
+            for entry in entries:
+                child_key = os.path.normcase(entry.path)
+                if child_key in pinned:
+                    continue
+                under_git = git or entry.name.casefold() == ".git"
+                child_mode = "ro" if under_git else modes.get(child_key, mode)
+                child = entry.stat(follow_symlinks=False)
+                if _reparse(child):
+                    # A platform home links its LocalAppData to a separate
+                    # explicitly granted cache root. Never walk through it.
+                    if (child_mode == "rw" and child.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+                            and modes.get(os.path.normcase(os.path.realpath(entry.path, strict=True))) == "rw"):
+                        continue
+                    raise OSError(f"Cannot verify integrity through a reparse point: {entry.path!r}")
+                if stat.S_ISDIR(child.st_mode):
+                    pending.append((entry.path, child_mode, child, under_git))
+                else:
+                    yield entry.path, False, child_mode
+                    if child_key in modes:
+                        visited.add(child_key)
+    missing = set(modes) - pinned - visited
+    if missing:
+        raise OSError(f"Cannot verify required integrity roots: {sorted(missing)}")
+
+
+def _apply_layers(access, rules, files):
+    """Read labels concurrently on large trees. All writes stay serialized.
+
+    Bound both lookahead and the number of outstanding native calls. A queued
+    check can never outlive preflight or run alongside the payload.
+    """
+    entries = _walk_layers(rules, files)
+    batch = list(islice(entries, 1024))
+    if len(batch) < 128:
+        for item in batch:
+            access.enforce(*item)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as readers:
+        while batch:
+            chunks = [batch[i:i + 64] for i in range(0, len(batch), 64)]
+            for chunk, labels in zip(chunks, readers.map(access.read_batch, chunks)):
+                for item, label in zip(chunk, labels):
+                    access.enforce(*item, observed=label)
+            batch = list(islice(entries, 1024))
 
 
 def _msys_quote(arg: str) -> str:
@@ -315,10 +505,13 @@ def _spawn_low_and_wait(k, a, argv: list[str], job: V, *, timeout_ms: int = INFI
         error = ctypes.get_last_error()
         k.TerminateProcess(pi.hProcess, 1)
         raise OSError(error, "AssignProcessToJobObject")
-    k.ResumeThread(pi.hThread)
+    if k.ResumeThread(pi.hThread) == -1:
+        raise OSError(ctypes.get_last_error(), "ResumeThread")
+    _journal({"op": "payload_started", "payload_pid": pi.dwProcessId})
     k.WaitForSingleObject(pi.hProcess, timeout_ms)
     code = wintypes.DWORD()
     k.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+    _journal({"op": "payload_exited", "payload_pid": pi.dwProcessId, "returncode": code.value})
     return int(code.value)
 
 
@@ -376,7 +569,11 @@ def run(spec: dict, argv: list[str]) -> int:
     global _JOURNAL
     _JOURNAL = str(spec.get("journal") or "") or None
     k, a = _win32()
+    start = time.monotonic()
+    _journal({"op": "integrity_wait"})
     with _permission_labels(k, a), ExitStack() as inputs:
+        acquired = time.monotonic()
+        _journal({"op": "integrity_acquired", "wait_seconds": acquired - start})
         ordered = spec.get("layers")
         if ordered is None:  # already-created legacy launch specifications
             ordered = ([(root, "rw") for root in spec.get("writable", [])]
@@ -388,9 +585,16 @@ def run(spec: dict, argv: list[str]) -> int:
         files.update(str(p) for p, mode in rules if mode == "ro" and not os.path.isdir(p))
         for path in sorted(files):
             _hold_input(k, inputs, path)
-        for root, mode in rules:
-            if str(root) not in files:
-                _icacls(str(root), "L" if mode == "rw" else "M", strict=True)
+        access = _Integrity(k, a)
+        access.journal = inputs.enter_context(_journal_stream())
+        try:
+            _apply_layers(access, rules, files)
+        except OSError as exc:
+            raise OSError(f"integrity preflight failed before payload start: {exc}") from exc
+        finally:
+            _journal({"op": "integrity_preflight",
+                      "wait_seconds": acquired - start, "check_seconds": time.monotonic() - acquired,
+                      "checked": access.seen, "changed": access.changed}, access.journal)
         job = _make_job(k, memory_bytes=int(spec.get("memory_bytes") or 0),
                         pids=int(spec.get("pids") or 0))
         try:
@@ -465,13 +669,17 @@ def probe() -> dict:
         source = os.path.join(allowed, "existing input.json")
         with open(source, "wb") as original:
             original.write(b"original")
-        _icacls(allowed, "L")
-        _icacls(carve, "M")
-        _icacls(gitdir, "M")
+        # Exercise the production walker, including a prior explicit write
+        # grant *below* the new read-only boundary.
+        nested = os.path.join(carve, "previous-output")
+        os.mkdir(nested)
+        access = _Integrity(k, a)
+        _apply_layers(access, [(nested, "rw")], set())
+        _apply_layers(access, [(allowed, "rw"), (carve, "ro"), (gitdir, "ro")], set())
         job = _make_job(k, memory_bytes=0, pids=0)
         af, df, gf = (os.path.join(allowed, "a"), os.path.join(denied, "b"),
                       os.path.join(gitdir, "HACK"))
-        cf = os.path.join(carve, "c")
+        cf = os.path.join(nested, "c")
         # 不给路径加引号：tempfile 的 tmp 路径没有空格，而 list2cmdline 会把内层引号转成
         # `\"`（CommandLineToArgvW 规则），cmd.exe 不认那种转义、重定向目标会变成带反斜杠
         # 的坏路径。真实载荷是 `bash -c`（bash 认这套转义），不受影响；只有本探针用 cmd。
@@ -531,7 +739,7 @@ def _probe_payload_home(k, a, base: str) -> bool:
     local = os.path.join(home, "AppData", "Local")
     os.makedirs(os.path.join(home, "AppData", "Roaming"))
     os.makedirs(local)
-    _icacls(home, "L")
+    _apply_layers(_Integrity(k, a), [(home, "rw")], set())
     saved = os.environ.get("USERPROFILE")
     os.environ["USERPROFILE"] = home          # lpEnvironment=NULL：子进程继承本进程的环境
     try:

@@ -10,7 +10,7 @@
 噪音最小，也和 darwin 的 network 探针（同样走 ``-c`` 载荷）一个路子。
 
 变异判据（在 Windows 上真跑）：把 ``_win32_exec._low_il_primary_token`` 的 SetTokenInformation
-去掉（不降 IL），写边界那条红；把 ``run()`` 里 ``.git`` 的 ``_icacls(..., "M")`` 改成 ``"L"``，
+去掉（不降 IL），写边界那条红；把 Git 目录及其所有子项放行，
 git 那条红；把 ``_make_job`` 的 ``KILL_ON_JOB_CLOSE`` 去掉，后台子进程那条红。
 """
 

@@ -184,7 +184,7 @@ BY_TABLE: dict[str, dict[str, str]] = {
         "prompt_tokens": PROJECTION, "completion_tokens": PROJECTION,
         "total_tokens": PROJECTION, "cost": PROJECTION, "cost_currency": PROJECTION,
         "usage_coverage": PROJECTION,
-        "summary": PAST, "delivery_block": PAST,
+        "summary": PAST, "delivery_block": PAST, "replay_cursor": PROJECTION,
         "started_at": PAST, "ended_at": PAST,
     },
     "run_attempts": {

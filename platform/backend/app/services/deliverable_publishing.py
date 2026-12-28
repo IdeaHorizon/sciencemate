@@ -517,6 +517,14 @@ async def deliver_completed_run(
 
     if str(session.project_id) != str(project.id):
         return None
+    snapshot = getattr(session, "platform_context_snapshot", None) or {}
+    if snapshot.get("automaticWorkspace"):
+        from app.models.execution import Run
+
+        run = await db.get(Run, run_id)
+        origin = ((run.summary or {}).get("researchWorkspace") or {}).get("id") if run else None
+        if not origin or origin != (snapshot.get("researchWorkspace") or {}).get("id"):
+            return None
     target = await run_in_repository_thread(
         _delivery_workspace, repo, str(project.id), str(session.session_id),
         session.git_worktree_path,

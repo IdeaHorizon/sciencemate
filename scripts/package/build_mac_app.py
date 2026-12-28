@@ -378,7 +378,14 @@ def place_the_tex_toolchain(app: Path) -> None:
          "（PDF 引擎与参考文献）")
     resources = app / "Contents" / "Resources"
     tex_toolchain.place("macos", "tectonic", resources / "tectonic" / "bin" / "tectonic", download)
-    tex_toolchain.place("macos", "biber", resources / "biber" / "bin" / "biber", download)
+    biber = resources / "biber" / "bin" / "biber"
+    tex_toolchain.place("macos", "biber", biber, download)
+    # The universal Biber launcher calls the host's lipo on first use. The
+    # package targets arm64, so select its slice here on the build machine.
+    # Neither the end user nor a restricted TeX process should need Xcode.
+    arm = biber.with_name("biber-arm64")
+    run(["lipo", str(biber), "-thin", "arm64", "-output", str(arm)])
+    arm.replace(biber)
 
 
 def install_the_runtime(app: Path, wheel: Path) -> Path:

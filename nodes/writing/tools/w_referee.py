@@ -15,7 +15,7 @@ from shared.tools.run_node import _run_node_tool
 
 from .w_bib import review_cited_bibliography
 from .w_brief import load_brief, load_outline
-from .w_common import figure_text_sample, graphics_files, manuscript_dir, paper_dir, read_json, worktree_root, write_json, ensure_directory
+from .w_common import figure_text_sample, graphics_files, manuscript_dir, paper_dir, render_dir, read_json, worktree_root, write_json, ensure_directory
 from .w_deliver import (file_sha, manuscript_content, render_freshness,
                         read_native_critique, review_binding_errors, review_consistency, reviewer_source_audit,
                         read_report_observation, reader_package)
@@ -404,7 +404,7 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
         "response_path": response_path, "paths": paths, "target_ids": target_ids,
         "scope": scope, "fresh_review": fresh_review, "source_only": source_only, "mode": mode}
     brief = _optional_metadata(state, load_brief)
-    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     render_observation = render
     source_only = source_only or mode == "source" or (mode == "auto" and bool(render_freshness(state, render)))
     if source_only:
@@ -470,7 +470,7 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
                             for entry in source_snapshots if entry["path"].lower().endswith(".tex")]
             render = {**render, "table_threshold_questions": range_count_questions(verified_tex)}
             pdf_bytes = Path(render["pdf_path"]).read_bytes()
-            page_bytes = (paper_dir(state) / "pages.txt").read_bytes()
+            page_bytes = (render_dir(state) / "pages.txt").read_bytes()
             if (hashlib.sha256(pdf_bytes).hexdigest() != pdf_hash
                     or "sha256:" + hashlib.sha256(page_bytes).hexdigest() != render.get("pages_sha256")):
                 raise ValueError("Rendered bytes changed before the review snapshot; render again")
@@ -538,6 +538,7 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
                 "source_revision": render["source_revision"], "source_manifest": render["source_manifest"],
                 "brief": brief, "outline": outline_meta, "mechanical_checks": render.get("hard_lines"),
                 "bibliography_verification": bibliography.get("entries", []),
+                "cited_duplicate_works": bibliography.get("cited_duplicate_works", []),
                 "figure_crosswalk": _figure_crosswalk(state, render=render),
                 "visual_review": "unverified", "review_focus": focus, "snapshot_for_run_id": state.run_id,
                 "review_round": rounds, "review_tool_call_id": call_id,

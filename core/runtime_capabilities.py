@@ -4,8 +4,9 @@
 但它不能给自己授权。工具声明 ``required_runtime_capability`` 之后，能力不在场时
 那个工具**压根不出现在工具面上** —— 不是出现了、被调用了、然后失败。
 
-两个来源，同一个概念：
+运行时能力来源如下
 
+  ``research_evidence``          平台仅对本轮授权的来源
   ``writing_fixture_delivery``   测试运行时档位（HARNESS_RUNTIME_PROFILE=test）
   ``model_role:<role>``          平台给这个角色指派了可用后端（见 core.model_roles）
 
@@ -28,6 +29,7 @@ RUNTIME_CAPABILITIES_ENV = "HARNESS_TEST_CAPABILITIES"
 TEST_RUNTIME_PROFILE = "test"
 
 WRITING_FIXTURE_DELIVERY_CAPABILITY = "writing_fixture_delivery"
+RESEARCH_EVIDENCE_CAPABILITY = "research_evidence"
 EXTERNAL_RETRIEVAL_CAPABILITY = "external_retrieval"
 EXTERNAL_DOWNLOAD_CAPABILITY = "external_download"
 
@@ -64,6 +66,8 @@ def apply_env_runtime_capabilities(state: object) -> None:
 
 
 def has_runtime_capability(state: object, capability: str | None) -> bool:
+    if capability == RESEARCH_EVIDENCE_CAPABILITY:
+        return bool(getattr(state, "_turn_research_sources", ()))
     if not capability:
         return True
     if capability == EXTERNAL_RETRIEVAL_CAPABILITY:
@@ -88,6 +92,8 @@ def has_runtime_capability(state: object, capability: str | None) -> bool:
 
 def capability_absence_reason(capability: str) -> str:
     """能力不在场时，对**能解决它的那个人**说人话。"""
+    if capability == RESEARCH_EVIDENCE_CAPABILITY:
+        return "本轮没有获准查阅的其他研究文件。"
     if capability == EXTERNAL_RETRIEVAL_CAPABILITY:
         return (
             "当前任务约束禁止外部文献/网络检索（external_retrieval=false）。"

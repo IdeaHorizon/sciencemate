@@ -184,7 +184,7 @@ def test_writing_has_scoped_figure_science_and_review_dispatch(writing):
     assert "consult_scientific_evidence" in names, "需要复算已有结果时委派 Analysis"
     assert "referee_review" in names, "作者仍可请求独立审读"
     assert names.isdisjoint({"run_bash", "run_node", "execute_python"})
-    assert set(writing.callable_nodes) == {"postprocess", "analysis", "_reviewer"}
+    assert set(writing.callable_nodes) == {"postprocess", "analysis", "_reviewer", "editor"}
 
 
 def test_writing_prompt_teaches_the_new_path(writing):

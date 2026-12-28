@@ -10,7 +10,7 @@ from core.agent_loop import LoopResult, run_loop as author_loop, _persist_messag
 from core.conversation_store import render_context_change, write_snapshot, UnconfirmedToolOutcome
 from core.llm import LLMMessage, framework_notice, is_framework_notice
 from core.turn_budget import resolve_cap
-from nodes.writing import project_replan, work_owner
+from nodes.writing import project_replan, publication, work_owner
 
 
 def _path(state):
@@ -150,7 +150,7 @@ def _signed_current_pair(state, action=None):
     """Match an actual independent opinion to this author's current compiled paper."""
     from core.artifact_provenance import true_producer
     from core.review_revision import _record
-    from nodes.writing.tools.w_common import paper_dir
+    from nodes.writing.tools.w_common import render_dir
     from nodes.writing.tools.w_deliver import read_report_observation, render_freshness
     opinion = _followup_opinion(state, action)
     if not opinion:
@@ -160,7 +160,7 @@ def _signed_current_pair(state, action=None):
     meta = draft.get("metadata") or {}
     if true_producer(draft) != ("writing", state.run_id) or meta.get("quality_status") == "review_snapshot":
         return False
-    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     pdf = opinion.get("reviewed_pdf_sha256")
     if (not isinstance(pdf, str) or not pdf or not meta.get("source_revision") or meta["source_revision"] != render.get("source_revision")
             or any(str(v or "").removeprefix("sha256:") != pdf.removeprefix("sha256:")
@@ -401,13 +401,13 @@ async def _render_requested_pdf(state, work):
     if not state.hook_state.get("_node_work_owner", {}).get("requested_pdf"):
         return
     from core.tool_registry import execute
-    from nodes.writing.tools.w_common import paper_dir
+    from nodes.writing.tools.w_common import render_dir
     from nodes.writing.tools.w_deliver import read_report_observation, render_freshness
     from nodes.writing.tools.w_project import review_source_manifest
     from nodes.writing.tools.w_structure import structure_observation
 
     try:
-        render = read_report_observation(paper_dir(state) / "render_report.json")
+        render = read_report_observation(render_dir(state) / "render_report.json")
         if not render_freshness(state, render):
             return
         structure = structure_observation(state)
@@ -433,13 +433,13 @@ async def _render_requested_pdf(state, work):
 
 async def _retain_peer_candidate(state, work, reason):
     """Publish the actual paired draft at author handoff before a slow independent read."""
-    from nodes.writing.tools.w_common import paper_dir
+    from nodes.writing.tools.w_common import render_dir
     from nodes.writing.tools.w_deliver import (
         _submit_manuscript, read_report_observation, registered_render, render_freshness,
     )
     try:
         await _render_requested_pdf(state, work)
-        report = read_report_observation(paper_dir(state) / "render_report.json")
+        report = read_report_observation(render_dir(state) / "render_report.json")
         if render_freshness(state, report):
             return {"status": "unavailable", "error": report.get("error") or "No current paired PDF"}
         previous = registered_render(state, report)
@@ -670,6 +670,16 @@ async def _segment(harness, state, messages, llm, work):
         yield_flags["render_manuscript"] = "timed_review_handoff"
     yield_flags["run_node"] = "project_decision_needed"
     yield_flags["consult_scientific_evidence"] = "project_decision_needed"
+    if not recovered and not terminal and saved_segment != identity and not unresolved_tool_calls(messages):
+        from yaml import YAMLError
+        from .article_edit import offer
+        try:
+            offer(state, messages, stage, window=actual.max_context_tokens)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, YAMLError) as exc:
+            # An unreadable draft or unavailable brief must never hide the files
+            # or prevent a repair through the normal source tools.
+            state.append_transcript("writing_editorial_context_unavailable", stage=stage,
+                                    reason=type(exc).__name__)
     result = (LoopResult(**receipt["result"], messages=messages) if recovered else terminal or
               await author_loop(actual, state, messages, llm, start_turn=work["used_turns"],
                 yield_after_tools=tuple(yield_flags),
@@ -821,7 +831,8 @@ async def run_loop(harness, state, messages, llm):
         # A new scientific assignment may arrive after a deadline interrupted
         # layout or export. That old presentation phase cannot own new science.
         handback = work_owner.scientific_handback(state, delta)
-        late_stage = work["stage"] in {"layout_revision", "final_visual", "final_observation", "export"}
+        late_stage = work["stage"] in {"layout_revision", "final_visual", "final_observation", "export",
+                                       "publication_revision", "publication_handoff"}
         new_handback = bool(handback and ((late_stage and handback != work.get("accepted_scientific_handback"))
                                          or _interrupted_argument_review(state, work)))
         interrupted_handoff = new_handback and _handback_can_start(state, messages)
@@ -879,9 +890,9 @@ async def run_loop(harness, state, messages, llm):
             observation = {"subject": opinion["review_subject"], "prior_critique_id": opinion["critique_artifact_id"],
                            "prior_critique_version": opinion["critique_version"], "new_review_started": False}
             from .scientific_responses import current_observations
-            from .tools.w_common import paper_dir
+            from .tools.w_common import render_dir
             from .tools.w_deliver import read_report_observation
-            unchanged = read_report_observation(paper_dir(state) / "render_report.json")
+            unchanged = read_report_observation(render_dir(state) / "render_report.json")
             if coverage := current_observations(state, unchanged.get("source_manifest") or {}):
                 observation["scientific_assignment_responses"] = coverage
             state.append_transcript("author_returned_unchanged_reviewed_manuscript", **observation)
@@ -977,9 +988,9 @@ async def run_loop(harness, state, messages, llm):
             draft = await _retain_peer_candidate(state, work,
                 "First compiled manuscript, before scientific revision and final-page inspection.")
             if requested_pdf and draft.get("status") == "unavailable":
-                from .tools.w_common import paper_dir
+                from .tools.w_common import render_dir
                 from .tools.w_deliver import read_report_observation
-                report = read_report_observation(paper_dir(state) / "render_report.json")
+                report = read_report_observation(render_dir(state) / "render_report.json")
                 if report.get("latex_errors") and not report.get("failure_kind"):
                     from nodes.writing.tools.w_reading_copy import preview_before_figure_wait
                     preview = await preview_before_figure_wait(state, require_figure_marker=True)
@@ -1059,12 +1070,52 @@ async def run_loop(harness, state, messages, llm):
         _save(state, work)
     cycle = work.get("followup_index", 0)
     if work["stage"] == "final_visual" and work.get("previsual_science_cycle") != cycle:
+        from nodes.writing import editorial
+
+        async def retain(reason):
+            if requested_pdf or (work.get("first_render_delivery") or {}).get("delivery_format") == "pdf":
+                return await _retain_peer_candidate(state, work, reason)
+            from nodes.writing.tools.w_deliver import _submit_manuscript
+            return await _submit_manuscript(state, source_only=True, reason=reason)
+
+        edit = await editorial.handoff(state, work, owner, llm, retain=retain, observe=_visual)
+        if edit.get("status") == "pause":
+            from core.node_continuation import pause_parent
+            return pause_parent(harness, state, messages, llm, edit, turn=work["used_turns"])
+        work["editorial"] = edit
+        if edit.get("child_run_id"):
+            from shared.lib.external_content import frame_payload
+            notice = framework_notice(
+                "Writing's independent edit decision: " + edit["outcome"] +
+                ". Use the current files for subsequent work. Preserve effective edits. "
+                "Check these editorial questions against original evidence. They are not referee findings.\n"
+                + json.dumps(frame_payload({"questions": edit.get("questions", [])},
+                             via="resources", source="editor"), ensure_ascii=False))
+            notice.context_slot = f"writing-editor:{cycle}"
+            if not any(m.context_slot == notice.context_slot for m in messages):
+                messages.append(notice)
+                _persist_messages_checkpoint(state, messages, turn=work["used_turns"])
+        publication.record_proof(state, work, stage="selected")
+        work["stage"] = ("publication_revision" if publication.author_pass(state, work)
+                         else "publication_handoff")
+        _save(state, work)
+    if work["stage"] == "publication_revision":
+        _notice(state, messages, work, "publication_revision", publication.guidance(work))
+        result = await _segment(harness, state, messages, llm, work)
+        if work["stage"] == "awaiting_project_decision":
+            return result
+        if result is not None and result.status in {"paused", "cancelled"}:
+            return result
+        if result is not None and result.terminal_kind == "failure":
+            return await _stop_failed_owner(state, work, result)
+        work["stage"] = "publication_handoff"
+        _save(state, work)
+    if work["stage"] == "publication_handoff":
         if requested_pdf:
             candidate = await _retain_peer_candidate(state, work, "Author revision handed to independent review.")
             work["peer_candidate"] = {k: candidate[k] for k in
                 ("status", "artifact", "pdf_path", "source_bundle_path", "error") if k in candidate}
-        else:
-            await _render_requested_pdf(state, work)
+        publication.record_proof(state, work, stage="submitted_to_review")
         work.update(stage="final_argument", after_final_science="final_visual", previsual_science_cycle=cycle)
         _save(state, work)
     if work["stage"] in _SCIENCE_STAGES:
@@ -1084,9 +1135,9 @@ async def run_loop(harness, state, messages, llm):
             work.pop("queued_scientific_handback")
             _save(state, work)
             return await run_loop(harness, state, messages, llm)
-        from nodes.writing.tools.w_common import paper_dir
+        from nodes.writing.tools.w_common import render_dir
         from nodes.writing.tools.w_deliver import read_report_observation, render_freshness
-        render = read_report_observation(paper_dir(state) / "render_report.json")
+        render = read_report_observation(render_dir(state) / "render_report.json")
         arithmetic = render.get("printed_arithmetic") or {}
         numerical = [*arithmetic.get("findings", []), *arithmetic.get("order_findings", []), *arithmetic.get("order_questions", [])]
         denominators = (render.get("printed_arithmetic") or {}).get("denominator_questions") or []
@@ -1152,6 +1203,7 @@ async def run_loop(harness, state, messages, llm):
                                    "affected location, including embedded artwork, or explain why it is inapplicable.")
         _notice(state, messages, work, "final_visual", "Actual final-document observation (pixels only where the receipt says they were observed):\n"
             + json.dumps(_layout_observations(work["final_visual"]), ensure_ascii=False) + render_notes
+            + publication.guidance(work, layout=True)
             + "\nCorrect concrete supported layout/figure/legibility problems in the same project where appropriate. "
               "Do not change scientific data or assertions merely to satisfy a visual opinion. Unseen pages, unavailable service and real remaining issues stay disclosed. "
               "Export usable actual files. submit_manuscript(finish_author_segment=true) hands the completed layout work back "
@@ -1186,6 +1238,7 @@ async def run_loop(harness, state, messages, llm):
                 if pending is not None:
                     return pending
         work["final_visual_after_layout"] = await _last_visual(state, work)
+        publication.record_proof(state, work, stage="final", visual=work["final_visual_after_layout"])
         work["stage"] = "export"
         _save(state, work)
     if work["stage"] == "export":

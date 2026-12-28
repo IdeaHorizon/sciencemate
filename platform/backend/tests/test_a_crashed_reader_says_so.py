@@ -61,6 +61,27 @@ async def test_an_exception_in_the_sink_is_logged_without_destroying_control(cap
     assert errors and "ingest blew up" in (errors[0].exc_text or "")
 
 
+async def test_late_transcript_never_reaches_another_requests_writer():
+    records = [
+        {"type": "transcript", "request_id": "old", "event": {"event": "run_end"}},
+        {"type": "transcript", "request_id": "current", "event": {"event": "tool_call"}},
+        {"type": "result", "request_id": "current", "data": {"status": "completed"}},
+    ]
+    session = _session(_Channel([json.dumps(row).encode() + b"\n" for row in records]))
+    seen = []
+
+    async def observe(event):
+        if event.get("type") == "transcript":
+            seen.append(event)
+
+    try:
+        async with session._awaiting("current", observe, observe, conversation=True) as queue:
+            await session._await_terminal(queue, terminal_types={"result"}, timeout_seconds=2)
+        assert seen == [records[1]]
+    finally:
+        await session._cancel(session._reader)
+
+
 async def test_a_clean_eof_does_not_cry_wolf(caplog):
     session = _session(_Channel([b""]))
 

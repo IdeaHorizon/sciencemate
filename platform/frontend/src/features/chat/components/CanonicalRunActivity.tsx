@@ -42,7 +42,7 @@ import {
 } from "@/features/execution/lib/run-activity-timeline";
 import { parseRunLineage } from "@/features/execution/lib/research-map";
 import { shouldShowFailureDrawer, unrecoveredFailedTools } from "@/features/execution/lib/failure-surface";
-import { actionCount, childProgressMeta, childQuickFiles, summarizeChildStep } from "@/features/execution/lib/child-step-summary";
+import { actionCount, childQuickFiles, summarizeChildStep } from "@/features/execution/lib/child-step-summary";
 import { GitDiffViewer, type GitDiffStat } from "@/shared/ui";
 import { RichText } from "./RichText";
 import { activityWindow, canonicalRunAttention, canonicalRunPause, showRunProgress, timelineDraft } from "../lib/canonical-run-activity";
@@ -61,11 +61,15 @@ const NODE_STATUS_LABELS: Record<RunActivityStep["status"], Phrase> = {
 
 // 被框架驳回的调用（参数不对、时机不对……）没有执行，助手下一步会自己改 ——
 // 叫它「未执行」，与失败卡标题「{动作}：未执行」同一个说法。
-function toolStatusLabel(tool: RunActivityTool): Phrase {
+function toolStatusLabel(tool: RunActivityTool): Phrase | undefined {
+  if (tool.resultStatus === "pause") return { zh: "已请求确认", en: "Confirmation requested" };
+  if (tool.resultStatus === "timeout") return { zh: "已超时", en: "Timed out" };
+  if (tool.resultStatus === "unknown") return { zh: "结果未确认", en: "Outcome unconfirmed" };
+  if (tool.resultStatus === "cancelled") return { zh: "已取消", en: "Cancelled" };
   if (tool.status === "failed") {
     return tool.declined ? { zh: "未执行", en: "Not run" } : { zh: "失败", en: "Failed" };
   }
-  if (tool.status === "completed") return { zh: "已完成", en: "Completed" };
+  if (tool.status === "completed") return undefined;
   if (tool.status === "interrupted") return { zh: "已中断", en: "Interrupted" };
   if (tool.status === "retrying") return { zh: "正在重试", en: "Retrying" };
   return { zh: "运行中", en: "Running" };
@@ -79,6 +83,8 @@ function stepDisplayTitle(title: string | undefined, lang: Language) {
 function ToolRecord({ tool, trace }: { tool: RunActivityTool; trace: boolean }) {
   const t = useT();
   const { settings } = useInterfaceSettings();
+  const label = toolStatusLabel(tool);
+  const outcome = tool.receipt?.issue?.title ?? (label ? t(label) : tool.receipt?.workspace?.title);
   const shouldOpen = tool.status === "running" || tool.status === "retrying"
     || (tool.status === "completed" && !settings.auto_collapse_completed_tools);
   const [open, setOpen] = useState(shouldOpen);
@@ -93,12 +99,15 @@ function ToolRecord({ tool, trace }: { tool: RunActivityTool; trace: boolean }) 
         <span className="chat-run-tool-heading">
           <strong>{tool.title}</strong>
           {trace && tool.technicalName && <code>{tool.technicalName}</code>}
-          {tool.status !== "completed" && <em>{t(toolStatusLabel(tool))}</em>}
+          {outcome && <em>{outcome}</em>}
         </span>
         <ChevronRight className="chat-run-tool-chevron" size={11} />
       </summary>
       <div className="chat-run-tool-body">
         {tool.input && <p><b>{t({ zh: "输入", en: "Input" })}</b><span>{tool.input}</span></p>}
+        {tool.receipt?.boundary && (
+          <p><b>{t({ zh: "权限", en: "Access" })}</b><span>{tool.receipt.boundary}</span></p>
+        )}
         {tool.code && (
           <div className="chat-run-tool-code">
             <b>{t({ zh: "代码", en: "Code" })}</b>
@@ -126,6 +135,79 @@ function ToolRecord({ tool, trace }: { tool: RunActivityTool; trace: boolean }) 
             {tool.notices.map((notice) => <span key={notice}>{notice}</span>)}
           </div>
         )}
+      </div>
+    </details>
+  );
+}
+
+function RetrievalRequest({ text }: { text: string }) {
+  const t = useT();
+  const [feedback, setFeedback] = useState<"copied" | "manual">();
+  return (
+    <div className="chat-run-retrieval">
+      <button type="button" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setFeedback("copied");
+        } catch {
+          setFeedback("manual");
+        }
+      }}>
+        {t({ zh: "复制取回请求", en: "Copy retrieval request" })}
+      </button>
+      <small role="status">
+        {feedback === "copied"
+          ? t({ zh: "已复制，发给助手可请求另存。", en: "Copied. Send it to the assistant to request a separate copy." })
+          : feedback === "manual"
+            ? t({ zh: "请手动复制下方请求。", en: "Copy the request below manually." })
+            : t({ zh: "发给助手，请求另存此版本。", en: "Ask the assistant to save this version separately." })}
+      </small>
+      {feedback === "manual" && <p>{text}</p>}
+    </div>
+  );
+}
+
+/** A later successful command cannot publish a previous candidate. Keep the
+ * original receipts available even in summary mode and after the run ends. */
+function ExecutionReceipts({ steps }: { steps: RunActivityStep[] }) {
+  const t = useT();
+  const records = steps.flatMap((step) => step.tools)
+    .filter(({ receipt }) => receipt?.issue || (receipt?.workspace && receipt.workspace.status !== "not_requested"))
+    .sort((a, b) => a.sequence - b.sequence);
+  if (!records.length) return null;
+  const unpublished = records.filter((tool) => tool.receipt?.workspace?.unpublished).length;
+  const first = records[0].receipt;
+  const summary = records.length === 1
+    ? first?.issue?.title ?? first?.workspace?.title
+    : unpublished
+      ? t({ zh: "{count} 次未发布", en: "{count} unpublished batches" }, { count: unpublished })
+      : t({ zh: "{count} 条记录", en: "{count} records" }, { count: records.length });
+  return (
+    <details className="chat-run-failure-history chat-run-receipts">
+      <summary>
+        <span>{t({ zh: "执行与保存记录", en: "Execution and file history" })}<small>{summary}</small></span>
+        <ChevronRight className="chat-run-tool-chevron" size={11} />
+      </summary>
+      <div>
+        {records.map(({ id, receipt }) => {
+          const workspace = receipt?.workspace;
+          const issue = receipt?.issue;
+          return (
+            <article key={id}>
+              <strong>{issue?.title ?? workspace?.title}</strong>
+              {issue && <p>{issue.recovery}</p>}
+              {receipt?.boundary && <p>{receipt.boundary}</p>}
+              {workspace && issue && !workspace.unpublished && <p>{workspace.title}</p>}
+              {workspace?.files.map(({ label, paths }) => (
+                <p key={label}>{label} · <code>{paths.join("\n")}</code></p>
+              ))}
+              {workspace?.revision && (
+                <p>{t({ zh: "工作副本版本", en: "Workspace revision" })} · <code>{workspace.revision}</code></p>
+              )}
+              {workspace?.retrieval && <RetrievalRequest text={workspace.retrieval} />}
+            </article>
+          );
+        })}
       </div>
     </details>
   );
@@ -250,7 +332,9 @@ function RanCommands({ tools, trace }: { tools: RunActivityTool[]; trace: boolea
     >
       <summary>
         <span>
-          {allPrep
+          {tools.some((tool) => tool.status !== "completed" || (tool.resultStatus && tool.resultStatus !== "success"))
+            ? t({ zh: "{count} 项操作记录", en: "{count} recorded actions" }, { count: tools.length })
+            : allPrep
             ? t({ zh: "查阅了 {count} 项工作区材料", en: "Reviewed {count} workspace items" }, { count: tools.length })
             : t({ zh: "已完成 {count} 项内部操作", en: "Completed {count} internal actions" }, { count: tools.length })}
         </span>
@@ -500,13 +584,7 @@ function FailedToolHistory({
   );
 }
 
-/**
- * 子节点进展与结论卡：
- * - 运行中：直接呈现子节点最新的人话意图（narration）、当前活跃动作脉冲、步数/操作进度
- *   与最近 2–3 条里程碑，告别黑盒般的「正在分析工具结果」。
- * - 结束后：优先呈现子节点得出的结论与关键产出文件（过滤内部记账 JSON），并支持原地展开
- *   查看完整执行过程，或一键跳转右侧「执行过程」面板对照流程图。
- */
+// Keep child prose attached to its dispatch, inside the activity drawer.
 function NodeStatusCard({
   step,
   nodeType,
@@ -539,9 +617,7 @@ function NodeStatusCard({
     [step, expanded, narration, workspaceChanges],
   );
 
-  const canExpand = Boolean(
-    step && (summary.narrationCount > 0 || summary.actionCount > 0 || summary.changedFileCount > 0),
-  );
+  const canExpand = summary.hasDetails;
   const openThisRun = step && onOpen ? () => onOpen({ nodeType: type, stepId: step.id }) : undefined;
 
   const metaParts: string[] = [
@@ -549,7 +625,7 @@ function NodeStatusCard({
   ];
   if (step?.deliveryOutcomeLabel) metaParts.push(step.deliveryOutcomeLabel);
   if (step?.resumed) metaParts.push(t({ zh: "续跑", en: "Resumed" }));
-  metaParts.push(...childProgressMeta(summary, lang));
+  if (summary.actionCount) metaParts.push(actionCount(summary.actionCount, lang));
   if (summary.changedFileCount > 0 && (status === "completed" || expanded)) {
     metaParts.push(
       t(
@@ -601,21 +677,10 @@ function NodeStatusCard({
           </span>
         )}
         {step.issue && <span className="chat-run-node-issue">{step.issue}</span>}
-        {status === "running" && summary.liveAction && (
-          <span className="chat-run-node-live-action" aria-live="polite">
-            <Loader2 className="spin" size={11} aria-hidden />
-            <span>{summary.liveAction}</span>
-          </span>
-        )}
       </span>
     </>
   );
 
-  // Show a compact 2-item milestone trail while running (prior context -> latest) so
-  // the user sees real forward progress inside the child node without expanding.
-  const liveTrail = status === "running" && !expanded && summary.recentMilestones.length > 1
-    ? summary.recentMilestones.slice(-3, -1)
-    : [];
   const quickFiles = !expanded && status === "completed" && !hasUnmetDelivery
     ? childQuickFiles(summary.meaningfulFiles, isOpenableChange)
     : [];
@@ -661,17 +726,6 @@ function NodeStatusCard({
           </button>
         )}
       </div>
-
-      {liveTrail.length > 0 && (
-        <ul className="chat-run-node-trail" aria-label={t({ zh: "近期进展", en: "Recent progress" })}>
-          {liveTrail.map((milestone) => (
-            <li key={milestone.id}>
-              {milestone.turn > 0 && <em>#{milestone.turn}</em>}
-              <span>{milestone.snippet}</span>
-            </li>
-          ))}
-        </ul>
-      )}
 
       {quickFiles.length > 0 && (
         <div className="chat-run-node-files">
@@ -1032,6 +1086,7 @@ export function CanonicalRunActivity({
           {draft}
         </p>
       )}
+      {isTailWindow && activity && <ExecutionReceipts steps={activity.steps} />}
       {isTailWindow && activity?.artifacts.map((artifact) => {
         // 成果类型用同一张中英对照表（catalog/lib/kind-label）；表里没有的照原样显示。
         const kindLabel = artifact.mediaType ? ARTIFACT_KIND_LABEL[artifact.mediaType] : undefined;

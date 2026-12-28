@@ -234,10 +234,20 @@ class CommandSpec:
     gpu_minors: tuple[int, ...] = ()
     # Host-selected ordinary files outside this read-only observation's scope.
     withheld_files: tuple[Path, ...] = ()
+    # A disposable copy or a framework acquisition must not see unrelated data.
+    # readonly_roots contains write exclusions (often the entire project), never
+    # authority to read it. Only the caller's explicit inputs extend this scope.
+    staged_workspace: bool = False
+    restricted_reads: bool = False
+    read_grants: tuple[Path, ...] = ()
+
+    @property
+    def restrict_reads(self) -> bool:
+        return self.staged_workspace or self.network_access or self.restricted_reads or bool(self.read_grants)
 
     @property
     def persistent_cache(self) -> bool:
-        return not (self.ephemeral or self.private_cache)
+        return not (self.ephemeral or self.private_cache or self.restrict_reads)
 
     def __post_init__(self) -> None:
         if not self.argv or any(not isinstance(part, str) or "\x00" in part for part in self.argv):
@@ -377,6 +387,9 @@ def enforcement_record(backend: Backend) -> EnforcementRecord:
             "net_scope": net_scope,
             "write_boundary_scope": write_scope,
             "gpu_device_scope": getattr(backend, "gpu_device_scope", None),
+            # Only staged commands and acquisitions use this policy. Do not
+            # claim a global READ_BOUNDARY for ordinary host-tool invocations.
+            "restricted_read_mechanism": getattr(backend, "restricted_read_mechanism", "none"),
             "job_loopback": job_loopback,
             # 这台机器的 PID 1 会不会收割孤儿僵尸（#1085 B）。受管作业的
             # supervisor 是双 fork 出来的孤儿，框架里没有进程能对它 waitpid，

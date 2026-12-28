@@ -38,6 +38,11 @@ from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 
 try:
+    from . import bash_paths, bash_semantics, shell_plan
+except ImportError:  # standalone node bootstrap
+    from tools import bash_paths, bash_semantics, shell_plan
+
+try:
     from ..task_prose_inputs import (
         TASK_PROSE_INPUT_KEYS,
         TASK_PROSE_INPUT_RECEIPT_EVENT,
@@ -1022,8 +1027,9 @@ def _task_external_jobs(
     project_root = getattr(state, "project_root", None)
     if not project_root:
         return []
-    tasks_dir = Path(project_root) / "tasks"
+    from core.tasks import TaskList, task_directory
     try:
+        tasks_dir = task_directory(state)
         if not tasks_dir.exists():
             return []
         if not tasks_dir.is_dir():
@@ -1048,7 +1054,6 @@ def _task_external_jobs(
                         raise SubmissionLedgerError(
                             "external job task ledger contains a non-object at "
                             f"line {line_number}")
-        from core.tasks import TaskList
         tasks = TaskList(tasks_dir).list_all()
     except SubmissionLedgerError:
         if strict:
@@ -1152,8 +1157,8 @@ def _task_external_jobs(
                         # 保护的 job_submission payload 交叉核验后才可信。
                         "execution_class": fields.get("execution_class") or None,
                         "submitted_at": fields.get("submitted_at") or None,
-                        # 这条待办来自哪个 run。任务清单是**项目级**的，框架把它
-                        # 按 owner 注入同项目的任何后续 experiment run；于是一个
+                        # 这条待办来自哪个 run。托管研究按工作区共享任务清单，框架把它
+                        # 按 owner 注入同一工作区的后续 experiment run；于是一个
                         # 新 run 会看到别的 run 留下的未收尾作业并去关掉它。
                         # 关掉本身是对的（开放作业不该永远悬空），但账本上必须
                         # 读得出「这条终态不是本 run 自己的执行」。
@@ -1818,8 +1823,14 @@ def _adopt_dead_foreign_intent(state: Any, reservation: dict[str, Any]) -> dict[
     return {"adopted": True, "adoption_artifact_id": adoption.get("artifact_id")}
 
 
+def _slurm_recovery_action(nonce: str) -> dict:
+    return {"tool": "job_status", "scheduler": "slurm", "job_id": nonce, "submission_nonce": nonce}
+
+
 def _active_output_conflicts(state: Any, output_roots: list[str], *,
-                             slurm_target: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                             slurm_target: dict[str, Any] | None = None,
+                             slurm_command: str | None = None,
+                             workdir: str | None = None) -> list[dict[str, Any]]:
     def same_target(row):
         previous = row.get("slurm_target")
         if previous is None or slurm_target is None:
@@ -1849,7 +1860,11 @@ def _active_output_conflicts(state: Any, output_roots: list[str], *,
             "output_roots": [],
         }]
     for reservation in unresolved:
-        if reservation.get("status") != "ledger_invalid" and not same_target(reservation):
+        # A well-formed foreign Slurm intent has an owner elsewhere. Keep its
+        # scope reserved without treating its paths as belonging to every host.
+        foreign_slurm = reservation.get("foreign_run") and reservation.get("scheduler") == "slurm"
+        unscoped = reservation.get("status") == "ledger_invalid" and not foreign_slurm
+        if not unscoped and not same_target(reservation):
             continue
         if reservation.get("foreign_run"):
             adoption_probe = _adopt_dead_foreign_intent(state, reservation)
@@ -1865,7 +1880,7 @@ def _active_output_conflicts(state: Any, output_roots: list[str], *,
             for item in reservation.get("output_roots") or []
             if str(item).strip()
         ]
-        if reservation.get("status") == "ledger_invalid":
+        if unscoped or (foreign_slurm and not old_roots):
             overlaps = [(root, root) for root in output_roots]
         else:
             overlaps = [
@@ -1874,7 +1889,15 @@ def _active_output_conflicts(state: Any, output_roots: list[str], *,
                 for old in old_roots
                 if overlap(new, old)
             ]
-        if overlaps:
+        # Changing output declarations, job names or limits cannot establish
+        # that a lost submission of the same payload in this cwd never ran.
+        same_payload = (
+            slurm_command is not None and reservation.get("scheduler") == "slurm"
+            and workdir == reservation.get("workdir")
+            and reservation.get("command_sha256") == hashlib.sha256(slurm_command.encode()).hexdigest()
+        )
+        if overlaps or same_payload:
+            nonce = reservation.get("submission_nonce")
             conflicts.append({
                 "kind": "external_submission_identity_unknown",
                 "route_attempt_id": reservation.get("route_attempt_id"),
@@ -1882,6 +1905,9 @@ def _active_output_conflicts(state: Any, output_roots: list[str], *,
                 "query_status": reservation.get("status"),
                 "reason": reservation.get("reason"),
                 "overlaps": overlaps,
+                "same_payload": same_payload,
+                **({"next_action": _slurm_recovery_action(nonce)}
+                   if nonce and reservation.get("scheduler") == "slurm" and not reservation.get("foreign_run") else {}),
                 "do_not_resubmit": True,
             })
     for orphan in ([] if remote else _unknown_orphan_records(state)):
@@ -2137,11 +2163,8 @@ def _ssh_submission_path_guard(workdir: str, output_dir: str,
                 "job_submitted": False,
             }
     if command:
-        try:
-            from .bash_semantics import analyze_bash
-        except ImportError:  # pragma: no cover
-            from tools.bash_semantics import analyze_bash
-        analysis = analyze_bash(command)
+        with bash_paths.shell_path_resolution(remote=True, posix_cwd=True):
+            analysis = bash_semantics.analyze_bash(command, initial_cwd=workdir)
         if analysis.analyzer_unavailable or analysis.parse_error:
             return {"status": "error", "reason": "remote_path_analysis_unavailable",
                     "error": "The remote command could not be parsed for protected-path writes; check shell syntax and the installed Bash parser before retrying.",
@@ -2180,14 +2203,21 @@ def _ssh_submission_path_guard(workdir: str, output_dir: str,
                     continue
                 # Absolute literals and protected components remain meaningful
                 # even when cwd is dynamic; do not invent a local grant.
-                path = posixpath.normpath(target if target.startswith("/") else posixpath.join(workdir, target))
-                blocked = _ssh_submission_path_guard(
-                    path, path, [], command_write_root=workdir if confine_to_workdir else None)
-                if blocked is not None:
-                    reason = blocked["reason"]
-                    if reason == "protected_remote_path":
-                        reason = "protected_remote_command_path"
-                    return {**blocked, "reason": reason, "command_fragment": event.raw}
+                # Project the operand at the command's entry, not at the
+                # original submission root. Keep every alternative; an
+                # unresolved branch cannot justify an extra parent step.
+                bases = set(event.cwd.values)
+                if event.cwd.unknown or not bases:
+                    bases.add(workdir)
+                for base in sorted(bases):
+                    path = posixpath.normpath(posixpath.join(base, target))
+                    blocked = _ssh_submission_path_guard(
+                        path, path, [], command_write_root=workdir if confine_to_workdir else None)
+                    if blocked is not None:
+                        reason = blocked["reason"]
+                        if reason == "protected_remote_path":
+                            reason = "protected_remote_command_path"
+                        return {**blocked, "reason": reason, "command_fragment": event.raw}
     return None
 
 
@@ -3170,6 +3200,7 @@ def _stage_in_readable(state: State, source: Path) -> bool:
 
 
 def _validate_stage_in(state: State, stage_in: Any, *, remote: bool = False,
+                       script: tuple[str, bool] | None = None,
                        max_bytes: int | None = None) -> list[dict[str, str]]:
     """Validate file-only staging without granting a new remote write root.
 
@@ -3218,6 +3249,7 @@ def _validate_stage_in(state: State, stage_in: Any, *, remote: bool = False,
             content = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
         if max_bytes is not None and len(content) > max_bytes:
             raise ValueError(f"stage_in[{index}].src grew beyond the per-file limit")
+        shell_plan.check_staged_script(script, target.as_posix(), content)
         digest = hashlib.sha256(content).hexdigest()
         validated.append({"src": str(source), "dst": target.as_posix(),
                           "mode": mode, "sha256": digest})
@@ -3699,7 +3731,7 @@ def _local_pids_event_terminal_lines() -> list[str]:
 
 def _script_for(
     scheduler: str,
-    command: str,
+    command: str | shell_plan.BashPlan,
     job_name: str,
     mpi_ranks: int,
     cpus_per_rank: int,
@@ -3717,11 +3749,19 @@ def _script_for(
     hard_deadline_s: int | None = None,
     remote: bool = False,
 ) -> str:
-    quoted = command.strip()
+    plan = shell_plan.prepare_job(command)
+    quoted = shell_plan.batch_body(plan) if scheduler in {"slurm", "pbs"} else plan.command
+    if scheduler in {"slurm", "pbs"}:
+        # After staging and cd, observe the file visible on the compute node.
+        script_check = shell_plan.target_script(plan, stage_in)
+        if script_check and not plan.launch_digest:
+            quoted = script_check.guard + quoted
     path_mapper = None
     if scheduler == "local":
         from core import execution_target, isolation
 
+        if os.name != "nt" or execution_target.current().kind == "wsl":
+            quoted = plan.launch
         if execution_target.current().kind == "wsl":
             path_mapper = isolation.target_paths().to_linux
     stage_lines = _stage_in_lines(
@@ -4690,7 +4730,7 @@ def _requested_submission_resources(
 def _submit_sync_impl(
     runtime_root: Path,
     scheduler: str,
-    command: str,
+    command: str | shell_plan.BashPlan,
     job_name: str,
     mpi_ranks: int,
     cpus_per_rank: int,
@@ -4730,6 +4770,8 @@ def _submit_sync_impl(
     slurm_target: dict[str, Any] | None = None,
     slurm_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    plan = shell_plan.prepare_job(command)
+    command = plan.command
     job_name = _safe_job_name(job_name)
     scheduler = scheduler.lower()
     remote = slurm_target is not None
@@ -4944,7 +4986,7 @@ def _submit_sync_impl(
     ext = "yaml" if scheduler == "kubernetes" else "sh"
     script_path = job_dir / f"{job_name}.{ext}"
     script = _script_for(
-        scheduler, command, job_name, mpi_ranks, cpus_per_rank, gpus,
+        scheduler, plan, job_name, mpi_ranks, cpus_per_rank, gpus,
         memory_gb, walltime_minutes, queue, nodelist, image, workdir, str(sched_output_dir),
         (_slurm_files().remote_stage_in(stage_in or [], str(bootstrap_log_dir)) if remote else stage_in),
         str(bootstrap_log_dir), submission_nonce,
@@ -5281,6 +5323,15 @@ def _submit_sync_impl(
     marker_refusal = _submission_attempt_marker_refusal(
         state, nonce=submission_nonce, scheduler=scheduler)
     if marker_refusal is not None:
+        # The prepared artifact now reserves outputs even without a legacy
+        # route. Release it only on this proven pre-scheduler exit.
+        if scheduler == "slurm":
+            terminal = _terminalize_submission_intent(
+                state, base, route_attempt_id=route_attempt_id,
+                intent_status="aborted_before_submit", submission_boundary_crossed=False,
+                terminal_reason=marker_refusal["error_code"])
+            if terminal.get("status") != "success":
+                marker_refusal.update(do_not_resubmit=True, intent_closure_error=terminal)
         return {**base, **marker_refusal}
     # marker durable 之后 ACK 可能已经发生；任何异常都只能是 unknown，不能猜 absent。
     submitted = _slurm_run(cmd, slurm_target=slurm_target, timeout=20, expected_cluster=(slurm_probe or {}).get("cluster")) if remote else _run(cmd, timeout=20)
@@ -5303,9 +5354,15 @@ def _submit_sync_impl(
             and not str(submitted.get("stdout") or "").strip()
             and not uncertainty_signal
             and not submitted.get("transport_error")
+            and submitted.get("command_completed") is not False
             and (
                 "rejected" in stderr_text
-                or (scheduler == "slurm" and stderr_text.lstrip().startswith("sbatch: error:"))
+                # The generic sbatch diagnostic prefix also covers malformed
+                # controller replies after a successful submission.
+                or (scheduler == "slurm" and re.match(
+                    r"\s*sbatch: error:\s*(?:batch job submission failed:\s*)?"
+                    r"invalid (?:account|partition|qos|time limit|job specification)\b",
+                    stderr_text))
             )
         )
         outcome_unknown = not command_not_found and not definite_reject
@@ -7056,6 +7113,9 @@ def _route_project_ssh(native_submit):
             result = await submit_ssh(state, **supplied, **extras)
         else:
             result = await native_submit(state, command, scheduler, *args, **kwargs)
+        if (result.get("scheduler") == "slurm" and result.get("submission_nonce")
+                and result.get("status") in {"submission_outcome_unknown", "accepted_identity_unresolved"}):
+            result["next_action"] = _slurm_recovery_action(result["submission_nonce"])
         if (not supplied.get("dry_run", True) and research_isolation.active(state)
                 and (result.get("reason") == "ssh_job_unconfirmed"
                      or result.get("status") in {"submission_outcome_unknown", "accepted_identity_unresolved",
@@ -7133,6 +7193,13 @@ async def _submit_job(
     static_block = _submission_static_validity_block(state, command)
     if static_block is not None:
         return static_block
+    plan = shell_plan.prepare_job(command)
+    if plan.source != command:
+        static_block = _submission_static_validity_block(state, plan.source)
+        if static_block is not None:
+            return static_block
+    requested_command = plan.source
+    command = plan.command
     input_observation: dict[str, Any] = {}
     if not dry_run:
         try:
@@ -7580,7 +7647,11 @@ async def _submit_job(
         route_decision["resolved_workdir"] = workdir
     output_roots = _normalize_output_roots(output_paths, workdir, runtime_root, remote=remote)
     try:
-        validated_stage_in = _validate_stage_in(state, stage_in, remote=remote)
+        posix_shell = scheduler != "local" or os.name != "nt" or bash_paths.uses_wsl_paths()
+        staged_script = bash_semantics.direct_shell_script(requested_command) if stage_in and posix_shell else None
+        validated_stage_in = _validate_stage_in(state, stage_in, remote=remote, script=staged_script)
+    except shell_plan.StagedScriptError as exc:
+        return exc.report
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
     try:
@@ -7628,25 +7699,27 @@ async def _submit_job(
     try:
         try:
             from .safe_bash import (
-                REMOTE_SCRATCH, UNRESOLVED, _activity_path_role_guard,
+                REMOTE_SCRATCH, UNRESOLVED, _activity_path_role_guard, _script_line_ending_error,
                 _analyze_shell_path_effects, _bash_path_effects_guard,
                 _sandbox_roots_for_payload)
         except ImportError:
             from tools.safe_bash import (
-                REMOTE_SCRATCH, UNRESOLVED, _activity_path_role_guard,
+                REMOTE_SCRATCH, UNRESOLVED, _activity_path_role_guard, _script_line_ending_error,
                 _analyze_shell_path_effects, _bash_path_effects_guard,
                 _sandbox_roots_for_payload)
+        effects = []
         if scheduler != "kubernetes" and not remote:
+            batch = scheduler in {"slurm", "pbs"}
+            effects = _analyze_shell_path_effects(command, workdir, remote=batch)
             path_effect_block = _bash_path_effects_guard(
-                state, command, cwd=workdir,
-                remote=scheduler in {"slurm", "pbs"},
-                allow_authorization=False,
+                state, command, cwd=workdir, remote=batch,
+                allow_authorization=False, effects=effects,
             )
             if path_effect_block is not None:
                 return path_effect_block
         if local_v3_build:
             authorized_targets = [
-                target for op, target in _analyze_shell_path_effects(command, workdir)
+                target for op, target in effects
                 if op != "remote_visible_path" and target not in {UNRESOLVED, REMOTE_SCRATCH}
             ]
             build_sandbox_roots = _sandbox_roots_for_payload(
@@ -7654,10 +7727,15 @@ async def _submit_job(
                 authorized_targets=authorized_targets,
             )
         activity_block = None if remote else _activity_path_role_guard(
-            state, command, cwd=workdir, route_decision=route_decision,
-            sandbox_roots=build_sandbox_roots, local_write_boundary=scheduler == "local")
+            state, requested_command, cwd=workdir, route_decision=route_decision,
+            sandbox_roots=build_sandbox_roots, local_write_boundary=scheduler == "local",
+            effects=effects)
         if activity_block is not None:
             return activity_block
+        if scheduler == "local" and not remote and not stage_in:
+            script_error = _script_line_ending_error(requested_command, workdir)
+            if script_error is not None:
+                return script_error
     except Exception as exc:
         return {
             "status": "error",
@@ -7877,11 +7955,14 @@ async def _submit_job(
                 "unexpected_execution_parameters": execution_contract.get("unexpected_execution_parameters"),
             }
     if not dry_run:
-        conflicts = _active_output_conflicts(state, output_roots, **({"slurm_target": slurm_target} if remote else {}))
+        conflicts = _active_output_conflicts(state, output_roots, **(
+            {"slurm_target": slurm_target, "slurm_command": command, "workdir": workdir}
+            if scheduler == "slurm" else {}))
         if conflicts:
             return {
                 "status": "error",
-                "error": ("存在仍在运行或未对账的 external job，其输出路径与本次提交重叠；"
+                "job_submitted": False,
+                "error": ("存在仍在运行或未对账的 external job，输出路径重叠或相同命令尚未确认；"
                           "先用 job_status/continue 对账，或以 cancel_job 受管取消后再提交。"
                           "其中 kind=unknown_orphan 的是隔离锁而非活作业，对账/取消对它无效："
                           "换一组不重叠的 output_paths；确实要复用该路径就 report_blocker 交给人，"
@@ -7965,6 +8046,10 @@ async def _submit_job(
         payload_exec_block, payload_executables = payload_preflight
         if payload_exec_block is not None:
             return payload_exec_block
+    script_check = (shell_plan.target_script(plan, validated_stage_in)
+                    if scheduler in {"slurm", "pbs"} and not dry_run else None)
+    runtime_check = (plan.launch_digest if posix_shell and scheduler in {"slurm", "pbs", "local"}
+                     else None)
     if not dry_run:
         # Managed lifecycle and resource authority remain typed. Local code
         # text does not add another approval inside the mandatory execution wall.
@@ -8011,6 +8096,8 @@ async def _submit_job(
             approval_text = _job_submission_confirmation_text({
                 "operation": "submit_external_job",
                 "command": command,
+                **({"target_script_check": script_check.approval} if script_check else {}),
+                **({"runtime_script_check_sha256": runtime_check} if runtime_check else {}),
                 "scheduler": scheduler,
                 **({"slurm_target": slurm_target, "remote_user": slurm_probe["user"], "scheduler_cluster": slurm_probe["cluster"]} if remote else {}),
                 "job_name": job_name,
@@ -8092,6 +8179,9 @@ async def _submit_job(
                     + ("未核验" if normalized_expected_termination.get('task_anchor_verified') is False else "来源已核对")
                     + "）\n"
                     if normalized_expected_termination else "")
+                check_preview = f"target_script_check={script_check.path} (read only)\n" if script_check else ""
+                if runtime_check:
+                    check_preview = "runtime_script_check=expanded script argument (read only)\n"
                 _submit_scope_target = (
                     f"ssh:{slurm_target.get('host') or slurm_target.get('resource_id') or 'remote'}"
                     if remote and isinstance(slurm_target, dict)
@@ -8121,6 +8211,7 @@ async def _submit_job(
                         )
                         + "\n"
                         f"stage_in={json.dumps(validated_stage_in, ensure_ascii=False)}\n"
+                        f"{check_preview}"
                         f"memory_contract={json.dumps(memory_contract, ensure_ascii=False)}\n"
                         # 「它最多能跑多久」是批准这件事时第二重要的数（第一是命令
                         # 本身）：它决定这台机器要被占多久，也决定作业会不会在跑到
@@ -8132,6 +8223,21 @@ async def _submit_job(
                         f"command={command}"
                     ),
                 )
+    if remote and script_check:
+        # Authenticated login node, after confirmation and before sbatch.
+        observation = await asyncio.to_thread(
+            _slurm_transport().run, slurm_target,
+            ["bash", "-c", 'cd -- "$1" && shift && exec "$@"', "probe",
+             workdir, *script_check.argv],
+            timeout=15,
+            expected_identity={"user": slurm_probe["user"], "cluster": slurm_probe["cluster"]},
+        )
+        if problem := script_check.failure(observation):
+            return {**problem, "scheduler": scheduler}
+        if observation.get("transport_error") or observation.get("command_completed") is False:
+            return {"status": "error", "scheduler": scheduler, "job_submitted": False,
+                    "reason": observation.get("transport_error") or "completion_unobserved",
+                    "error": "Remote script inspection did not complete. Verify the Slurm target and connection."}
     route_binding = None
     route_attempt_finished = False
     if not dry_run:
@@ -8189,7 +8295,7 @@ async def _submit_job(
     try:
         result = _submit_sync(
             experiment_output_dir(state, "runtime", create=True),
-            scheduler, command, job_name,
+            scheduler, plan, job_name,
             int(mpi_ranks), int(cpus_per_rank), int(gpus), float(memory_gb),
             float(storage_gb),
             int(walltime_minutes) if walltime_minutes is not None else None,
@@ -9262,6 +9368,16 @@ async def _job_status(
         return await status(state, job_id, submission_nonce, max_bytes=max_output_bytes)
     # 判决拆除·第三波（rm:2305 → schema，2026-09-02）：scheduler enum / job_id 非空由 schema 核。
     try:
+        if scheduler == "slurm" and submission_nonce and job_id == submission_nonce:
+            # A missing ACK leaves only the original durable handle. Resolve it
+            # against the owning run and target, never as a caller-supplied ID.
+            from .external_submission_recovery import reconcile_external_submission
+
+            receipt = await asyncio.to_thread(
+                reconcile_external_submission, state, submission_nonce, expected_scheduler="slurm")
+            return {**receipt, "scheduler": scheduler, "submission_nonce": submission_nonce,
+                    "job_id": (receipt.get("resolved_identity") or {}).get("job_id"),
+                    "do_not_resubmit": True, "safe_to_retry": False}
         record = _external_job_record(state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce))
         if record is None and scheduler == "local" and submission_nonce and _DOCKER_RUNTIME_ID.fullmatch(str(job_id)):
             record = _local_status_receipt(state, job_id, submission_nonce, current_run_only=False)
@@ -10162,8 +10278,8 @@ def _complete_handoff_tasks(
                       container_runtime_id)
     completed: list[str] = []
     try:
-        from core.tasks import TaskList
-        tasks = TaskList(Path(project_root) / "tasks")
+        from core.tasks import TaskList, task_directory
+        tasks = TaskList(task_directory(state))
         for task in tasks.list_all():
             if task.status == "completed":
                 continue
@@ -14629,7 +14745,12 @@ register_tool(
                 },
                 "output_paths": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Application output roots reserved by this job. Every root must be under declared build_root or run_root; if omitted, workdir is conservatively reserved.",
+                    "description": (
+                        "For scheduler=ssh, declare exact job-relative output files. Check output_collection "
+                        "for missing, unchanged or unavailable files independently of the job exit code. "
+                        "Otherwise these are application output roots reserved by this job. Every root "
+                        "must be under declared build_root or run_root; if omitted, workdir is conservatively reserved."
+                    ),
                 },
                 "expected_duration_s": {
                     "type": "integer", "minimum": 1,
@@ -14795,7 +14916,7 @@ register_tool(
             "  - After submit_job(dry_run=false), to monitor completion or queue state.\n\n"
             "**Do NOT use when**:\n"
             "  - No job has been submitted yet -> use submit_job first.\n\n"
-            "**关键参数**: scheduler must match the submit scheduler; job_id is the returned job handle. For SSH, the submission handle also works after a lost acknowledgement.\n"
+            "**关键参数**: scheduler must match the submit scheduler; job_id is the returned job handle. For SSH, the submission handle also works after a lost acknowledgement. For a lost Slurm ACK, pass the original submission_nonce as both job_id and submission_nonce to recover the original ID without resubmitting.\n"
             "**返回**: raw scheduler output with status=success/error."
         ),
         parameters_schema={

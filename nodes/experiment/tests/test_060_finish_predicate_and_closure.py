@@ -85,6 +85,10 @@ def test_success_needs_positive_evidence_for_every_required_and_freezes_the_trip
         assert md["schema_version"] == 1
     audit = contract_audit.audit_experiment_delivery(state)
     assert audit["passed"] is True and audit["outcome"] == "success", audit
+    report = state.read_artifact(ids["experiment_log"])["content"]
+    assert "## 任务与结果" in report and "## 科学报告" not in report
+    assert "正式检查通过 2/2 项" in report and "交付对象通过 1/1 项" in report
+    assert "收尾检查 1 项" in report and "确认执行 1 项" in report
     kinds = [r["kind"] for r in led.records()]
     assert kinds[-1] == "finish" and "action_started" in kinds  # 检查命令也进了账本
 
@@ -170,6 +174,8 @@ def test_report_preserves_the_live_job_for_every_outcome(tmp_path, check_ok):
         assert out["status"] == "success", (outcome, out)
         assert out["outcome"] == ("partial" if outcome in {"success", "cancelled"} else outcome)
         assert out["delivery"]["external_job_refs"][0]["state"] == "submitted"
+        report = state.read_artifact(out["artifact_ids"]["experiment_log"])["content"]
+        assert "已提交，终态未确认" in report and "先核对原作业" in report
         assert ledger.open_jobs(led.records())[0]["external_id"] == "55"
     assert state.list_artifacts("experiment_log", own_only=True)
 
@@ -184,6 +190,8 @@ def test_once_the_job_reaches_a_terminal_state_the_honest_closure_goes_through(t
     assert out["artifact_ids"]["experiment_log"]
     delivery = out["delivery"]
     assert delivery["outcome"] == "cancelled"
+    report = state.read_artifact(out["artifact_ids"]["experiment_log"])["content"]
+    assert "终态 CANCELLED，退出码 0:15" in report and "已提交，终态未确认" not in report
     assert delivery["execution_status"] == "attempted"
     assert delivery["result_status"] == "unavailable"
     assert delivery["blocker"] is None

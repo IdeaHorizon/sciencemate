@@ -4,13 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness-framework"
-version = "0.6.1"
+version = "0.7.0"
 description = "Minimal teaching scaffold for the AI4S research platform's node harness layer."
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27",
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
+    # The runtime itself parses requirements and calls python -m pip to fetch
+    # wheels. uv-built environments and bundled interpreters may omit pip.
+    "packaging>=23",
+    "pip>=24",
     "numpy>=1.24",
     # Local scientific KB retrieval must work in the packaged CPU runtime.
     "onnxruntime>=1.20",

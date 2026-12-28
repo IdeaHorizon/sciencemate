@@ -37,7 +37,26 @@ import os
 import sys
 from typing import Any
 
-__all__ = ["gather", "render_section"]
+__all__ = ["gather", "render_section", "shell_boundary"]
+
+
+def shell_boundary(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Backend capabilities for ordinary shell commands, independent of exit status."""
+    if snapshot is None:
+        from core.isolation import enforcement_snapshot
+
+        try:
+            snapshot = enforcement_snapshot()
+        except Exception:
+            snapshot = {}
+    return {
+        "target": snapshot.get("target") or "unknown",
+        "backend": snapshot.get("backend") or "unknown",
+        "network_access": False,
+        "net_scope": snapshot.get("net_scope") or "unknown",
+        "write_boundary_scope": snapshot.get("write_boundary_scope") or "unknown",
+        "host_network_inferred": False,
+    }
 
 #: 后端特有、由墙决定、模型靠探测要花很多轮才能发现的事实。按后端名查表。
 #: 只写**确定性的**事（这台后端的墙保证如此），不写「可能」「一般」。
@@ -105,6 +124,7 @@ def gather(*, snapshot: dict[str, Any] | None = None, platform: str | None = Non
                         "missing_for_attended": [],
                         "unavailable_reason": f"{exc.__class__.__name__}: {exc}"}
     facts["backend"] = snapshot.get("backend")
+    facts["shell_boundary"] = shell_boundary(snapshot)
     facts["enforced"] = list(snapshot.get("enforced") or [])
     facts["missing_for_unattended"] = list(snapshot.get("missing_for_unattended") or [])
     facts["missing_for_attended"] = list(snapshot.get("missing_for_attended") or [])
@@ -196,7 +216,9 @@ def render_section(facts: dict[str, Any] | None = None) -> str:
         )
     else:
         reason = f.get("unavailable_reason") or "原因未知"
-        lines.append(f"- 隔离后端：**起不来**（{reason}）；命令不在墙后面跑，账上如实记。")
+        lines.append(f"- 隔离后端起不来（{reason}），受管命令无法启动。")
+    scope = (f.get("shell_boundary") or {}).get("net_scope", "unknown")
+    lines.append(f"- 普通 shell 未获外网授权，后端报告的断网范围为 {scope}。不能据此推断宿主连通性。")
     if f.get("gpu"):
         lines.append(f"- {f['gpu']}")
     if f.get("job_tcp"):

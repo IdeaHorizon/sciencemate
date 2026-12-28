@@ -210,7 +210,8 @@ async def main() -> None:
 
     # Explicit folders belong to the user, independently of the app data root.
     # Transfer their index; leave their repositories and session paths in place.
-    custom_roots = get_project_repository().locations.custom_roots()
+    source_locations = get_project_repository().locations
+    custom_roots = source_locations.custom_roots()
     target_locations = ProjectLocations(target_root / "project-repositories")
     for project_id, root in custom_roots.items():
         existing = target_locations.custom_root(project_id)
@@ -219,7 +220,7 @@ async def main() -> None:
     for project_id, root in custom_roots.items():
         print(f"保留根文件夹 {project_id}: {root}")
         if args.apply:
-            target_locations.register(project_id, root)
+            source_locations.copy_address_to(project_id, target_locations)
 
     recorded = await _recorded_paths()
     if not recorded:
@@ -255,6 +256,11 @@ async def main() -> None:
             old_repository = Path(data["project_root"])
             old_worktrees = Path(data["worktree_root"])
             if not args.copied:
+                if (
+                    old_repository != current_repository.project_path(project_id)
+                    or old_worktrees != current_repository.owned_worktrees(project_id, catalogue=data)
+                ):
+                    raise SystemExit(f"项目目录与安装记录不一致，未搬迁：{project_id}")
                 for directory, source in [("project-repositories", old_repository), ("project-worktrees", old_worktrees)]:
                     line = _move_project(directory, source.name, source.parent, target_root / directory, args.apply)
                     if line:

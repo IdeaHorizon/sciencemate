@@ -98,8 +98,11 @@ async def test_stream_passes_unlimited_continuation_in_both_directions(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_closing_stream_cancels_inflight_source_work(monkeypatch):
+@pytest.mark.parametrize("shutting_down", [False, True])
+async def test_closing_stream_cancels_inflight_source_work(monkeypatch, shutting_down):
     import asyncio
+    from app.services import sse
+    monkeypatch.setattr(sse, "is_shutting_down", lambda: shutting_down)
     monkeypatch.setattr(literature,'select_effective_backend',AsyncMock(return_value=object()))
     monkeypatch.setattr(literature,'_school_search',AsyncMock(return_value=[]))
     cancelled=asyncio.Event()

@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from core.project_workspace import working_directory
+from core.side_effect_contract import requires_new_evidence
 
 NODE_DIR = Path(__file__).resolve().parents[1]
 GENRES_DIR = NODE_DIR / "genres"
@@ -20,6 +21,16 @@ RENDERERS_DIR = NODE_DIR / "renderers"
 def paper_dir(state: Any) -> Path:
     """writing 节点的作用域目录（项目模式下是 <worktree>/paper/）。"""
     return working_directory(state, create=False)
+
+
+def render_dir(state: Any) -> Path:
+    """Mutable diagnostics for the current render, separate from immutable exports."""
+    from core.project_workspace import run_scratch_directory
+    from core.side_effect_contract import promised_read_only
+
+    if promised_read_only(state):
+        return run_scratch_directory(state) / "writing-render"
+    return paper_dir(state)
 
 
 def manuscript_dir(state: Any) -> Path:
@@ -66,14 +77,16 @@ def write_text(state: Any, path: Path | str, text: str, *, encoding: str = "utf-
     target = checked_write_path(state, path)
     # Validate the complete resolved destination before creating any parent.
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding=encoding)
+    with target.open("x" if requires_new_evidence(state, target) else "w", encoding=encoding) as stream:
+        stream.write(text)
     return target
 
 
 def write_bytes(state: Any, path: Path | str, data: bytes) -> Path:
     target = checked_write_path(state, path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    with target.open("xb" if requires_new_evidence(state, target) else "wb") as stream:
+        stream.write(data)
     return target
 
 
@@ -81,7 +94,11 @@ def copy_file(state: Any, source: Path | str, destination: Path | str) -> Path:
     import shutil
     target = checked_write_path(state, destination)
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
+    if requires_new_evidence(state, target):
+        with Path(source).open("rb") as stream, target.open("xb") as output:
+            shutil.copyfileobj(stream, output)
+    else:
+        shutil.copy2(source, target)
     return target
 
 

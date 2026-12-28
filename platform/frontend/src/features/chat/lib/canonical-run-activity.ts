@@ -48,7 +48,7 @@ export function showRunProgress(
 export function timelineDraft(
   runId: string, narration: readonly RunActivityNarration[] | undefined, localDraft: string | undefined, observerDraft: string,
 ): string {
-  if (!localDraft || narration?.some(note => sameRun(note.runId, runId))) return observerDraft;
+  if (!localDraft || narration?.some(note => !note.detailOnly && sameRun(note.runId, runId))) return observerDraft;
   return localDraft;
 }
 

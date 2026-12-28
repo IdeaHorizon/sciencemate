@@ -118,18 +118,18 @@ def _terminal_intent_validation_error(intent: dict[str, Any]) -> str | None:
 
 
 def _attempt_key(item: dict[str, Any]) -> str:
-    """A remote v3 submission uses its existing nonce without a legacy route."""
+    """Both native and SSH Slurm use a nonce when v3 has no legacy route."""
     return str(item.get("route_attempt_id") or (
-        item.get("submission_nonce") if item.get("slurm_target") is not None else "") or "")
+        item.get("submission_nonce") if item.get("scheduler") == "slurm" else "") or "")
 
 
-def _v3_remote_intent(state: Any, intent: dict[str, Any]):
+def _v3_slurm_intent(state: Any, intent: dict[str, Any]):
     """Require the owner and target from B before using a route-less intent."""
     try:
         from . import ledger
     except ImportError:  # standalone node bootstrap
         from tools import ledger
-    if not ledger.v3_active(state):
+    if intent.get("scheduler") != "slurm" or not ledger.v3_active(state):
         raise SubmissionRecoveryError("route-less Slurm intent requires the active run ledger")
     book = ledger.open_ledger(state, write=True)
     if book.read_only:
@@ -142,7 +142,10 @@ def _v3_remote_intent(state: Any, intent: dict[str, Any]):
         for key in ("scheduler", "slurm_target", "remote_user", "scheduler_cluster", "launch_host")
     ):
         raise SubmissionRecoveryError("Slurm recovery intent differs from the authoritative ledger")
-    return book, ledger.project_jobs(rows).get(nonce, {})
+    job = ledger.project_jobs(rows).get(nonce, {})
+    if job.get("state") == "absent" and intent.get("intent_status") == "prepared":
+        raise SubmissionRecoveryError("a closed submission cannot be adopted")
+    return book, job
 
 
 def _own_attempt_payloads(
@@ -192,7 +195,7 @@ def _intent_for_attempt(state: Any, route_attempt_id: str) -> dict[str, Any]:
         raise SubmissionRecoveryError("submission intent 缺少 script_sha256")
     if not intent.get("route_attempt_id"):
         try:
-            _v3_remote_intent(state, intent)
+            _v3_slurm_intent(state, intent)
         except Exception as exc:
             raise SubmissionRecoveryError(str(exc)) from exc
     return intent
@@ -219,6 +222,14 @@ def _normalized_known_receipt(
     item: dict[str, Any], route_attempt_id: str, intent: dict[str, Any],
 ) -> dict[str, Any]:
     normalized = dict(item)
+    if (intent.get("scheduler") == "slurm" and not intent.get("route_attempt_id")
+            and intent.get("slurm_target") is None):
+        if (item.get("slurm_target") is not None or item.get("remote_user")
+                or item.get("launch_host") or item.get("scheduler") != "slurm"
+                or item.get("submission_nonce") != route_attempt_id
+                or not _SLURM_ID_RE.fullmatch(str(item.get("job_id") or ""))):
+            raise SubmissionRecoveryError("native Slurm receipt differs from submission intent")
+        return normalized
     if intent.get("slurm_target") is not None:
         # The immutable intent supplies missing optional receipt metadata. An
         # explicit conflict is not a compatible old receipt: accepting it would
@@ -491,7 +502,7 @@ def _query_slurm(intent: dict[str, Any], runner: QueryRunner) -> dict[str, Any]:
         return _result("query_error", results=results, reason="slurm_cluster_identity_unavailable")
     cluster = match.group(1)
     expected_cluster = intent.get("scheduler_cluster")
-    if remote and expected_cluster is not None and cluster != expected_cluster:
+    if expected_cluster is not None and cluster != expected_cluster:
         return _result("query_error", results=results, reason="slurm_cluster_identity_mismatch")
     if remote:
         if not intent.get("remote_user") or not expected_cluster:
@@ -513,9 +524,9 @@ def _query_slurm(intent: dict[str, Any], runner: QueryRunner) -> dict[str, Any]:
         _parse_slurm_rows(str(queue.get("stdout") or ""), nonce, cluster=cluster)
         + _parse_slurm_rows(str(accounting.get("stdout") or ""), nonce, cluster=cluster)
     )
+    if any(item["scheduler_cluster"] != cluster for item in identities):
+        return _result("query_error", results=results, reason="slurm_candidate_cluster_mismatch")
     if remote:
-        if any(item["scheduler_cluster"] != cluster for item in identities):
-            return _result("query_error", results=results, reason="slurm_candidate_cluster_mismatch")
         for item in identities:
             item.update(launch_host=intent.get("launch_host"), namespace=intent.get("namespace"),
                         slurm_target=target, remote_user=remote_user)
@@ -849,8 +860,8 @@ def _normal_workflow_task_id(state: Any, receipt: dict[str, Any]) -> str | None:
     if not getattr(state, "project_root", None):
         return None
     try:
-        from core.tasks import TaskList
-        tasks = TaskList(Path(state.project_root) / "tasks").list_all()
+        from core.tasks import TaskList, task_directory
+        tasks = TaskList(task_directory(state)).list_all()
     except Exception:
         return None
     nonce = str(receipt.get("submission_nonce") or "")
@@ -905,16 +916,16 @@ def _project_route_identity(
 ) -> dict[str, Any]:
     if not intent.get("route_attempt_id"):
         try:
-            book, job = _v3_remote_intent(state, intent)
+            book, job = _v3_slurm_intent(state, intent)
             known = job.get("external_id")
             if known and str(known) != str(receipt["job_id"]):
                 raise SubmissionRecoveryError("recovery cannot replace an already bound job")
             if not known:
                 book.append("job_reconciled", nonce=intent["submission_nonce"],
                             scheduler="slurm", external_id=str(receipt["job_id"]),
-                            state="submitted", slurm_target=intent["slurm_target"],
-                            remote_user=intent["remote_user"],
-                            scheduler_cluster=intent["scheduler_cluster"],
+                            state="submitted", slurm_target=intent.get("slurm_target"),
+                            remote_user=intent.get("remote_user"),
+                            scheduler_cluster=receipt.get("scheduler_cluster"),
                             recovery_artifact_id=receipt["_artifact_id"])
             return {"status": "success", "authority": "run_ledger", "already_bound": bool(known)}
         except Exception as exc:
@@ -964,8 +975,8 @@ def _finish_recovery_workflow(
     completed_recovery_task_ids: set[str] = set()
     if getattr(state, "project_root", None):
         try:
-            from core.tasks import TaskList
-            tasks = TaskList(Path(state.project_root) / "tasks")
+            from core.tasks import TaskList, task_directory
+            tasks = TaskList(task_directory(state))
             for task in tasks.list_all():
                 if (task.status != "completed"
                         and "external_job_identity_recovery_key=" in task.description
@@ -1046,6 +1057,7 @@ def reconcile_external_submission(
     route_attempt_id: str,
     *,
     query_runner: QueryRunner | None = None,
+    expected_scheduler: str | None = None,
 ) -> dict[str, Any]:
     """按 route attempt 恢复唯一外部身份；0/多/查询错误都保持禁重提。"""
     attempt = str(route_attempt_id or "").strip()
@@ -1053,6 +1065,8 @@ def reconcile_external_submission(
         return {"status": "error", "reason": "route_attempt_id_invalid"}
     try:
         intent = _intent_for_attempt(state, attempt)
+        if expected_scheduler and intent["scheduler"] != expected_scheduler:
+            raise SubmissionRecoveryError("requested scheduler differs from submission intent")
         known = _known_receipt_for_attempt(state, attempt, intent)
     except SubmissionRecoveryError as exc:
         return {
@@ -1261,12 +1275,12 @@ def dangling_external_submission_intents(state: Any) -> list[dict[str, Any]]:
         # 读取错误会让整个账本 ledger_invalid，submit/reconcile/finalize 三个
         # 出口同时锁死。这里如实读出并把归属交给下方逐条分类。
         intents = _all_payloads(state, _INTENT_TYPE, require_same_run=False)
-        known_attempts = {
-            _attempt_key(item)
-            for artifact_type in ("job_submission", _RECOVERY_TYPE)
-            for item in _all_payloads(state, artifact_type, require_same_run=False)
-            if item.get("status") == "success" and str(item.get("job_id") or "")
-        }
+        known_attempts = {}
+        for artifact_type in ("job_submission", _RECOVERY_TYPE):
+            for item in _all_payloads(state, artifact_type, require_same_run=False):
+                if item.get("status") == "success" and item.get("job_id"):
+                    key = (item.get("_produced_by_run_id"), _attempt_key(item))
+                    known_attempts.setdefault(key, []).append(item)
         adopted = adopted_intent_artifact_ids(state)
     except SubmissionRecoveryError as exc:
         return [{
@@ -1277,8 +1291,19 @@ def dangling_external_submission_intents(state: Any) -> list[dict[str, Any]]:
     run_id = str(getattr(state, "run_id", None) or "")
     for intent in intents:
         attempt = _attempt_key(intent)
-        if not attempt or attempt in known_attempts or intent.get("dry_run") is not False:
+        if not attempt or intent.get("dry_run") is not False:
             continue
+        known = known_attempts.get((intent.get("_produced_by_run_id"), attempt))
+        if known:
+            if intent.get("route_attempt_id") or intent.get("scheduler") != "slurm":
+                continue
+            # A same-key success from another target cannot release this intent.
+            try:
+                if len({_recovery_identity_key(_normalized_known_receipt(row, attempt, intent))
+                        for row in known}) == 1:
+                    continue
+            except SubmissionRecoveryError:
+                pass  # Remain reserved until the conflicting receipt is reconciled.
         intent_status = intent.get("intent_status")
         terminal_error = _terminal_intent_validation_error(intent)
         if intent_status in _TERMINAL_INTENT_REASONS and terminal_error is None:
@@ -1302,6 +1327,7 @@ def dangling_external_submission_intents(state: Any) -> list[dict[str, Any]]:
                 "route_attempt_id": attempt,
                 "submission_nonce": intent.get("submission_nonce"),
                 "scheduler": intent.get("scheduler"),
+                "command_sha256": intent.get("command_sha256"),
                 "job_id": intent.get("job_id"),
                 "container_runtime_id": intent.get("container_runtime_id"),
                 "workdir": intent.get("workdir"),
@@ -1332,6 +1358,7 @@ def dangling_external_submission_intents(state: Any) -> list[dict[str, Any]]:
             "output_roots": list(intent.get("output_roots") or []),
             "intent_artifact_id": intent.get("_artifact_id"),
             "script_sha256": intent.get("script_sha256"),
+            "command_sha256": intent.get("command_sha256"),
             "submitted_at": intent.get("submitted_at"),
             "job_name": intent.get("job_name"),
             "script_path": intent.get("script_path"),
@@ -1364,7 +1391,7 @@ register_tool(
         name="reconcile_external_submission",
         description=(
             "恢复 submit_job 在 intent 落盘后、job identity 收据落盘前中断的提交。"
-            "只接受框架恢复键（旧 route_attempt_id；无旧路线的 SSH Slurm 提交用原 submission_nonce），机械查询 local/SLURM/"
+            "只接受框架恢复键（旧 route_attempt_id；无旧路线的 Slurm 提交用原 submission_nonce），机械查询 local/SLURM/"
             "PBS/Kubernetes；不接受调用方 job_id。查无、多个或查询失败都会保持禁重提。"
         ),
         parameters_schema={
@@ -1372,7 +1399,7 @@ register_tool(
             "properties": {
                 "route_attempt_id": {
                     "type": "string",
-                    "description": "submit_job 返回或路线事件中的 route attempt ID；无旧路线的 SSH Slurm 提交填写原 submission_nonce。",
+                    "description": "submit_job 返回或路线事件中的 route attempt ID；无旧路线的 Slurm 提交填写原 submission_nonce。",
                 },
             },
             "required": ["route_attempt_id"],

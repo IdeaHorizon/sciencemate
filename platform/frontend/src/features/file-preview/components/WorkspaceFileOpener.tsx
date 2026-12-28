@@ -30,7 +30,8 @@ import { createContext, useContext, useMemo, type ReactNode } from "react";
 export type WorkspaceFilesValue = {
   projectId: string;
   sessionId: string;
-  openFile: (path: string) => void;
+  runId?: string;
+  openFile: (path: string, runId?: string) => void;
 };
 
 const WorkspaceFilesContext = createContext<WorkspaceFilesValue | null>(null);
@@ -53,7 +54,7 @@ export function WorkspaceFileOpenerProvider({
    * 而且没有任何一层报错。关掉之后一切退回纯文本，与这个功能出现之前一致。
    */
   enabled?: boolean;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, runId?: string) => void;
   children: ReactNode;
 }) {
   // 每次渲染换一个新对象会让所有消费者跟着重渲染 —— 对话流里这样的卡片有几百张。
@@ -69,6 +70,14 @@ export function WorkspaceFileOpenerProvider({
 }
 
 /** 完整语境（内联图要用）。没有 provider 时是 null。 */
+export function MessageWorkspace({ runId, children }: { runId?: string | null; children: ReactNode }) {
+  const parent = useContext(WorkspaceFilesContext);
+  const value = useMemo(() => parent && runId
+    ? { ...parent, runId, openFile: (path: string) => parent.openFile(path, runId) }
+    : parent, [parent, runId]);
+  return <WorkspaceFilesContext.Provider value={value}>{children}</WorkspaceFilesContext.Provider>;
+}
+
 export function useWorkspaceFiles(): WorkspaceFilesValue | null {
   return useContext(WorkspaceFilesContext);
 }

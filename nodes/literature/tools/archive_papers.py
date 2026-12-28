@@ -455,6 +455,7 @@ def complete_missing_figures(
     catalog_keys: list[str] | None = None,
     completed_keys: list[str] | None = None,
     concurrency: int = 3,
+    cancelled=None,
 ) -> dict[str, int]:
     """Retry only real figures for feed papers; never enter the PDF chain."""
     from .publication_types import is_journal_notice_title
@@ -497,7 +498,7 @@ def complete_missing_figures(
     deadline = time.monotonic() + max(1.0, float(budget_seconds))
     totals = {"candidates": len(candidates), "completed": 0, "failed": 0, "deferred": 0}
     def complete(record):
-        if time.monotonic() >= deadline:
+        if (cancelled and cancelled()) or time.monotonic() >= deadline:
             return "deferred", None
         record["abstract_enrichment_attempted"] = True
         record["literature_preparation"] = "pending"

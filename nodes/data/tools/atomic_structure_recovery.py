@@ -1,6 +1,6 @@
 """Evidence-driven recovery of missing atomistic structures."""
 from __future__ import annotations
-from nodes.data.workspace import work_root
+from nodes.data.workspace import require_writable_output, work_root
 
 
 import hashlib
@@ -48,7 +48,7 @@ _SUBSCRIPT_TRANSLATION = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "012345
 
 
 def _slug(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_") or "structure"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._") or "structure"
 
 
 def _frac(value: float) -> float:
@@ -1120,7 +1120,8 @@ async def recover_atomic_structure(
         # 判决拆除 O9（随根 store:468 降格，2026-08-31）：未评审执行照跑，
         # 产物打 plan_approval_status:unapproved。
         approval_stamp = witness_plan_approval(state, "recover_atomic_structure")
-    output_dir = work_root(state) / "generated" / "structures" / _slug(structure_name)
+    output_dir = require_writable_output(
+        state, work_root(state) / "generated" / "structures" / _slug(structure_name))
     output_dir.mkdir(parents=True, exist_ok=True)
     if operation == "reconstruct":
         if not can_reconstruct:
@@ -1133,14 +1134,14 @@ async def recover_atomic_structure(
                 "candidate_generation_allowed": False,
                 "next_action": "Continue literature recovery or finalize a blocked dataset contract.",
             }
-        candidate = output_dir / _slug(output_name)
+        candidate = require_writable_output(state, output_dir / _slug(output_name))
         _write_candidate_poscar(candidate, structure_name, evidence)
         validation = _inspect_structure_file(candidate, expected)
         status = "success" if validation.get("valid") else "candidate_only"
         manifest = _manifest(structure_name, status, evidence, history, str(candidate))
         if approval_stamp:
             manifest.update(approval_stamp)
-        manifest_path = output_dir / "structure_recovery_manifest.json"
+        manifest_path = require_writable_output(state, output_dir / "structure_recovery_manifest.json")
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         return {
             "status": "success" if validation.get("valid") else "needs_revision",
@@ -1155,7 +1156,7 @@ async def recover_atomic_structure(
     reason = "No authoritative structure file or complete crystallographic coordinate set was recovered."
     emit_progress(state, "atomic_structure_blocked", reason, coordinate_count=coordinate_count)
     manifest = _manifest(structure_name, "externally_blocked", evidence, history, reason=reason)
-    manifest_path = output_dir / "structure_recovery_manifest.json"
+    manifest_path = require_writable_output(state, output_dir / "structure_recovery_manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     state.hook_state.pop("pending_atomic_structure_recovery", None)
     return {

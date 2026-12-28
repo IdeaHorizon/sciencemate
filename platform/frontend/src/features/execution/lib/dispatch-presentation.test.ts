@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { ExecutionEvent } from "./execution-event.ts";
 import { projectRunActivity } from "./run-activity-detail.ts";
-import { buildRunTimeline, conversationOnly, withoutMessageAnchoredSaids, withoutReplyEcho } from "./run-activity-timeline.ts";
+import { buildChildTimeline, buildRunTimeline, conversationOnly, saidsAnchoredTo, withoutMessageAnchoredSaids, withoutReplyEcho } from "./run-activity-timeline.ts";
 import { timelineDraft } from "../../chat/lib/canonical-run-activity.ts";
 import { canonicalDispatchEvent } from "./dispatch-presentation.ts";
 import { summarizeChildStep } from "./child-step-summary.ts";
@@ -54,8 +54,7 @@ test("a silent dispatch shows only its card and recorded blocker, even if the ch
   assert.doesNotMatch(first.child.issue!, /PRIVATE|Generic/);
   const summary = summarizeChildStep(first.child, [], activity.workspaceChanges, "zh");
   assert.equal(summary.changedFileCount, 2);
-  assert.equal(summary.headline, `最近完成 · ${first.child.tools[0].title}`);
-  assert.doesNotMatch(summary.headline!, /__init__|产出/);
+  assert.equal(summary.headline, undefined, "a blocker cannot be summarized by an earlier success");
   assert.equal(next.child.status, "running");
   assert.equal(next.said.text, "");
 });
@@ -223,4 +222,63 @@ test("real replies retain code, JSON, links, and message anchors", () => {
     assert.equal(activity.said[0].text, text);
     assert.equal(activity.said[0].dispatch, undefined);
   }
+});
+
+test("a child record never speaks as coordinator, during streaming or after replay", () => {
+  const common = "已停止。";
+  const events = [
+    event(1, { kind: "run.started", payload: { nodeType: "project_chat" } }),
+    child(2, "run.started", { nodeType: "analysis" }),
+    child(3, "step.started", { stepId: "step" }),
+    child(4, "agent.message", { text: common }),
+    child(5, "orchestrator.said", { text: "CHILD NOTE", repliesToMessageId: "m1" }),
+    child(6, "tool.started", { stepId: "step", toolCallId: "t1", toolName: "search_papers",
+      arguments: { query: "PRIVATE ARGUMENT" } }),
+    event(7, { kind: "agent.message", payload: { nodeType: "analysis", text: "OLD NODE" } }),
+    event(8, { kind: "agent.message", visibility: "trace", payload: { text: "TRACE" } }),
+    event(9, { kind: "agent.message", source: { rawEvent: "llm_response" }, payload: { text: common } }),
+    ...["m1", "m2"].map((messageId, index) => event(10 + index, {
+      kind: "orchestrator.said", source: { rawEvent: "interrupt_reply" },
+      payload: { repliesToMessageId: messageId, text: common },
+    })),
+  ];
+  const live = projectRunActivity(events.slice(0, 8), false, "zh");
+  assert.equal(timelineDraft("r", live.narration, "答复草稿", ""), "答复草稿");
+  assert.doesNotMatch(live.steps[0].currentStatus ?? "", /PRIVATE ARGUMENT/);
+  assert.match(live.steps[0].tools[0].title, /PRIVATE ARGUMENT/);
+  const reconciled = new LiveEventReconciler();
+  reconciled.accept(events.slice(0, 8));
+  reconciled.accept(events.slice(5));
+  for (const history of [reconciled.snapshot().events, events]) {
+    const activity = projectRunActivity(history, false, "zh");
+    const timeline = buildRunTimeline(activity, "r");
+    assert.deepEqual(timeline.flatMap(item => item.kind === "narration" ? [item.narration.id] : []), ["e-9"]);
+    assert.deepEqual(timeline.flatMap(item => item.kind === "said" ? [item.said.id] : []), ["e-10", "e-11"]);
+    assert.deepEqual(saidsAnchoredTo(activity.said, "m1").replies.map(reply => reply.id), ["e-10"]);
+    assert.deepEqual(saidsAnchoredTo(activity.said, "m2").replies.map(reply => reply.id), ["e-11"]);
+    const drawer = buildChildTimeline(activity.steps[0], activity.narration);
+    assert.deepEqual(drawer.flatMap(item => item.kind === "narration" ? [item.narration.text] : []),
+      [common, "CHILD NOTE"]);
+  }
+});
+
+test("a legacy subagent step sharing the root id cannot swallow the coordinator's reply", () => {
+  const activity = projectRunActivity([
+    event(1, { kind: "run.started", payload: { nodeType: "_orchestrator" } }),
+    event(2, { kind: "step.started", source: { rawEvent: "subagent_call_start" },
+      payload: { stepId: "child-step", title: "analysis" } }),
+    event(3, { kind: "agent.message", payload: { stepId: "child-step", text: "INTERNAL" } }),
+    event(4, { kind: "agent.message", payload: { text: "已停。" } }),
+  ], false, "zh");
+  assert.deepEqual(buildRunTimeline(activity, "r")
+    .flatMap(item => item.kind === "narration" ? [item.narration.text] : []), ["已停。"]);
+  assert.deepEqual(buildChildTimeline(activity.steps[0], activity.narration)
+    .flatMap(item => item.kind === "narration" ? [item.narration.text] : []), ["INTERNAL"]);
+});
+
+test("a repeated short answer must not erase the earlier observation and subsequent correction", () => {
+  const activity = projectRunActivity(["已停。", "收到新指示，已重启。", "已停。"].map((text, index) =>
+    event(index + 1, { kind: "agent.message", payload: { text } })), false, "zh");
+  const visible = withoutReplyEcho(buildRunTimeline(activity, "r"), "已停。");
+  assert.deepEqual(visible.map(item => item.sequence), [1, 2]);
 });

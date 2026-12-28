@@ -79,11 +79,12 @@ def load_intake(project_root: Path | None) -> dict | None:
         return None
 
 
-def _session_entries(intake, session_id) -> list[dict]:
+def _session_entries(intake, session_id, workspace=None) -> list[dict]:
     if not isinstance(intake, dict) or not session_id:
         return []
     entries = [{"text": intake.get("original_text"), "at": intake.get("recorded_at"),
                 "source": intake.get("source"), "session_id": intake.get("session_id"), "index": -1,
+                "workspace": intake.get("workspace"),
                 "forwarded_questions": intake.get("forwarded_questions", [])}]
     amendments = intake.get("amendments") or []
     if not isinstance(amendments, list):
@@ -91,6 +92,7 @@ def _session_entries(intake, session_id) -> list[dict]:
     entries += [{**entry, "index": index} for index, entry in enumerate(amendments) if isinstance(entry, dict)]
     return [{**entry, "text_sha256": hashlib.sha256(entry["text"].encode()).hexdigest()} for entry in entries
             if entry.get("source") in {"user", "decision_note"} and entry.get("session_id") == session_id
+            and entry.get("workspace") == workspace
             and isinstance(entry.get("text"), str) and entry["text"].strip()]
 
 
@@ -107,23 +109,28 @@ def session_human_requests(state) -> list[dict]:
     """Host-authored human inputs through this assignment, including on recovery."""
     ref = state.hook_state.get("human_intake_ref")
     session = state.session_id or (ref or {}).get("session_id")
-    entries = _session_entries(load_intake(getattr(state, "project_root", None)), session)
+    workspace = state.hook_state.get("_conversation_workspace") or (ref or {}).get("workspace")
+    entries = _session_entries(load_intake(getattr(state, "project_root", None)), session, workspace)
     return _through_request(entries, ref)
 
 
 def record_human_input(state, text, *, source="user"):
     """Bind the actual input before building the root prompt or dispatching any child."""
     session_id = getattr(state, "session_id", None) or getattr(state, "run_id", "")
-    intake = record_intake(state.project_root, text, source=source, session_id=session_id)
+    workspace = state.hook_state.get("_conversation_workspace") or (
+        state.hook_state.get("human_intake_ref") or {}).get("workspace")
+    intake = record_intake(state.project_root, text, source=source, session_id=session_id, workspace=workspace,
+                           submission=getattr(state, "submission_id", None))
     if source == "user" and getattr(state, "node_type", None) == "_orchestrator":
         from core.coordinator_tools import mount_for_request
         mount_for_request(state, text)
     if session_id:
-        rows = _session_entries(intake, session_id)
+        rows = _session_entries(intake, session_id, workspace)
         digest = hashlib.sha256(text.strip().encode()).hexdigest()
         # If storage failed, selecting yesterday's successful submission is unsafe.
         index = rows[-1]["index"] if rows and rows[-1]["text_sha256"] == digest else None
         state.hook_state["human_intake_ref"] = {"session_id": session_id, "index": index, "text_sha256": digest,
+                                                **({"workspace": workspace} if workspace else {}),
                                                 **({"submission": state.submission_id} if getattr(state, "submission_id", "") else {})}
     return intake
 
@@ -146,7 +153,7 @@ def record_forwarded_question(state, message_id, text, recipient):
     try:
         with exclusive(path.with_suffix(".lock")):
             intake = load_intake(state.project_root)
-            if not _through_request(_session_entries(intake, ref["session_id"]), ref):
+            if not _through_request(_session_entries(intake, ref["session_id"], ref.get("workspace")), ref):
                 return
             request = intake if ref["index"] == -1 else intake["amendments"][ref["index"]]
             messages = request.setdefault("forwarded_questions", [])
@@ -174,7 +181,8 @@ def forwarded_questions_for(state):
 
 
 def record_intake(project_root: Path | None, text: str, *,
-                   source: str = "user", session_id: str = "") -> dict | None:
+                   source: str = "user", session_id: str = "", workspace: str | None = None,
+                   submission: str | None = None) -> dict | None:
     """记录项目的原始研究输入。**已存在则不覆盖** —— 后续输入进 amendments。
 
     `session_id` = 这句话是在**哪个会话**里说的（#974）。这份记录是项目级的、
@@ -200,14 +208,23 @@ def record_intake(project_root: Path | None, text: str, *,
                 previous = next((row for row in reversed(rec.get("amendments", []))
                                  if row.get("session_id", "") == session_id), None)
                 if previous is None and rec.get("session_id", "") == session_id:
-                    previous = {"source": rec.get("source", "user"), "text": rec["original_text"]}
-                if previous and (previous.get("source", "user"), previous["text"]) == (source, text):
+                    previous = {"source": rec.get("source", "user"), "text": rec["original_text"],
+                                "workspace": rec.get("workspace"),
+                                "forwarded_questions": rec.get("forwarded_questions", [])}
+                # Repeating A after a mid-run instruction B is a real A → B → A.
+                # A replay of the original submission still owns its interjections.
+                intervened = (previous or {}).get("forwarded_questions") or []
+                replay = not intervened or any(item.get("submission") == submission for item in intervened)
+                if replay and previous is not None and previous.get("workspace") == workspace and (
+                    previous.get("source", "user"), previous["text"]) == (source, text):
                     return rec
                 rec.setdefault("amendments", []).append({
-                    "text": text, "at": now, "source": source, "session_id": session_id})
+                    "text": text, "at": now, "source": source, "session_id": session_id,
+                    **({"workspace": workspace} if workspace else {})})
             else:
                 rec = {"original_text": text, "recorded_at": now, "source": source,
-                       "session_id": session_id, "amendments": []}
+                       "session_id": session_id, "amendments": [],
+                       **({"workspace": workspace} if workspace else {})}
             _write_intake(p, rec)
             return rec
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -241,7 +258,7 @@ _CROSS_SESSION_CAUTION = (
 
 
 def render_intake_section(project_root: Path | None,
-                           current_session_id: str = "", *, request=None, role=None) -> str | None:
+                           current_session_id: str = "", *, request=None, role=None, workspace=None) -> str | None:
     """给所有节点 system prompt 的逐字原文段（L1：切断转述链）。
 
     注意用词：明确告诉节点**这是权威原文，orchestrator 的转述仅供参考**。
@@ -253,11 +270,14 @@ def render_intake_section(project_root: Path | None,
     并写道"用户明确点名「交给 Experiment 节点完成」"，而当前会话的消息全文里
     根本没有那几个字。所以每一段都标来源，且跨会话那些明确**不构成本轮授权**。
     """
+    # Before the first turn a scoped worker has no verified user input yet.
+    if workspace and request is None:
+        return None
     rec = load_intake(project_root)
     if not rec:
         return None
     if request is not None:
-        rows = _through_request(_session_entries(rec, current_session_id or request.get("session_id")), request)
+        rows = _through_request(_session_entries(rec, current_session_id or request.get("session_id"), request.get("workspace")), request)
         if not rows:
             return None
         lines = ["## 用户研究输入（本次委派的原始来源）",
@@ -273,6 +293,8 @@ def render_intake_section(project_root: Path | None,
         for question in _questions_for(latest, request, role):
             lines += [f"### 用户在本次工作中补充 [{question['id']}]", _excerpt(question["text"])]
         return "\n\n".join(lines)
+    if rec.get("workspace"):
+        return None
     original = rec.get("original_text") or ""
     if not original.strip():
         return None
@@ -298,6 +320,8 @@ def render_intake_section(project_root: Path | None,
     ]
     history = []
     for i, a in enumerate(rec.get("amendments") or [], 1):
+        if a.get("workspace"):
+            continue
         # 来源如实标注：决策附言（HITL 打回时写的那段话）与聊天里的后续指令
         # 同为用户的话、同级权威，但 reviewer 核验出处时要分得清是哪一条通道。
         kind = ("用户决策附言" if a.get("source") == "decision_note"

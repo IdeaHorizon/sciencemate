@@ -99,18 +99,19 @@ def _manuscripts(state, owner, inputs, papers):
 
 def _check_delivery(state, delivery, facts):
     pin = delivery["manuscript"]
-    missing = [label for check, label in (
-        ("checks_complete", "同版全文独审"), ("pdf_verified", "登记的同版 PDF"),
-        ("rebuild_verified", "从交付源码包独立重编核对 PDF"),
-    ) if check in delivery["checks"] and not facts.get(check)]
+    labels = {"checks_complete": "同版全文独审", "pdf_verified": "登记的同版 PDF",
+              "rebuild_verified": "从交付源码包独立重编核对 PDF"}
+    missing = [check for check in labels if check in delivery["checks"] and not facts.get(check)]
     if missing:
-        detail = "待核验 " + "、".join(missing) + "。" + str(facts.get("gaps") or [])[:450]
-        _open(state, delivery["owner"], pin, "全文核验", detail, checks=delivery["checks"])
+        detail = ("待核验 " + "、".join(labels[k] for k in missing) + "。"
+                  + str(facts.get("gaps") or [])[:450])
+        _open(state, delivery["owner"], pin, "全文核验", detail,
+              checks=delivery["checks"], missing=missing)
     else:
         _settle(state, pin["artifact_id"], verified_manuscript=pin)
 
 
-def _open(state, owner, pin, action, question, *, checks=(), key=None):
+def _open(state, owner, pin, action, question, *, checks=(), key=None, missing=()):
     if not (review := _current(state, create=True)):
         return
     entry = dict(child_run_id=owner, source=pin, action=action, question=question)
@@ -118,6 +119,8 @@ def _open(state, owner, pin, action, question, *, checks=(), key=None):
     existing = review["pending"].get(key, {})
     if checks:
         entry.update(required=True, checks=sorted(checks))
+    if missing:
+        entry["missing_checks"] = missing
     if all(existing.get(name) == value for name, value in entry.items()):
         return
     review["pending"][key] = entry
@@ -174,6 +177,24 @@ def _notice(state):
                 "resolve_research，传 child_run_id 和 reasoning 说明实际依据、保留的缺口。"
                 "不要为了收尾重复派工。下列回执仅供判断。\n"
                 + json.dumps(active[:3], ensure_ascii=False))
+
+
+def outstanding_work(state):
+    """Describe held checks without forwarding private questions, IDs or author directions."""
+    pending = (_current(state) or {}).get("pending", {})
+    labels = {"checks_complete": "全文独立审读", "pdf_verified": "PDF 版本核对",
+              "rebuild_verified": "用交付源码重编 PDF 的核对"}
+    notes = []
+    for item in pending.values():
+        if item.get("action") != "全文核验":
+            notes.append("有一项研究判断仍待确认。")
+        elif missing := [k for k in item.get("missing_checks", ()) if k in labels]:
+            version = item["source"].get("version")
+            label = f"论文第 {version} 版" if str(version).isdigit() else "这版论文"
+            notes.append(f"{label}还缺{'、'.join(labels[k] for k in missing)}记录。")
+        else:
+            notes.append("尚未收到这版论文的完整核验记录。")
+    return "".join(dict.fromkeys(notes))
 
 
 def before_finish(state):

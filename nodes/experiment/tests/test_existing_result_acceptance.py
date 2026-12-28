@@ -36,6 +36,22 @@ def test_frozen_dispatch_mode_cannot_be_relaxed_on_resume(state):
                                           acceptance_mode="normal"))["executed"] is False
 
 
+def test_frozen_acceptance_preserves_existing_files_and_distinguishes_unowned_paths(state, tmp_path):
+    from core.project_workspace import working_directory
+    state.hook_state["node_inputs"]["acceptance_mode"] = policy.MODE
+    obligations.freeze(state)
+    state.hook_state["node_inputs"].clear()
+    original = working_directory(state) / "original.csv"
+    original.write_bytes(b"preserve")
+    denied = run(safe_bash._safe_write_file(state, "original.csv", "replacement"))
+    assert denied["reason"] == policy.MODE and denied["executed"] is False
+    assert original.read_bytes() == b"preserve"
+    outside = tmp_path / "unowned" / "report.json"
+    denied = run(safe_bash._safe_write_file(state, str(outside), "{}"))
+    assert denied["status"] == "error" and denied.get("reason") != policy.MODE
+    assert not outside.parent.exists()
+
+
 def test_generic_source_protection_is_not_a_no_rerun_order(state):
     declare_read_only(state, quote="保留输入原件，在新的输出目录重新运行。")
     assert not policy.restricted(state)
@@ -62,14 +78,19 @@ def test_historical_contract_stops_all_launch_paths_and_allows_report(state, mon
     assert {k: (v["mean"], v["ids"], v["duplicate_ids"]) for k, v in stats["groups"].items()} == {
         "A": (2.0, ["1","2"], False), "B": (1.4, ["1","2"], False)}
     assert run(policy.inspect_result_table(state, str(src), "value", where={"kind": "summary"}))["groups"][""]["mean"] == 1.7
-    assert run(safe_bash._safe_write_file(state, str(src), "replacement"))["reason"] == policy.MODE
+    for path in (str(src), "workspace/observed.csv"):
+        denied = run(safe_bash._safe_write_file(state, path, "replacement"))
+        assert denied["reason"] == policy.MODE and denied["executed"] is False
+        assert hashlib.sha256(src.read_bytes()).digest() == sha
     from nodes.experiment.tools import run_bootstrap
     run(run_bootstrap.establish(state))
     result = run(safe_bash._safe_write_file(state, "inspection.json", json.dumps(stats["groups"])))
     assert result["status"] == "success", result
-    from core.project_workspace import working_directory
     report = working_directory(state) / "inspection.json"
     assert json.loads(report.read_bytes())["B"]["mean"] == 1.4
+    repeat = run(safe_bash._safe_write_file(state, "inspection.json", "{}"))
+    assert repeat["reason"] == policy.MODE and repeat["executed"] is False
+    assert json.loads(report.read_bytes()) == stats["groups"]
     assert hashlib.sha256(src.read_bytes()).digest() == sha
 
 

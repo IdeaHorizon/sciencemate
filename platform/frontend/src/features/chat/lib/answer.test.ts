@@ -135,3 +135,16 @@ test("气泡文字：选项答复显示人看到的那行字，不显示裸 id",
   assert.equal(answerBubbleText(answer), `${REVISE.label}\n理由`);
   assert.equal(answerBubbleText(composeText("你好")!), "你好");
 });
+
+test("the project composer can decline staged uploads or explicitly retry a previous batch", () => {
+  const answer = composeText("use this")!;
+  const base = { history: [], conversationId: SESSION };
+  assert.equal(buildChatRequest(answer, base).upload_ids, undefined);
+  assert.deepEqual(buildChatRequest(answer, { ...base, files: { uploadIds: [] } }).upload_ids, []);
+  const selected = buildChatRequest(answer, {
+    ...base, inputId: "next", files: { uploadIds: ["a", "b"], retryOf: "prior" },
+  });
+  assert.deepEqual(selected.upload_ids, ["a", "b"]);
+  assert.equal(selected.retry_of, "prior");
+  assert.equal(selected.input_id, "next");
+});

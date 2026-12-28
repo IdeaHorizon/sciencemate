@@ -10,6 +10,7 @@ required artifact 类型。自然任务没有内部验收数组不等于缺少�
 
 一条 obligation 的形状（每项一句可核的话）：
     {"id": "wrf_exe", "kind": "file", "path": "<abs or run-relative>", "required": true}
+    {"id": "metrics", "kind": "file", "path": "metrics.json", "json_equals": {"/count": 10}}
     {"id": "outputs", "kind": "glob", "pattern": "run/out/*.nc", "min_count": 1, "required": true}
     {"id": "smoke",   "kind": "check", "command": "./bin/smoke", "expect_exit": 0,
                       "expect_stdout_contains": "HF_TOOLCHAIN_SMOKE_OK", "required": true}
@@ -26,9 +27,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import ledger as _ledger
+    from . import content_verification, ledger as _ledger
 except ImportError:  # pragma: no cover - standalone node bootstrap
-    from tools import ledger as _ledger  # type: ignore
+    from tools import content_verification, ledger as _ledger  # type: ignore
 
 _OBLIGATIONS_FILE = "obligations.json"
 _KINDS = {"file", "glob", "check", "artifact"}
@@ -75,6 +76,18 @@ def _normalize(item: Any, index: int, *, source: str) -> dict[str, Any]:
             raise ObligationError(f"obligation #{index}: file obligation needs path")
         row["path"] = path
         row["non_empty"] = bool(item.get("non_empty", True))
+        try:
+            content_verification.validate(item)
+        except ValueError as exc:
+            if source in {"model_interpretation", "model_optional"}:
+                raise ObligationError(str(exc)) from exc
+            # Keep the affected condition unverified without dropping the
+            # other obligations or reducing this one to a file-only check.
+            row["content_error"] = str(exc)
+        else:
+            for field in ("json_equals", "json_value"):
+                if field in item:
+                    row[field] = item[field]
     elif kind == "glob":
         pattern = str(item.get("pattern") or "").strip()
         if not pattern:

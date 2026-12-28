@@ -1826,6 +1826,10 @@ async def put_curation(
         from app.services.feed.scheduler import feed_collector
 
         feed_collector.request_project_refresh()
+    else:
+        from app.services.feed import project_work
+
+        project_work.revoke(user.id)
     return await _curation_state(db, user)
 
 

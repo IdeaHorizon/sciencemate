@@ -419,6 +419,11 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
     if instructions := harness_instructions(harness, manifest=_manifest):
         sections.append(instructions)
 
+    if harness.node_type == "editor":
+        # A first reading must not inherit the project map, prior arguments,
+        # author history or unrelated skill/memory hints.
+        return "\n\n".join(sections)
+
     from core.review_policy import review_policy_section
 
     review_policy = review_policy_section(harness.node_type)
@@ -502,6 +507,7 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
                 state.project_root,
                 current_session_id=str(getattr(state, "session_id", "") or ""),
                 request=state.hook_state.get("human_intake_ref"), role=harness.node_type,
+                workspace=state.hook_state.get("_conversation_workspace"),
             )
         except Exception:
             intake_md = None
@@ -794,6 +800,10 @@ def has_assigned_document_materials(node_inputs):
 
 def render_node_inputs(node_inputs: dict, *, state=None) -> str:
     """Render the caller's explicit current task identically on fresh and resume."""
+    if state is not None and state.node_type == "editor":
+        # Use the same projection on a resumed turn. The editor opens the
+        # frozen sources via its own read-only, version-bound views.
+        return str(node_inputs.get("task") or "")
     assigned_materials = []
     if state is not None and state.node_type in {"writing", "_reviewer", "analysis"}:
         # The pin remains the lookup key. Only the assigned material is opened.
@@ -878,6 +888,10 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
     if state is not None:
         state.hook_state["_ctx_manifest_user"] = _manifest
     _mark = _manifest.append
+
+    if harness.node_type == "editor":
+        _mark("editor_assignment")
+        return render_node_inputs(node_inputs, state=state)
 
     spec_section = _owner_review_spec_section(harness, node_inputs, state)
     if spec_section:
@@ -1227,13 +1241,13 @@ def _task_age(task) -> str:
 def _render_task_injection(state, node_type: str) -> str:
     """Owner-filtered task list 注入。
 
-    - in_progress：当前节点的 + 其它节点的 id-only 计数
+    - in_progress：按最近一次明确接手任务的节点和会话区分
     - pending：当前节点 owns 的前 N + 全局 pending 预览 M 个
     - blocked：全部（需要关注）
     """
-    from core.tasks import TaskList
+    from core.tasks import TaskList, task_directory
 
-    tl = TaskList(state.project_root / "tasks")
+    tl = TaskList(task_directory(state))
     all_tasks = tl.list_all()
     if not all_tasks:
         return ""
@@ -1246,17 +1260,25 @@ def _render_task_injection(state, node_type: str) -> str:
     out: list[str] = []
 
     # in_progress
-    my_inprog = [t for t in by_status["in_progress"] if t.owner_node == node_type]
-    other_inprog = [t for t in by_status["in_progress"] if t.owner_node != node_type]
+    session_id = str(getattr(state, "session_id", "") or "")
+    my_inprog, other_inprog = [], []
+    for t in by_status["in_progress"]:
+        node = t.started_by_node or t.owner_node
+        if node == node_type and (not session_id or t.started_in_session_id == session_id):
+            my_inprog.append(t)
+        else:
+            other_inprog.append((t, node))
     if my_inprog:
-        out.append("### 🔄 你正在做（in_progress / hard limit 1 per owner_node）")
+        out.append(f"### 🔄 你正在做（in_progress，{len(my_inprog)}）")
         for t in my_inprog:
             out.append(f"- `{t.id}` **{t.title}** — {(t.description or '').strip()[:200]}")
-        out.append("⚠️ 完成 / block 之前**不能 start 新 task**。")
     if other_inprog:
-        ids = ", ".join(f"`{t.id}`({t.owner_node})" for t in other_inprog[:8])
+        ids = ", ".join(f"`{t.id}`({node})"
+                        + ("（执行会话未记录）" if session_id and not t.started_in_session_id else "")
+                        + (f" {t.title[:100]}" if node_type in (node, t.owner_node) else "")
+                        for t, node in other_inprog[:8])
         more = f" +{len(other_inprog) - 8} 更多" if len(other_inprog) > 8 else ""
-        out.append(f"### 🔄 其它节点 in_progress（不影响你）\n{ids}{more}")
+        out.append(f"### 🔄 其他进行中任务（仅供参考）\n{ids}{more}")
 
     # blocked (全部，关键信号)
     blocked = by_status["blocked"]
@@ -1272,7 +1294,7 @@ def _render_task_injection(state, node_type: str) -> str:
     #
     # ── 本会话的 vs 项目历史的（#952）──────────────────────────────────
     #
-    # 任务清单是**项目级**的，而会话是人交代一件事的边界。此前两者压在同一节
+    # 同一研究的各个会话共享任务清单，而会话是人交代一件事的边界。此前两者压在同一节
     # "你 own 的 pending" 里：一次全新会话的 experiment run，开局就看到两天前、
     # 昨天另外两个会话留下的 "Finalize external job"，于是顺手把别人的作业收尾了。
     # 节点的处理是诚实的（一个关成失败、一个关成受阻，没有伪造成功）——
@@ -1281,7 +1303,6 @@ def _render_task_injection(state, node_type: str) -> str:
     # 这里不改框架行为（不删、不拦），只把两件事在文本上分开，并写明"项目历史
     # 的不是你这一轮的活"。判据是出生会话，不是标题或年龄猜测；老记录没有
     # session id → 按来源不明处理，同样不冒充本会话的。
-    session_id = str(getattr(state, "session_id", "") or "")
     my_pending_all = [t for t in by_status["pending"] if t.owner_node == node_type]
     other_pending = [t for t in by_status["pending"] if t.owner_node != node_type]
     if session_id:
@@ -1303,15 +1324,16 @@ def _render_task_injection(state, node_type: str) -> str:
             )
     if inherited:
         out.append(
-            f"### 🗂 项目里的历史待办（{len(inherited)}，**不是这一轮的活**）")
+            f"### 🗂 当前研究的历史待办（{len(inherited)}，**不是这一轮的活**）")
         for t in inherited[:_TASK_INHERITED_PENDING_LIMIT]:
             out.append(
-                f"- `{t.id}` **{t.title}**（{_task_age(t)}，来自本项目**另一个会话**）"
+                f"- `{t.id}` **{t.title}**（{_task_age(t)}，来自本研究**另一个会话**）"
             )
         if len(inherited) > _TASK_INHERITED_PENDING_LIMIT:
             out.append(f"…（+{len(inherited) - _TASK_INHERITED_PENDING_LIMIT} 更多）")
         out.append(
-            "这些是本项目**别的会话**留下的。除非用户这一轮要你处理它们，"
+            "这些待办属于当前研究。用户要求核对或汇报研究清单时，要计入其他会话创建的匹配项。"
+            "创建会话只表示来源。除非用户这一轮要你处理它们，"
             "否则**不要顺手去做** —— 替别的 run 写终态事实不在你这次的授权里。"
             "真要做，先在回复里说清你打算替谁收尾、为什么。"
         )

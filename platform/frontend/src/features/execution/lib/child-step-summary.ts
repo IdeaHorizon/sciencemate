@@ -2,17 +2,9 @@ import { say, type Language, type Phrase } from "../../../shared/i18n/language.t
 import type {
   RunActivityNarration,
   RunActivityStep,
-  RunActivityTool,
   RunActivityWorkspaceChange,
 } from "./run-activity-detail.ts";
 import { belongsToChildDispatch } from "./run-activity-timeline.ts";
-
-export type ChildStepMilestone = {
-  id: string;
-  sequence: number;
-  turn: number;
-  snippet: string;
-};
 
 export type ChildStepFileSummary = {
   path: string;
@@ -21,39 +13,20 @@ export type ChildStepFileSummary = {
 };
 
 export type ChildStepSummary = {
-  /** Primary human-readable line: while running = latest intent/status; when finished = conclusion takeaway. */
+  /** The card can disclose more details without quoting any of them in chat. */
+  hasDetails: boolean;
   headline?: string;
-  /** Secondary live action cue while running (distinct from headline), e.g. active tool. */
-  liveAction?: string;
-  /** Turn of the latest narrated update, independent of later tool activity. */
-  lastNarrationTurn: number;
   /** Total tool actions recorded on this child dispatch. */
   actionCount: number;
   /** Distinct non-internal files touched during this child dispatch. */
   changedFileCount: number;
-  /** Meaningful research deliverables/files (bookkeeping JSON filtered out unless nothing else exists). */
+  /** Files other than internal bookkeeping. */
   meaningfulFiles: ChildStepFileSummary[];
-  /** Recent concise human milestones (latest 2-3 narrations) for at-a-glance live progress. */
-  recentMilestones: ChildStepMilestone[];
-  /** Total child narrations belonging to this dispatch. */
-  narrationCount: number;
 };
 
 /** 「N 个操作」：英文按单复数，中文用量词。 */
 export function actionCount(count: number, lang: Language) {
   return say({ zh: "{count} 个操作", en: "{count} action{s}" }, lang, { count, s: count === 1 ? "" : "s" });
-}
-
-export function childProgressMeta(summary: ChildStepSummary, lang: Language) {
-  const parts: string[] = [];
-  if (summary.lastNarrationTurn > 0) {
-    parts.push(say(
-      { zh: "上次说明在第 {turn} 步", en: "Last update at step {turn}" },
-      lang, { turn: summary.lastNarrationTurn },
-    ));
-  }
-  if (summary.actionCount > 0) parts.push(actionCount(summary.actionCount, lang));
-  return parts;
 }
 
 const CHANGE_VERBS: Record<string, Phrase> = {
@@ -66,7 +39,7 @@ const EDITED: Phrase = { zh: "修改", en: "Edited" };
 /**
  * Internal review/bookkeeping JSON filenames (`review_critique__review_...json`,
  * `partial_critique_...json`, `.research/...`) carry zero research meaning in a
- * card summary when human narrations or real deliverables exist.
+ * card summary.
  */
 function isBookkeepingFile(path: string): boolean {
   const lower = path.toLowerCase();
@@ -110,10 +83,7 @@ function isMetadataPreambleLine(line: string): boolean {
 }
 
 /**
- * Turn raw agent narration markdown into a clean, compact single-snippet summary
- * suitable for a 1–2 line node status preview (strips paired AND stray markdown
- * fences, headings, table borders, and artifact byte-count preambles while
- * preserving the core research conclusion).
+ * Compact a coordinator update for the read-only progress popup.
  */
 export function cleanNarrationSnippet(raw: string, maxChars = 150): string | undefined {
   if (!raw) return undefined;
@@ -164,11 +134,6 @@ export function cleanNarrationSnippet(raw: string, maxChars = 150): string | und
   return `${combined.slice(0, maxChars).trimEnd()}…`;
 }
 
-function activeToolLabel(tools: readonly RunActivityTool[]): string | undefined {
-  const running = tools.findLast((tool) => tool.status === "running" || tool.status === "retrying");
-  return running?.title;
-}
-
 function collectChildFiles(
   step: RunActivityStep,
   workspaceChanges: readonly RunActivityWorkspaceChange[],
@@ -213,91 +178,26 @@ function formatFileSummary(
 }
 
 /**
- * Distills a child node's raw event trail (`narration`, `tools`, `workspaceChanges`)
- * into a human-centric progress / conclusion summary for the conversation stream:
- *
- * - While **running**: shows what the child node is actually working on (its latest
- *   human narration + active tool pulse + step/action counts + recent milestones)
- *   instead of generic `"Analyzing tool results"`.
- * - When **finished**: surfaces the child's actual conclusion/verdict from its final
- *   narration or explicit `step.summary`, instead of internal bookkeeping JSON filenames.
+ * Shared by the collapsed chat card, live banner and progress query. The
+ * dispatch owns the original prose. Only its presence enables the drawer.
  */
 export function summarizeChildStep(
   step: RunActivityStep | undefined,
-  narration: readonly RunActivityNarration[],
+  narration: readonly Pick<RunActivityNarration, "runId" | "sequence" | "detailOnly">[],
   workspaceChanges: readonly RunActivityWorkspaceChange[],
   lang: Language,
 ): ChildStepSummary {
-  if (!step) {
-    return {
-      lastNarrationTurn: 0,
-      actionCount: 0,
-      changedFileCount: 0,
-      meaningfulFiles: [],
-      recentMilestones: [],
-      narrationCount: 0,
-    };
-  }
+  if (!step) return { hasDetails: false, actionCount: 0, changedFileCount: 0, meaningfulFiles: [] };
 
-  const childNarrations = narration
-    .filter((item) => belongsToChildDispatch(step, item))
-    .sort((a, b) => a.sequence - b.sequence);
-
-  const lastNarrationTurn = childNarrations.at(-1)?.turn ?? 0;
   const { total: changedFileCount, meaningful: meaningfulFiles } = collectChildFiles(step, workspaceChanges);
+  const hasDetails = Boolean(step.summary || step.tools.length
+    || narration.some(item => belongsToChildDispatch(step, item))
+    || workspaceChanges.some(change => belongsToChildDispatch(step, change)));
 
-  const milestones: ChildStepMilestone[] = [];
-  for (const item of childNarrations) {
-    const snippet = cleanNarrationSnippet(item.text, 120);
-    if (!snippet) continue;
-    // Skip consecutive identical snippets (e.g. retries saying the same sentence).
-    if (milestones.at(-1)?.snippet === snippet) continue;
-    milestones.push({ id: item.id, sequence: item.sequence, turn: item.turn, snippet });
-  }
+  // A diff cannot establish what an unfinished dispatch delivered.
+  const headline = step.status === "running"
+    ? step.currentStatus ?? say({ zh: "正在准备工作", en: "Getting started" }, lang)
+    : step.status === "completed" ? formatFileSummary(meaningfulFiles, changedFileCount, lang) : undefined;
 
-  const latestNarration = childNarrations.at(-1);
-  const latestSnippet = latestNarration ? cleanNarrationSnippet(latestNarration.text, 155) : undefined;
-  const activeTool = activeToolLabel(step.tools);
-  const lastCompletedAction = step.tools.findLast((tool) => tool.status === "completed");
-  const fileSummary = formatFileSummary(meaningfulFiles, changedFileCount, lang);
-
-  if (step.status === "running") {
-    const fallbackStatus = step.currentStatus ?? say({ zh: "正在准备工作", en: "Getting started" }, lang);
-    const headline = latestSnippet ?? activeTool ?? fallbackStatus;
-    const candidateLive = step.currentStatus ?? activeTool;
-    const liveAction = candidateLive && candidateLive !== headline ? candidateLive : undefined;
-    return {
-      headline,
-      liveAction,
-      lastNarrationTurn,
-      actionCount: step.tools.length,
-      changedFileCount,
-      meaningfulFiles,
-      recentMilestones: milestones.slice(-3),
-      narrationCount: childNarrations.length,
-    };
-  }
-
-  // A workspace diff can include environment files and older outputs. It cannot
-  // establish what an unfinished dispatch delivered.
-  let headline = step.summary && cleanNarrationSnippet(step.summary, 155);
-  if (!headline && latestSnippet) {
-    headline = step.issue
-      ? say({ zh: "最后进展 · {note}", en: "Last update · {note}" }, lang, { note: latestSnippet })
-      : latestSnippet;
-  }
-  if (!headline && step.status === "completed") headline = fileSummary;
-  if (!headline && lastCompletedAction) {
-    headline = say({ zh: "最近完成 · {action}", en: "Last completed · {action}" }, lang, { action: lastCompletedAction.title });
-  }
-
-  return {
-    headline,
-    lastNarrationTurn,
-    actionCount: step.tools.length,
-    changedFileCount,
-    meaningfulFiles,
-    recentMilestones: milestones.slice(-3),
-    narrationCount: childNarrations.length,
-  };
+  return { headline, hasDetails, actionCount: step.tools.length, changedFileCount, meaningfulFiles };
 }

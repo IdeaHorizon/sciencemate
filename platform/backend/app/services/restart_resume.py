@@ -37,17 +37,21 @@ class ResumeTarget:
 
 
 def worker_presence(project_id: str, session_id: str) -> str:
-    """Unconnectable is not dead. A live PID never authorizes replacement."""
+    """A live PID can be recycled. Only a confirmed free lock rules it out."""
     from app.services.harness_imports import harness_module
-    from app.services.harness_sessions import _session_lock_path
+    from app.services.harness_sessions import _session_lock_held, _session_lock_path
     from app.services.session_event_log import registry_row
 
     path = _session_lock_path(project_id, session_id)
-    row = registry_row(path) if path is not None else {}
-    pid = row.get("pid")
+    if path is None:
+        return "unknown"
+    pid = registry_row(path).get("pid")
     if not isinstance(pid, int) or pid <= 1:
         return "unknown"
-    return "live" if harness_module("shared.lib.process_control").alive(pid) else "dead"
+    if not harness_module("shared.lib.process_control").alive(pid):
+        return "dead"
+    # A failed probe or unreachable control socket cannot authorize a second writer.
+    return "dead" if _session_lock_held(path) is False else "live"
 
 
 async def _latest_runs(db) -> list[Run]:
@@ -423,7 +427,7 @@ async def _resume_one(factory, target: ResumeTarget) -> None:
                 )
                 from app.services.local_execution import RejoinTarget, _open_command_for_run
 
-                result, request_id = terminal_result_on_disk(run)
+                result, request_id = await asyncio.to_thread(terminal_result_on_disk, run)
                 if result is not None:
                     command = await _open_command_for_run(db, run_id=run.id)
                     if command is None or not await _claim_open_command(
@@ -433,7 +437,8 @@ async def _resume_one(factory, target: ResumeTarget) -> None:
                     ):
                         return
                     await _replay_worker_events(
-                        db, run=run, owner_user_id=user.id, terminal_result=result,
+                        db, run=run, owner_user_id=user.id,
+                        request_id=request_id, terminal_result=result,
                     )
                     await db.commit()
                     await execute_local_turn(

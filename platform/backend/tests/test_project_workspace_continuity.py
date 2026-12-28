@@ -801,3 +801,60 @@ def test_fork_busy_gate_is_distinct_and_post_checkout_failure_cleans_up(reposito
         catalogue.create(source_id="primary", title="broken")
     assert repository._git(root, "worktree", "list", "--porcelain") == before
     assert repository._git(root, "branch", "--list") == branches
+
+
+def test_legacy_cache_reparse_points_are_recorded_without_open_or_descent(repository, monkeypatch):
+    from types import SimpleNamespace
+
+    old = legacy(repository, "wsl", plan="preserve research")
+    cache = old / "experiments/build"
+    cache.mkdir(parents=True)
+    entry = cache / "xelatex"
+    entry.write_bytes(b"original")
+    junction = cache / "directory"
+    junction.mkdir()
+    (junction / "outside").write_bytes(b"must not enter the archive")
+    original = Path.lstat
+
+    def lstat(path):
+        info = original(path)
+        if path in (entry, junction):
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x420,
+                                   st_reparse_tag=0xA000001D)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    current = attach(repository, "new")
+    assert (Path(current.path) / "plan/plan.md").read_text() == "preserve research"
+    catalogue = repository.workspace_catalogue("p")
+    source = catalogue.read()["migration"]["sources"][0]
+    snapshot = catalogue.directory / "archive/snapshots" / f"{source['snapshot']}.json"
+    files = json.loads(snapshot.read_text())["files"]
+    for name in ("xelatex", "directory"):
+        assert files["experiments/build/" + name] == {
+            "source_only": "excluded reparse point", "reparse_tag": 0xA000001D,
+        }
+    assert "experiments/build/directory/outside" not in files
+    assert entry.read_bytes() == b"original"
+
+
+def test_required_legacy_file_failure_is_actionable_and_retryable(repository, monkeypatch):
+    from app.services.research_workspaces import SnapshotBlockedError
+
+    old = legacy(repository, "unreadable", plan="recover me")
+    catalogue = repository.workspace_catalogue("p")
+    original = catalogue._archive_file
+
+    def archive(path):
+        if path == old / "plan/plan.md":
+            raise PermissionError("test")
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(catalogue, "_archive_file", archive)
+        with pytest.raises(SnapshotBlockedError, match="plan/plan.md"):
+            catalogue.ensure()
+    assert not catalogue.read()
+    current = attach(repository, "new")
+    assert (Path(current.path) / "plan/plan.md").read_text() == "recover me"
+    assert len(catalogue.read()["migration"]["sources"]) == 1

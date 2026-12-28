@@ -24,12 +24,9 @@ from typing import TYPE_CHECKING, Any
 
 from core import artifact_provenance as _provenance
 from core.cancellation import Execution
-from core.paths import (
-    org_root as _paths_org_root,
-)
-from core.paths import (
-    project_dir as _paths_project_dir,
-)
+from core.paths import org_root as _paths_org_root
+from core.paths import project_dir as _paths_project_dir
+from core.paths import research_scope, run_in_scope
 from core.tool_errors import ToolRejection
 from shared.lib import filelock
 
@@ -218,8 +215,8 @@ class State:
             parent_dispatch_id: str | None = None) -> State:
         run_id = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
         root = base_dir / run_id
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "artifacts").mkdir(exist_ok=True)
+        root.mkdir(parents=True)
+        (root / "artifacts").mkdir()
         project_root = _project_root(project_id)
         inst = cls(
             run_id=run_id, node_type=node_type, root=root,
@@ -236,6 +233,11 @@ class State:
             from core.project_workspace import bind_project_workspace
 
             bind_project_workspace(inst, project_worktree)
+            # Created once, before the first event/checkpoint. The same session
+            # may later run a different study in this very same runtime root.
+            if scope := research_scope(inst):
+                with (root / ".research-scope").open("x", encoding="ascii") as file:
+                    file.write(scope)
         return inst
 
     @classmethod
@@ -260,7 +262,6 @@ class State:
         root = base_dir / run_id
         if not root.is_dir():
             raise FileNotFoundError(f"run 目录不存在，无法续跑：{root}")
-        (root / "artifacts").mkdir(exist_ok=True)
         project_root = _project_root(project_id)
         inst = cls(
             run_id=run_id, node_type=node_type, root=root,
@@ -271,6 +272,10 @@ class State:
             task_contract_digest=task_contract_digest,
             parent_dispatch_id=parent_dispatch_id,
         )
+        inst.project_worktree = project_worktree
+        if not run_in_scope(root, research_scope(inst)):
+            raise ValueError("Run does not belong to this research workspace")
+        (root / "artifacts").mkdir(exist_ok=True)
         apply_env_tokens_limit(inst)
         apply_env_runtime_capabilities(inst)
         if project_worktree is not None:
@@ -533,7 +538,7 @@ class State:
             receipt.update(status="skipped", error="本次运行没有项目工作区")
             return {"deliverable_projection_skipped": receipt["error"]}
         try:
-            path = project_deliverable(self, projection["path"], content)
+            path = project_deliverable(self, projection["path"], content, artifact_id=artifact_id)
         except (OSError, ValueError, RuntimeError) as exc:
             receipt.update(status="failed", error=f"{type(exc).__name__}: {exc}")
             self.append_transcript("deliverable_projection_failed", artifact=artifact_id,
@@ -931,6 +936,15 @@ class State:
             record["tenant_id"] = self.tenant_id
         if self.session_id:
             record["session_id"] = self.session_id
+        # Parent transcripts span studies. Stamp their dispatch edges as well.
+        if event_type.startswith("subagent_call_"):
+            if scope := research_scope(self):
+                record["research_scope"] = scope
+        if event_type in {"tool_result", "tool_result_recovered", "decision_action_authorized"}:
+            from core.conversation_store import conversation_workspace
+
+            if workspace := conversation_workspace(self):
+                record["conversation_workspace"] = workspace
         # 不覆盖调用方显式给的值：子节点 run 可能在转述父级的提交。
         if self.submission_id and "submission_id" not in record:
             record["submission_id"] = self.submission_id

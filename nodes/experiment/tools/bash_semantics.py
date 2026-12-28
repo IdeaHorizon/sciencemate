@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Iterator, Literal
 
 try:
     from .bash_paths import (
-        is_bash_absolute, resolve_bash_cwd, shell_path_resolution,
+        is_bash_absolute, resolve_bash_cwd, shell_path_resolution, uses_posix_cwd,
     )
 except ImportError:  # pragma: no cover - node runtime import style
     from tools.bash_paths import (
-        is_bash_absolute, resolve_bash_cwd, shell_path_resolution,
+        is_bash_absolute, resolve_bash_cwd, shell_path_resolution, uses_posix_cwd,
     )
 
 try:
@@ -151,6 +151,412 @@ class BashAnalysis:
     @property
     def unsafe_dynamic(self) -> bool:
         return self.dynamic_execution or self.parse_error or self.analyzer_unavailable is not None
+
+
+def _literal_shell_program(node: Node, source: bytes) -> bool:
+    """Only an unambiguous literal sh -c program, never script arguments."""
+    parent = node.parent
+    if parent is None or parent.type != "command" or node.type not in {"raw_string", "string"}:
+        return False
+    name = parent.child_by_field_name("name")
+    head = _normal_head(_literal(name, source)) if name else None
+    if not head:
+        return False
+    flags = []
+    for arg in parent.children_by_field_name("argument"):
+        if arg == node:
+            break
+        value = _literal(arg, source)
+        if value is None:
+            return False
+        flags.append(value)
+    else:
+        return False
+    if head in {"command", "exec", "env"}:
+        head, flags, _, _ = _unwrap(head, flags)
+    if head not in {"bash", "sh", "dash"} or not flags:
+        return False
+    if any(not flag.startswith("-") or len(flag) < 2 or not set(flag[1:]) <= set("celux")
+           for flag in flags):
+        return False
+    if node.type == "string" and (b"\\" in node.text or _contains_expansion(node)):
+        return False
+    return _shell_c_payload([*flags, ""])[1] == ""
+
+
+def _heredoc_data_start(node: Node, source: bytes) -> int | None:
+    opener = next((c for c in node.named_children if c.type == "heredoc_start"), None)
+    closer = next((c for c in node.named_children if c.type == "heredoc_end"), None)
+    if opener is None or closer is None:
+        return None
+    # The body node can omit leading whitespace and blank lines.
+    start = source.find(b"\n", opener.end_byte, closer.start_byte) + 1
+    if not start:
+        return None
+    if (source[start - 2:start] != b"\r\n"
+            and source[closer.end_byte:closer.end_byte + 2] == b"\r\n"):
+        # With an LF opener this apparent terminator may itself be data.
+        # Do not normalize or inject cd guards in the ambiguous remainder.
+        return None
+    return start
+
+
+def _shell_source_lf(source: bytes, depth: int = 0) -> bytes:
+    """Convert statement endings without rewriting data passed to a program.
+
+    tree-sitter Bash accepts CRLF as whitespace. Bash on Linux can instead
+    include the CR in a pathname or argv. Work with the original byte offsets
+    so quotes, embedded data, and non-ASCII paths survive the conversion.
+    """
+    if b"\r\n" not in source or _PARSER is None or depth > _MAX_NESTING:
+        return source
+    root = _PARSER.parse(source).root_node
+    if root.has_error or b"\r\r\n" in source:
+        return source
+    pending = [root]
+    chunks = []
+    cursor = 0
+    while pending:
+        node = pending.pop()
+        start, end = node.start_byte, node.end_byte
+        if node.type == "heredoc_redirect":
+            start = _heredoc_data_start(node, source)
+            if start is None:
+                return source
+            replacement = source[start:end]
+        elif node.type in {"raw_string", "string", "ansi_c_string", "comment"}:
+            replacement = source[start:end]
+            if b"\r\n" in replacement and _literal_shell_program(node, source):
+                inner = _shell_source_lf(replacement[1:-1], depth + 1)
+                replacement = replacement[:1] + inner + replacement[-1:]
+            elif node.type == "string":
+                # Quoted arguments can contain executable $(...) expressions.
+                for child in reversed(node.named_children):
+                    if child.type == "command_substitution":
+                        a, b = child.start_byte - start, child.end_byte - start
+                        replacement = (replacement[:a] + _shell_source_lf(
+                            replacement[a:b], depth + 1) + replacement[b:])
+        else:
+            pending.extend(reversed(node.named_children))
+            continue
+        chunks.append(source[cursor:start].replace(b"\r\n", b"\n"))
+        chunks.append(replacement)
+        cursor = end
+    chunks.append(source[cursor:].replace(b"\r\n", b"\n"))
+    return b"".join(chunks)
+
+
+def shell_source_lf(command: str) -> str:
+    if not command or "\r\n" not in command:
+        return command
+    return _shell_source_lf(command.encode("utf-8")).decode("utf-8")
+
+
+def _script_word(node: Node, source: bytes) -> str | None:
+    # tree-sitter wraps the executable, but not its arguments, in a
+    # command_name. Resolve the same literal in either position.
+    if node.type == "command_name":
+        if node.named_child_count != 1:
+            return None
+        node = node.named_children[0]
+    value = _literal(node, source)
+    if value and node.type == "word":
+        return value.replace("\\ ", " ")
+    return value
+
+
+@dataclass(frozen=True)
+class ScriptCall:
+    """One shell operand. An uncertain word is never a pathname for a pre-read."""
+    path: str | None
+    direct: bool
+    start: int
+    end: int
+    argument: int  # 1-based after capturing the executable and its argv
+    expanded: bool
+    source_word: str | None = None  # source and dot must stay in the caller's scope
+
+
+def _script_value(word: Node, source: bytes, bindings: Bindings, *, assignment=False) -> str | None:
+    """Only simple scalar assignments. Do not expand, split or run shell code."""
+    if word.type == "command_name" and word.named_child_count == 1:
+        word = word.named_children[0]
+    if not _contains_expansion(word):
+        return _script_word(word, source)
+    pending = [word]
+    while pending:
+        part = pending.pop()
+        if part.type in {"expansion", "simple_expansion"}:
+            key = _variable_name(part, source)
+            if not key or _source(part, source) not in {"$" + key, "$" + "{" + key + "}"}:
+                return None
+            if not assignment and part.parent.type != "string":
+                return None  # field splitting and globbing depend on the target
+        elif part.type in {"command_substitution", "process_substitution"}:
+            return None
+        pending.extend(part.named_children)
+    values = _resolved_values(word, source, bindings)
+    return values[0] if values and len(values) == 1 else None
+
+
+def _script_bind(node: Node, source: bytes, bindings: Bindings) -> bool:
+    if node.type in {"variable_assignments", "declaration_command"}:
+        if node.type == "declaration_command" and node.children[0].type != "export":
+            return False
+        return all(_script_bind(child, source, bindings) for child in node.named_children)
+    if node.type != "variable_assignment":
+        return False
+    name = node.child_by_field_name("name")
+    if name is None or name.type != "variable_name" or not any(c.type == "=" for c in node.children):
+        return False
+    key = _source(name, source)
+    value = node.child_by_field_name("value")
+    literal = "" if value is None else _script_value(value, source, bindings, assignment=True)
+    # Never treat a target-dependent expansion or special shell state as
+    # a concrete input for the host-side or login-node read.
+    if (not literal or literal.startswith("~") or any(c in literal for c in "\\\n\r")
+            or key in {"RANDOM", "SECONDS", "LINENO", "BASH_COMMAND", "_", "SRANDOM"}):
+        # Even a later literal is not an unconditional input. An assignment
+        # such as X=$(false) can skip the rest of an && chain.
+        return False
+    bindings[key] = (literal,)
+    return True
+
+
+def _shell_operand(node: Node, source: bytes) -> tuple[int, Node] | None:
+    """Find the script argv slot. Never treat -c code or -s/-n data as an input."""
+    args = node.children_by_field_name("argument")
+    index = 0
+    while index < len(args):
+        flag = _script_word(args[index], source)
+        if not flag or not flag.startswith(("-", "+")):
+            break
+        index += 1
+        if flag == "--":
+            break
+        if flag in {"--norc", "--noprofile", "--posix", "--restricted"}:
+            continue
+        # Includes clustered forms like -euo pipefail. An option argument
+        # must be one literal word for the index to survive shell expansion.
+        flags = flag[1:]
+        if not flags:
+            return None
+        if flags[-1] in "oO":
+            if index == len(args):
+                return None
+            option = _script_word(args[index], source)
+            if not option or not option.replace("_", "").isalnum() or option == "noexec":
+                return None
+            index += 1
+            flags = flags[:-1]
+        if not set(flags) <= set("abefhklmptuvxBCEHPT"):
+            return None
+    return (index + 2, args[index]) if index < len(args) else None
+
+
+def _script_call(node: Node, source: bytes, bindings: Bindings) -> ScriptCall | None:
+    if node.type == "redirected_statement":
+        node = node.child_by_field_name("body")
+    if node is None or node.type != "command":
+        return None
+    name = node.child_by_field_name("name")
+    if name is None:
+        return None
+    head = _script_word(name, source)
+    if head is None or head.startswith("./"):
+        operand, index, direct = name, 1, True
+    elif head in {".", "source"}:
+        operand, index, direct = node.child_by_field_name("argument"), 2, False
+        if operand is None:
+            return None
+    elif head in {"bash", "sh", "dash", "/bin/bash", "/bin/sh", "/bin/dash",
+                  "/usr/bin/bash", "/usr/bin/sh", "/usr/bin/dash"}:
+        slot = _shell_operand(node, source)
+        if not slot:
+            return None
+        index, operand = slot
+        direct = False
+    else:
+        return None
+    token = _script_value(operand, source, bindings)
+    sourcing = head in {".", "source"}
+    if token is not None:
+        if (not token or token.startswith(("-", "/", "~")) or ".." in token.split("/")
+                or any(c in token for c in "\\:*?[]") or direct and not token.startswith("./")
+                or sourcing and "/" not in token):
+            return None
+    elif not _contains_expansion(operand):
+        return None
+    # argv expansion precedes assignments local to a command, e.g.
+    # S=other bash "$S" reads the prior S, never the new one.
+    if sourcing and name.start_byte != node.start_byte:
+        return None
+    return ScriptCall(token, direct, name.start_byte, node.end_byte, index, _contains_expansion(operand),
+                      _source(operand, source) if sourcing else None)
+
+
+def _script_statements(node: Node) -> Iterator[Node]:
+    """Only flatten foreground statements with ordinary sequencing."""
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if item.type == "comment":
+            continue
+        if item.type in {"program", "list"} and not any(
+                child.type in {"&", "||"} for child in item.children):
+            stack.extend(reversed(item.named_children))
+        else:
+            yield item
+
+
+@dataclass(frozen=True)
+class ScriptSites:
+    """Only an entry operand may be read early. All other reads follow actual control flow."""
+    entry: ScriptCall | None = None
+    calls: tuple[ScriptCall, ...] = ()
+
+
+def script_sites(command: str) -> ScriptSites:
+    """Parse once for both early binding and launch-time checks."""
+    if not command or _PARSER is None or not any(c in command for c in ("/", "sh", "source", "$")):
+        return ScriptSites()
+    source = command.encode()
+    tree = _PARSER.parse(source).root_node
+    if tree.has_error:
+        return ScriptSites()
+    bindings: Bindings = {}
+    items = list(_script_statements(tree))
+    if items and all(_script_bind(stmt, source, bindings) for stmt in items[:-1]):
+        call = _script_call(items[-1], source, bindings)
+        if call:
+            return ScriptSites(call, (call,))
+    # A literal script in a branch or after cd is just as target-dependent
+    # as a variable. Visit executable positions only, never data or strings.
+    calls = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node.type == "command":
+            call = _script_call(node, source, {})
+            if call:
+                calls.append(call)
+        elif node.type == "redirected_statement":
+            body = node.child_by_field_name("body")
+            if body is not None:
+                stack.append(body)
+        elif node.type in {"program", "list", "compound_statement", "if_statement",
+                           "elif_clause", "else_clause", "do_group", "subshell",
+                           "for_statement", "while_statement", "pipeline", "negated_command",
+                           "case_statement", "case_item"}:
+            stack.extend(reversed(node.named_children))
+    return ScriptSites(calls=tuple(calls))
+
+
+def direct_shell_script(command: str) -> tuple[str, bool] | None:
+    call = script_sites(command).entry
+    return (call.path, call.direct) if call and call.path else None
+
+
+def strict_subshell_ends(command: str) -> Iterator[int]:
+    """End offsets of standalone foreground subshells in strict job scripts.
+
+    A condition, pipeline, asynchronous list, function or embedded program
+    owns its exit handling. Do not descend into those contexts.
+    """
+    if "(" not in command or _PARSER is None:
+        return
+    root = _PARSER.parse(command.encode()).root_node
+    if root.has_error:
+        return
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node.type in {"program", "subshell", "compound_statement", "do_group", "else_clause"}:
+            children = node.named_children
+        elif node.type in {"for_statement", "c_style_for_statement", "while_statement"}:
+            body = node.child_by_field_name("body")
+            if body is not None:
+                pending.append(body)
+            continue
+        elif node.type in {"if_statement", "elif_clause"}:
+            then = next((c for c in node.children if c.type == "then"), None)
+            if then is None:
+                continue
+            children = [c for c in node.named_children if c.start_byte >= then.end_byte]
+        else:
+            continue
+        for stmt in children:
+            if stmt.next_sibling is not None and stmt.next_sibling.type == "&":
+                continue
+            body = stmt
+            if stmt.type == "redirected_statement":
+                body = stmt.child_by_field_name("body")
+                if body is None or any(c != body and c.type != "file_redirect"
+                                       for c in stmt.named_children):
+                    continue
+            if body.type == "subshell":
+                yield stmt.end_byte
+            pending.append(body)
+
+
+def required_cd_spans(command: str) -> Iterator[tuple[int, int, int, str]]:
+    """Yield simple required directory changes in source order (UTF-8 bytes).
+
+    Only descend through statement boundaries. Conditions, fallback lists,
+    pipelines, definitions, embedded programs and here-doc bodies own their
+    own control flow. Never guess an edit from text in those positions.
+    """
+    if not command or "cd" not in command or _PARSER is None:
+        return
+    source = command.encode("utf-8")
+    root = _PARSER.parse(source).root_node
+    if root.has_error:
+        return
+    pending = [root]
+    redirect_ends: dict[int, int] = {}
+    while pending:
+        node = pending.pop()
+        if node.type in {"program", "compound_statement", "do_group", "else_clause"}:
+            pending.extend(reversed(node.named_children))
+        elif node.type == "subshell":
+            # A single (cd x && work) never leaks its cwd into the parent.
+            if node.named_child_count > 1:
+                pending.extend(reversed(node.named_children))
+        elif node.type in {"for_statement", "while_statement", "c_style_for_statement"}:
+            body = node.child_by_field_name("body")
+            if body is not None:
+                pending.append(body)
+        elif node.type in {"if_statement", "elif_clause"}:
+            # Only the body after "then"; cd in a condition is a probe.
+            then = next((c for c in node.children if c.type == "then"), None)
+            if then is not None:
+                pending.extend(c for c in reversed(node.named_children) if c.start_byte >= then.end_byte)
+        elif node.type == "list":
+            if not any(child.type == "||" for child in node.children):
+                pending.extend(reversed(node.named_children))
+        elif node.type == "redirected_statement":
+            if any(c.type == "heredoc_redirect" and _heredoc_data_start(c, source) is None
+                   for c in node.named_children):
+                return
+            body = node.child_by_field_name("body")
+            if body is not None:
+                # For "a && cd b 2>log", tree-sitter attaches the redirect to
+                # the list. Keep it on cd so a redirect failure also exits.
+                if all(c.type == "file_redirect" for c in node.named_children if c != body):
+                    redirect_ends[body.end_byte] = node.end_byte
+                pending.append(body)
+        elif node.type == "command":
+            words = node.named_children
+            if not words or words[0].type != "command_name" or _source(words[0], source) != "cd":
+                continue
+            if len(words) == 3 and _source(words[1], source) == "--":
+                words = [words[0], words[2]]
+            if len(words) != 2 or words[1].type in {"file_redirect", "heredoc_redirect"}:
+                continue
+            operand = _source(words[1], source)
+            if not operand or operand.startswith("-"):
+                continue
+            yield node.start_byte, words[1].start_byte, redirect_ends.get(node.end_byte, node.end_byte), operand
 
 
 def _source(node: Node, source: bytes) -> str:
@@ -2048,7 +2454,7 @@ def analyze_bash(
     _walk(tree.root_node, source, result, _depth, {}, frozenset(), {})
     inherited = _normalized_external_bindings(external_bindings)
     incoming = (
-        CwdDomain((os.path.abspath(initial_cwd),))
+        CwdDomain((initial_cwd if uses_posix_cwd() else os.path.abspath(initial_cwd),))
         if initial_cwd is not None else CwdDomain(unknown=True)
     )
     _walk_path(

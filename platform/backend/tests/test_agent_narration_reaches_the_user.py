@@ -88,11 +88,7 @@ def test_a_toolcall_only_turn_produces_nothing() -> None:
         assert ExecutionIngestService.narration_draft(raw) is None
 
 
-def test_a_trivial_ack_is_not_worth_a_card() -> None:
-    """「好的」「收到」这种不值一条 —— 但判据是长度，不是关键词名单。
-
-    关键词名单对没见过的说法默认漏过（护栏要扫盘不要写名单）。
-    """
+def test_detail_thresholds_still_apply_without_a_coordinator() -> None:
     from app.services.execution_ingest import ExecutionIngestService
 
     assert ExecutionIngestService.narration_draft(
@@ -426,3 +422,54 @@ def test_an_empty_interrupt_reply_produces_nothing() -> None:
     assert ExecutionIngestService.narration_draft({
         "event": "interrupt_reply", "at": "2026-08-17T14:00:00+00:00", "text": "  ",
     }) is None
+
+
+@pytest.mark.asyncio
+async def test_a_short_correction_is_delivered_once_even_without_dispatch(db_session) -> None:
+    from app.models.execution import ExecutionEvent
+    from app.services.execution_ingest import ExecutionIngestService, IngestContext
+
+    service = ExecutionIngestService()
+    context = IngestContext(
+        tenant_id="t", workspace_id="w", project_id="p",
+        session_id="s-short", run_id="r-short",
+    )
+    raw = {
+        "event": "llm_response", "at": "2026-08-11T10:00:00+00:00",
+        "content": "表 2 有误。", "turn": 2, "usage": {"prompt_tokens": 10},
+        "tool_calls": [{"name": "read_file", "args_preview": "PRIVATE"}],
+    }
+    for _ in range(2):
+        await service.ingest_raw_record(
+            db_session, context=context, file_identity="main", byte_offset=0,
+            raw_line=json.dumps(raw).encode(), raw=raw,
+            adapter_state={"owningTranscript": True},
+        )
+    messages = (await db_session.execute(
+        select(ExecutionEvent).where(
+            ExecutionEvent.run_id == context.run_id, ExecutionEvent.kind == "agent.message",
+        )
+    )).scalars().all()
+    assert len(messages) == 1
+    assert messages[0].payload["text"] == raw["content"]
+    assert "PRIVATE" not in json.dumps(messages[0].payload)
+
+
+def test_a_short_public_update_needs_actual_content() -> None:
+    from app.services.execution_ingest import ExecutionIngestService
+
+    raw = {"event": "llm_response", "at": "2026-08-11T10:00:00+00:00"}
+    draft = ExecutionIngestService.narration_draft
+    for content in ("", "   ", None, {"text": "PRIVATE"}, ["PRIVATE"]):
+        assert draft({**raw, "content": content}, coordinator=True) is None
+    assert draft({**raw, "content_preview": "已停。"}, coordinator=True) is None
+    assert draft({**raw, "content": "已停。"}, coordinator=False) is None
+    assert draft({**raw, "content": "已停。"}, coordinator=True).payload["text"] == "已停。"
+
+
+def test_only_the_selected_answer_is_spoken_after_lookup() -> None:
+    from app.services.execution_ingest import ExecutionIngestService
+
+    event = dict(event="llm_response", content="A model answer", at="2026-12-25T04:20:00Z")
+    assert ExecutionIngestService.narration_draft({**event, "answer_draft": True}, coordinator=True) is None
+    assert ExecutionIngestService.narration_draft(event, coordinator=True) is not None

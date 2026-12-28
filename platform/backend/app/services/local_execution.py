@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -115,6 +116,11 @@ def _resource_sandbox_mounts(resource: ProjectResource) -> list[tuple[Path, str]
         path = candidate.resolve(strict=True)
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Sandbox mount binding {binding!r} is unavailable") from exc
+    if "identity" in declared:
+        from app.services.harness_contract import sandbox_module
+
+        if sandbox_module().mount_identity(path) != declared["identity"]:
+            raise RuntimeError(f"Sandbox mount binding {binding!r} changed. Rebind it first.")
     return [(path, mode)]
 
 
@@ -220,6 +226,7 @@ async def _freeze_attempt_sandbox_manifest(
         for path in sorted(grants, key=lambda item: (len(item.parts), str(item)))
     ]
 
+    mount_ids = tuple((path, sandbox.mount_identity(Path(path))) for path, _ in mounts)
     latest = await db.scalar(
         select(RunAttempt)
         .where(
@@ -230,6 +237,14 @@ async def _freeze_attempt_sandbox_manifest(
         .limit(1)
         .with_for_update()
     )
+    if latest and latest.sandbox_manifest:
+        # Inspect before creating a new lease. A retry may narrow access, but
+        # replacing an already granted directory is not a new authorization.
+        identities = dict(mount_ids)
+        for mount in latest.sandbox_manifest.get("mounts", ()):
+            path = mount["path"]
+            if path in identities and "identity" in mount and mount["identity"] != identities[path]:
+                raise sandbox.SandboxContractError("A prior mount changed. Rebind before retrying.")
     terminal = {
         AttemptStatus.COMPLETED.value,
         AttemptStatus.FAILED.value,
@@ -251,6 +266,7 @@ async def _freeze_attempt_sandbox_manifest(
             run_id=context.run_id,
             mounts=tuple(mounts),
             resource_writes=tuple(sorted(resource_writes)),
+            mount_ids=mount_ids,
             ceiling=sandbox.SandboxCeiling.from_environment(),
             authorized_risk_classes=tuple(sorted(set(authorized_risk_classes))),
             backend=capability["backend"],
@@ -720,20 +736,20 @@ async def project_autonomy_policy(
 
 
 def _machine_missing_for_unattended() -> list[str]:
-    """这台机器离"能放着不管地跑"还差哪几条。
+    """启用执行桥时，只有完整的探针回执才能证明没有缺失的保护。"""
+    from app.services.unattended import EXECUTION_BOUNDARY_UNKNOWN, complete_boundary_record
 
-    事实由启动时的探针写进 `app.state.execution_boundary`（`main._record_what_
-    this_machine_enforces`）。读不到就当"什么都不缺" —— 桥没开时根本不会有
-    无人值守的作业，在那里凭一个读不到的事实拒绝，只会制造一个指不到病因的
-    拒绝。
-    """
+    if not settings.harness_bridge_enabled:
+        return []
     try:
         from app.main import app as _app
 
-        record = getattr(_app.state, "execution_boundary", None) or {}
-    except Exception:  # noqa: BLE001 - 读不到事实不该改变执行的形状
-        return []
-    return [str(item) for item in (record.get("missing_for_unattended") or [])]
+        record = getattr(_app.state, "execution_boundary", None)
+    except Exception:  # noqa: BLE001 - unavailable facts only disable automatic continuation
+        return [EXECUTION_BOUNDARY_UNKNOWN]
+    if not complete_boundary_record(record):
+        return [EXECUTION_BOUNDARY_UNKNOWN]
+    return list(record["missing_for_unattended"])
 
 
 def review_pending_decisions(project_id: str) -> None:
@@ -871,7 +887,8 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
         # A live RPC checks the durable log under its claim after registering
         # a reader. No need to scan the entire session on every failed dial.
         disk_result, disk_request_id = (
-            (None, "") if request_id and session.alive else terminal_result_on_disk(run)
+            (None, "") if request_id and session.alive
+            else await asyncio.to_thread(terminal_result_on_disk, run)
         )
         if request_id and disk_request_id != request_id:
             disk_result = None
@@ -908,15 +925,23 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
             # Sample the terminal first. If it exists all preceding transcript
             # bytes are already durable and the following replay includes them.
             # Later output is already queued by the registered live reader.
-            recovered = terminal_event_on_disk(run, request_id=request_id) if disk_result is None else None
+            recovered = None
+            if disk_result is None:
+                recovered = await asyncio.to_thread(
+                    terminal_event_on_disk, run, request_id=request_id,
+                )
             async with factory() as replay_db:
                 terminal = disk_result
                 if recovered and recovered.get("type") == "result":
                     terminal = recovered.get("data")
                 await _replay_worker_events(
-                    replay_db, run=run, owner_user_id=binding.user_id, terminal_result=terminal,
+                    replay_db, run=run, owner_user_id=binding.user_id,
+                    request_id=request_id, terminal_result=terminal,
                 )
                 await replay_db.commit()
+                session._journal_cursor = await replay_db.scalar(
+                    select(Run.replay_cursor).where(Run.id == run.id)
+                )
             return recovered
 
         async def _no_observer(_event: dict) -> None:
@@ -1113,6 +1138,7 @@ async def _model_reply(
     language: str = "zh",
     system_continuation: bool = False,
     cancelled_run_ids: tuple[str, ...] = (),
+    research_context: dict | None = None,
     research_deadline: dict | None = None,
 ):
     if rejoin is not None:
@@ -1191,6 +1217,7 @@ async def _model_reply(
             on_protocol_event=on_protocol_event,
             autonomy=autonomy,
             sandbox_attempt=sandbox_attempt,
+            **({"research_context": research_context} if research_context else {}),
             **({"research_deadline": research_deadline} if research_deadline else {}),
             system_continuation=system_continuation,
             **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
@@ -1374,8 +1401,10 @@ async def execute_local_turn(
     else:
         run_id = paused_binding.run_id if paused_binding else f"run_{uuid4().hex}"
     session_id = paused_binding.session_id if paused_binding else str(conversation.session_id)
+    run_created_at = None
     if rejoin is not None or paused_binding is not None:
         existing_run = await db.get(Run, run_id)
+        run_created_at = existing_run.created_at if existing_run else None
         prior = existing_run.summary if existing_run and isinstance(existing_run.summary, dict) else {}
         execution_provenance = {key: prior[key] for key in ("effectiveModels", "researchWorkspace") if key in prior}
         if "effectiveModels" not in execution_provenance:
@@ -1422,7 +1451,7 @@ async def execute_local_turn(
     command: Command | None = admitted_command or continuation
 
     async def ingest(raw: dict) -> None:
-        nonlocal context, offset
+        nonlocal context, offset, run_created_at
         # 摄取前对齐到**当前那一次** attempt。写错一位，此后所有事件会静默
         # 记到别的 attempt 名下（唯一约束不会报错，只是分到另一行去）。
         attempt_no = await latest_attempt_no(db, run_id)
@@ -1442,6 +1471,7 @@ async def execute_local_turn(
         if raw.get("event") == "run_start":
             projected = await db.get(Run, run_id)
             if projected:
+                run_created_at = projected.created_at
                 projected.summary = {**(projected.summary or {}), **execution_provenance}
         offset += len(encoded) + 1
         # The control-plane projection must be visible while model/tool work is
@@ -1457,6 +1487,29 @@ async def execute_local_turn(
     # a second durable cursor. Reconciliation derives committed positions from
     # ExecutionEvent after backend shutdown, exactly as for a disconnected reader.
     pending_facts: deque[dict] = deque()
+    writer: asyncio.Task | None = None
+
+    async def _retry_pending_facts() -> None:
+        # A quiet worker may spend an hour in one tool. Do not wait for the
+        # next socket event to retry a durable fact after SQLite becomes free.
+        from app.database import get_session_factory
+
+        observer = harness_session_manager.observer_for(project_id, session_id, run_id)
+        if observer:
+            observer.pending_write_since = time.monotonic()
+        try:
+            while pending_facts:
+                async with get_session_factory()() as fact_db:
+                    await _flush_pending_facts(fact_db, wait=True)
+                await notify_execution_observers()
+        finally:
+            if observer:
+                observer.pending_write_since = None
+
+    async def _cancel_writer() -> None:
+        if writer is not None:
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
 
     async def _flush_pending_facts(fact_db: AsyncSession, *, wait: bool) -> bool:
         while pending_facts:
@@ -1477,6 +1530,8 @@ async def execute_local_turn(
         """Commit pending facts and refresh the turn's view before settlement."""
         from app.database import get_session_factory
 
+        if writer is not None:
+            await writer
         async with get_session_factory()() as fact_db:
             await _flush_pending_facts(fact_db, wait=True)
         # 摄取在另一个 session 里提交；这一轮手上的 ORM 对象是提交**之前**的
@@ -1492,6 +1547,7 @@ async def execute_local_turn(
             await db.refresh(run_row)
 
     async def ingest_harness_protocol(event: dict) -> None:
+        nonlocal writer
         if event.get("type") == "token_delta":
             text = event.get("text")
             if isinstance(text, str) and text:
@@ -1515,12 +1571,18 @@ async def execute_local_turn(
         # The conversation consumes transcript references in wire order.
         from app.database import get_session_factory
 
+        pending_facts.append({key: event[key] for key in (
+            "type", "request_id", "transcript_path", "byte_start", "byte_end",
+        ) if key in event})
+        if writer is not None:
+            if not writer.done():
+                return
+            await writer
+            writer = None
         async with get_session_factory()() as fact_db:
-            pending_facts.append({key: event[key] for key in (
-                "type", "transcript_path", "byte_start", "byte_end",
-            ) if key in event})
             recorded = await _flush_pending_facts(fact_db, wait=False)
         if not recorded:
+            writer = asyncio.create_task(_retry_pending_facts())
             await on_progress({
                 "event": "execution.record_pending",
                 "detail": say({
@@ -1545,7 +1607,10 @@ async def execute_local_turn(
             context=fact_context,
             event=event,
             harness_states=harness_states,
+            run_created_at=run_created_at,
         )
+        if native_event is None:
+            return
         if (native_event.get("event") == "workspace_changed"
                 and not native_event.get("internal_only")):
             # Runtime bookkeeping is already ingested as durable internal
@@ -1990,6 +2055,8 @@ async def execute_local_turn(
             rejoin=rejoin,
             language=language,
             system_continuation=system_continuation,
+            **({"research_context": admitted_command.payload["researchContext"]}
+               if admitted_command and admitted_command.payload.get("researchContext") else {}),
             **({"research_deadline": research_deadline} if research_deadline else {}),
             **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
         )
@@ -2362,12 +2429,14 @@ async def execute_local_turn(
             **({"research_deadline": research_deadline} if research_deadline else {}),
         }
     except asyncio.CancelledError:
+        await _cancel_writer()
         # Task cancellation is reserved for App Server shutdown. A browser/SSE
         # disconnect never cancels this server-owned task. Explicit interruption
         # produces a worker-owned execution result.
         await db.rollback()
         raise
     except Exception as exc:
+        await _cancel_writer()
         # 主键从身份映射里取，**不读属性**。回滚会让这一轮手上的 ORM 对象全部
         # 过期（flush 失败时回滚之前就已经过期了），此后读 `command.id` 是一次
         # 惰性刷新 —— 在 async 会话上那是 MissingGreenlet：fail-loud 记账自己

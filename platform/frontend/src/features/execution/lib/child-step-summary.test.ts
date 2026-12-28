@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { childQuickFiles, cleanNarrationSnippet, summarizeChildStep } from "./child-step-summary.ts";
+import { buildChildTimeline } from "./run-activity-timeline.ts";
 import type {
   RunActivityNarration,
   RunActivityStep,
@@ -43,7 +44,7 @@ test("cleanNarrationSnippet strips markdown headers, bold, code fences, and tabl
   assert.equal(cleanNarrationSnippet(raw), "裁决：稿件数字正确，审稿人的数值主张不成立");
 });
 
-test("running child surfaces latest human narration as headline and active tool as liveAction", () => {
+test("running child keeps its notes in the drawer and shows only the current action in chat", () => {
   const step: RunActivityStep = {
     id: "step-analysis-1",
     kind: "child",
@@ -57,24 +58,35 @@ test("running child surfaces latest human narration as headline and active tool 
       tool(20, "运行 Python 核验脚本", "running"),
     ],
   };
-  const summary = summarizeChildStep(
-    step,
-    [
-      narration(11, 1, "先读取审稿意见与稿件原始数据。"),
-      narration(19, 4, "已复现头条数字，现在独立核查代理指标的分位点计算。"),
-    ],
-    [change(18, ["plan/verify/check_quantiles.py"])],
-    "zh",
-  );
-  assert.equal(summary.headline, "已复现头条数字，现在独立核查代理指标的分位点计算。");
-  assert.equal(summary.liveAction, "正在执行 Python 分析");
-  assert.equal(summary.lastNarrationTurn, 4);
+  const notes = [
+    narration(11, 1, "先读取审稿意见与稿件原始数据。"),
+    narration(19, 4, "已复现头条数字，现在独立核查代理指标的分位点计算。"),
+  ];
+  const summary = summarizeChildStep(step, notes, [change(18, ["plan/verify/check_quantiles.py"])], "zh");
+  assert.equal(summary.headline, "正在执行 Python 分析");
+  assert.equal(summary.hasDetails, true);
   assert.equal(summary.actionCount, 2);
   assert.equal(summary.changedFileCount, 1);
-  assert.equal(summary.recentMilestones.length, 2);
+  assert.doesNotMatch(JSON.stringify(summary), /复现头条数字|先读取审稿意见/);
+  assert.deepEqual(buildChildTimeline(step, notes).flatMap(item =>
+    item.kind === "narration" ? [item.narration] : []), notes);
 });
 
-test("completed child prefers conclusion narration over ugly internal review JSON filenames", () => {
+test("the card opens for just a conclusion or a note, including a dispatch without any tools", () => {
+  const step: RunActivityStep = {
+    id: "review", kind: "child", sequence: 10, runId: CHILD, dispatchStart: 10,
+    status: "completed", tools: [],
+  };
+  const note = narration(12, 3, "只有节点记录。");
+  const earlier = narration(8, 3, "上次派发。");
+  assert.equal(summarizeChildStep(step, [earlier], [], "zh").hasDetails, false);
+  assert.equal(summarizeChildStep(step, [note], [], "zh").hasDetails, true);
+  const summary = summarizeChildStep({ ...step, summary: "这里有未经确认的结论。" }, [], [], "zh");
+  assert.equal(summary.hasDetails, true);
+  assert.equal(summary.headline, undefined);
+});
+
+test("completed child keeps conclusions and internal review files out of the collapsed card", () => {
   const step: RunActivityStep = {
     id: "step-review-1",
     kind: "child",
@@ -92,7 +104,8 @@ test("completed child prefers conclusion narration over ugly internal review JSO
     ],
     "zh",
   );
-  assert.equal(summary.headline, "裁决：稿件数字正确，唯一缺陷是归档缺键");
+  assert.equal(summary.headline, undefined);
+  assert.equal(summary.hasDetails, true);
   assert.equal(summary.changedFileCount, 0, "内部 review_critique JSON 不计入用户可见交付文件数");
 });
 

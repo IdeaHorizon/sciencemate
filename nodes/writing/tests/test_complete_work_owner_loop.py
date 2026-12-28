@@ -38,6 +38,8 @@ class WorkScript:
         self.pause_author = pause_author
         self.author_calls, self.reviewer_calls = [], []
         self.analysis_calls = []
+        self.editor_calls = []
+        self.editor_actions = []
         self.review_steps, self.asked = 0, False
 
     async def chat(self, messages, **kwargs):
@@ -69,6 +71,17 @@ class WorkScript:
                 return response("report_scientific_assessment", {"assessment": "Actual scoped fixture assessment; no scientific approval. Use the existing evidence, no new experiment needed.",
                     "disposition": "unresolved", "basis": "existing_evidence", "evidence_paths": [str(self.evidence)]}, call_id="actual-scoped-analysis")
             return response(text="Actual scoped fixture assessment saved")
+        if state.node_type == "editor":
+            self.editor_calls.append(state.run_id)
+            if len(self.editor_calls) == 1:
+                return response("editor_plan", {"diagnosis": "The fixture is readable.",
+                    "plan": "Preserve the short text."}, call_id="editor-read")
+            return response("editor_submit", {"edits": [], "questions": [],
+                "publication_review": {"contribution": "Lifecycle exercise.",
+                    "argument": "No scientific inference needed.",
+                    "evidence": "Original fixture.",
+                    "displays": "Check manuscript width.",
+                    "actions": self.editor_actions}}, call_id="editor-retain")
         assert state.node_type == "_reviewer"
         self.reviewer_calls.append(state.run_id)
         if self.pause_science and not self.asked:
@@ -208,6 +221,9 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
             return response(text="Same author continues after the actual native opinion.")
 
     script = RenderScript(evidence)
+    if scenario == "source":
+        script.editor_actions = [{"owner": "writing", "location": "Page one",
+            "problem": "The rule protrudes.", "request": "Check its printed width."}]
     monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: script)
     visual = ModuleType("nodes.writing.visual_work")
     async def unavailable(state, *, phase_key):
@@ -218,6 +234,18 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
     assert result["status"] == "success", result
     work = json.loads((parent.root.parent / result["child_run_id"] / "writing_execution.json").read_text())
     checkpoint = work["first_render_delivery"]
+    assert work["editorial"]["reason"] == "no_change"
+    assert len(script.editor_calls) == 2
+    assert ("publication_revision:0" in work["stage_results"]) == (scenario == "source")
+    root = parent.root.parent / result["child_run_id"]
+    proofs = json.loads((root / "writing_proofs_0.json").read_text())
+    assert set(proofs) == {"selected", "submitted_to_review", "final"}
+    assert proofs["final"]["document"]["status"] == "current"
+    assert proofs["final"]["document"]["visual"]["status"] == "unverified"
+    frozen = json.loads((root / "runtime_phases.json").read_text())["phases"]["editor:0"]
+    packet = frozen["intent"]["node_inputs"]["editing"]
+    assert packet["publication"]["document"]["pdf_sha256"] == proofs["selected"]["document"]["pdf_sha256"]
+    assert set(script.editor_calls) == {work["editorial"]["child_run_id"]}
     if pending:
         assert len(set(script.reviewer_calls)) == 2
         assert work["scientific_read"]["review_subject_mode"] == "source_only"
@@ -309,6 +337,7 @@ async def test_local_and_legacy_work_is_not_expanded_by_a_complete_existing_manu
     author_root = parent.root.parent / result["child_run_id"]
     assert not (author_root / "runtime_phases.json").exists()
     assert not (author_root / "writing_execution.json").exists()
+    assert "writing_editorial_context" not in (author_root / "transcript.jsonl").read_text()
     assert {p.relative_to(parent.project_worktree).as_posix(): p.read_bytes()
             for p in (parent.project_worktree / "paper/manuscript").rglob("*") if p.is_file()} == original
 

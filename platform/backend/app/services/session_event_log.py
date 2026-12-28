@@ -18,21 +18,43 @@ worker 侧 `platform_runtime.JsonlEmitter` 现在把每条事件先 append 进
 2. **偏移单调、不猜**。返回的偏移永远指向"已完整消费的最后一个换行之后"。
    调用方拿它当断点，重连不丢不重。
 
-## 偏移存在哪
-
-**不存第二份。** 后端 ingest 已经按 `(file_identity, byte_offset)` 做幂等
-（`uq_events_raw_source`），"读到哪了"可以从已入库的事件现算 —— 存一列
-就是第二个真相源，而它一定会和事件表分叉，且分叉时谁都不报错
-（[[feedback_verdict_vs_evidence]] 的同款：判决不可持久化）。本模块因此
-**只接收**起始偏移、**只返回**新偏移，不自己决定它存在哪。
+回放器只在完整前缀已提交后保存读取位置。事件源键仍负责幂等，不能用
+实时事件的最大 offset 代替回放断点，前面可能有尚未写入的缺口。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+EVENT_BATCH_BYTES = 8 * 1024 * 1024
+
+
+def names_another_run(request_id: object, run_id: str) -> bool:
+    """Only turn/run_unattended RPCs encode a platform run. Answers use fresh UUIDs."""
+    return (
+        isinstance(request_id, str)
+        and request_id.startswith(("turn-run_", "unattended-run_"))
+        and request_id not in (f"turn-{run_id}", f"unattended-{run_id}")
+    )
+
+
+def emitted_since(value: object, created: datetime | None) -> bool:
+    """Compare the worker envelope time with a run's creation time (legacy naive UTC)."""
+    try:
+        emitted_at = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return False
+    if emitted_at.tzinfo is None:
+        emitted_at = emitted_at.replace(tzinfo=UTC)
+    if created is not None and created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    return created is None or emitted_at >= created
 
 
 @dataclass(frozen=True)
@@ -49,9 +71,10 @@ class EventBatch:
     #: 文件当前是否比给的起始偏移还短 —— 说明它被换过（新 worker 重建了
     #: 会话目录）。调用方据此决定是从头读还是判成新会话，本模块不替它猜。
     truncated: bool = False
+    ends: list[int] = field(default_factory=list)  # absolute byte ends of parsed records
 
 
-def read_events(path: Path, *, offset: int = 0, max_bytes: int = 8 * 1024 * 1024) -> EventBatch:
+def read_events(path: Path, *, offset: int = 0, max_bytes: int = EVENT_BATCH_BYTES) -> EventBatch:
     """从 `offset` 续读 `path`。文件不存在 → 空批次，偏移原样返回。
 
     `max_bytes` 是单次读取上限：恢复一个跑了几小时的 session 时，事件文件
@@ -79,11 +102,14 @@ def read_events(path: Path, *, offset: int = 0, max_bytes: int = 8 * 1024 * 1024
 
     events: list[dict[str, Any]] = []
     malformed = 0
-    for raw in complete.decode("utf-8", "replace").splitlines():
+    ends: list[int] = []
+    position = offset
+    for raw in complete.split(b"\n"):
+        position += len(raw) + 1
         if not raw.strip():
             continue
         try:
-            record = json.loads(raw)
+            record = json.loads(raw.decode("utf-8", "replace"))
         except json.JSONDecodeError:
             malformed += 1
             continue
@@ -91,7 +117,8 @@ def read_events(path: Path, *, offset: int = 0, max_bytes: int = 8 * 1024 * 1024
             malformed += 1
             continue
         events.append(record)
-    return EventBatch(events=events, offset=offset + consumed, malformed=malformed)
+        ends.append(position)
+    return EventBatch(events=events, offset=offset + consumed, malformed=malformed, ends=ends)
 
 
 def registry_row(lock_path: Path) -> dict[str, Any]:
@@ -107,3 +134,84 @@ def registry_row(lock_path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return record if isinstance(record, dict) else {}
+
+
+def journal_cursor(path: Path, request_id: str, offset: int) -> dict | None:
+    """Bind a consumed prefix to this RPC and file, including copy-truncate detection."""
+    try:
+        with path.open("rb") as source:
+            stat = os.fstat(source.fileno())
+            if not 0 < offset <= stat.st_size:
+                return None
+            digest = hashlib.sha256(source.read(min(4096, offset)))
+            source.seek(max(0, offset - 4096))
+            tail = source.read(min(4096, offset))
+            if not tail.endswith(b"\n"):
+                return None
+            digest.update(tail)
+            return {
+                "request": request_id,
+                "file": f"{stat.st_dev:x}:{stat.st_ino:x}",
+                "offset": offset,
+                "anchor": digest.hexdigest(),
+            }
+    except OSError:
+        return None
+
+
+def resume_offset(path: Path, request_id: str, saved: object) -> int:
+    if not request_id or not isinstance(saved, dict) or saved.get("request") != request_id:
+        return 0
+    offset = saved.get("offset")
+    if type(offset) is int and saved == journal_cursor(path, request_id, offset):
+        return offset
+    return 0
+
+
+def reverse_control_events(path: Path):
+    """Read complete RPC boundaries newest first without decoding transcript payloads."""
+    with path.open("rb") as source:
+        end = source.seek(0, os.SEEK_END)
+        carry = b""
+        incomplete = True
+        while end:
+            start = max(end - 256 * 1024, 0)
+            source.seek(start)
+            parts = source.read(end - start).split(b"\n")
+            position = end + len(carry)
+            parts[-1] += carry
+            carry = parts[0] if start else b""
+            if len(carry) > EVENT_BATCH_BYTES:
+                raise ValueError("Worker journal line exceeds the protocol budget")
+            for line in reversed(parts[1:] if start else parts):
+                if incomplete:
+                    incomplete = False
+                elif any(key in line for key in (b'"started"', b'"result"', b'"error"')):
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        event = None
+                    if isinstance(event, dict) and event.get("type") in {
+                        "started",
+                        "result",
+                        "error",
+                    }:
+                        yield position + 1, event
+                position -= len(line) + 1
+            end = start
+
+
+def previous_turn_end(path: Path, request_id: str, created: datetime | None) -> int:
+    """For legacy unrotated logs, seek behind the current serial conversation.
+
+    Inner unattended operations emit multiple 'started' records with the same
+    RPC. Only a different turn's terminal before this run is a safe boundary.
+    """
+    if not request_id or not created or path.stat().st_size <= EVENT_BATCH_BYTES:
+        return 0
+    for end, event in reverse_control_events(path):
+        if event["type"] != "result" or event.get("request_id") == request_id:
+            continue
+        if emitted_since(event.get("at"), None) and not emitted_since(event.get("at"), created):
+            return end
+    return 0

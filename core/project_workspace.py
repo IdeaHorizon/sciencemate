@@ -160,9 +160,10 @@ def validate_deliverable_projection(project_root, node_type: str, rel_path: str)
     return rel.as_posix()
 
 
-def project_deliverable(state, path: str, content: str) -> str:
+def project_deliverable(state, path: str, content: str, *, artifact_id: str | None = None) -> str:
     """Publish already saved text without granting the model general write access."""
-    from core.kb_history import atomic_write
+    from core.workspace_files import publish_text
+    from core.side_effect_contract import requires_new_evidence
     from core.sandbox import delivery_path_authorized
     from core.side_effect_contract import promised_read_only, refuse_user_source_write
 
@@ -172,7 +173,20 @@ def project_deliverable(state, path: str, content: str) -> str:
     target = root / relative
     if not delivery_path_authorized(state, root, target):
         raise ProjectWorkspaceError(f"交付路径没有写权限：{relative!r}")
-    atomic_write(target, content.encode("utf-8"))
+    # A named handoff gives the artifact a publication slot, never ownership
+    # of whatever a producer (or the user) happened to place at that path.
+    # Only a completed publication can authorize the next revision. In
+    # particular, saving a ledger version after a conflict cannot claim it.
+    prior = state.hook_state.get("_published_deliverable") or {}
+    owned = (artifact_id and prior.get("artifact_id") == artifact_id
+             and prior.get("path") == relative)
+    digest = publish_text(checked_output_path(target), content,
+                          exclusive=requires_new_evidence(state, target),
+                          previous_digest=prior.get("sha256") if owned else None)
+    if artifact_id:
+        state.hook_state["_published_deliverable"] = {
+            "artifact_id": artifact_id, "path": relative, "sha256": digest,
+        }
     return relative
 
 
@@ -239,7 +253,17 @@ def bind_project_workspace(state: Any, project_worktree: Path | str | None) -> N
     top = Path(_git(root, "rev-parse", "--show-toplevel").strip()).resolve()
     if top != root:
         raise ProjectWorkspaceError("Project workspace must be the Git worktree root")
-    owned = _NODE_WORKSPACES.get(canonical_node_type(str(state.node_type)))
+    node_type = canonical_node_type(str(state.node_type))
+    if node_type == "editor":
+        # Preserve the research identity on creation and resume. No directory
+        # in the project belongs to the editor, even under runs/extensions/.
+        # The usual unbound work and record directories live inside state.root.
+        state.project_worktree = root
+        state.workspace_root = None
+        state.workspace_relative_path = None
+        state.workspace_records_dir = None
+        return
+    owned = _NODE_WORKSPACES.get(node_type)
     if owned is None:
         # Unknown extension nodes get an isolated run directory.  They cannot
         # silently claim one of the six scientific owners' stable roots.
@@ -283,6 +307,14 @@ def bind_project_workspace(state: Any, project_worktree: Path | str | None) -> N
     state.hook_state["_project_workspace_expected_head"] = _git(root, "rev-parse", "HEAD").strip()
 
 
+def _scratch_scope(state: Any) -> str:
+    if getattr(state, "node_type", "") == "_orchestrator":
+        scope = (getattr(state, "hook_state", None) or {}).get("_conversation_workspace")
+        if scope:
+            return hashlib.sha256(scope.encode()).hexdigest()[:24]
+    return ""
+
+
 def run_scratch_directory(state: Any) -> Path:
     r"""Stable private scratch, compact enough for Windows process cwd.
 
@@ -291,9 +323,15 @@ def run_scratch_directory(state: Any) -> Path:
     scratch under the Project's already ignored runtime tree when needed.
     """
     path = Path(state.root) / "scratch"
+    scope = _scratch_scope(state)
+    if scope:
+        path /= scope
+        if path.resolve(strict=False) != Path(state.root).resolve() / "scratch" / scope:
+            raise ProjectWorkspaceError("Research scratch directory was redirected")
     project = getattr(state, "project_worktree", None)
     if sys.platform == "win32" and len(str(path)) >= 248 and project is not None:
-        key = hashlib.sha256(str(Path(state.root).resolve()).encode("utf-8")).hexdigest()[:24]
+        identity = str(Path(state.root).resolve()) + ("/" + scope if scope else "")
+        key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
         path = Path(project) / ".research" / "runtime" / "cwd" / key
     return path
 
@@ -302,6 +340,8 @@ def private_run_roots(state: Any) -> tuple[Path, ...]:
     root = Path(state.root).resolve(strict=False)
     if str(getattr(state, "node_type", "")) in _SCRATCH_ANCHORED:
         scratch = run_scratch_directory(state).resolve(strict=False)
+        if _scratch_scope(state):
+            return (scratch,)
         if not scratch.is_relative_to(root):
             return root, scratch
     return (root,)
@@ -404,10 +444,7 @@ class _Candidates(NamedTuple):
     """一个相对路径可能指向哪里。
 
     `tried` 按**优先级**排（第一个存在的胜出）；`default` 是都不存在时的落点 ——
-    这两件事必须分开写。它们通常相同（自己的目录既是首选、也是报错该指向的地方），
-    但显式 `project/` 前缀正好相反：调用方点名要 Project 根，工作目录下的同名目录
-    只是兼容性优先，**都不存在时该落在根上**。把 default 写死成"第一个"会把这条
-    路径悄悄改掉（写交付文件时落进 `<node>/project/…`，而且不报错）。
+    显式 `project/` 和 `workspace/` 都只有一个候选，读写指向同一处。
     """
 
     tried: list[Path]
@@ -464,15 +501,22 @@ def _relative_candidates(
             (project_root / Path(*parts[1:])).resolve(strict=False)
             if len(parts) > 1 else project_root
         )
-        out.append(rooted)
-        # ⚠️ default 是 rooted，不是 out[0]：调用方点名了 Project 根，工作目录下
-        # 的同名目录只是兼容性优先。都不存在时落回工作目录 = 悄悄改掉交付写路径。
-        return _Candidates(out, rooted)
+        return _only(rooted)
     if write:
+        # If reading this exact name would find a project file, do not silently
+        # create a node-local shadow. An existing directory alone is harmless.
+        if ".." not in parts and not out[0].exists():
+            other = (project_root / path).resolve(strict=False)
+            if other != out[0] and other.is_relative_to(project_root) and other.is_file():
+                raise ProjectWorkspaceError(
+                    f"相对路径 {str(path)!r} 读取的是已有项目文件，写入却会在节点目录另建同名文件。"
+                    f"请明确使用 project/{path.as_posix()} 指定原件，"
+                    f"或 workspace/{path.as_posix()} 指定节点副本。写入仍须在授权范围内。"
+                )
         return _Candidates(out, out[0])
 
     # ── 以下只在读侧 ──────────────────────────────────────────────────
-    if str(getattr(state, "node_type", "")) in _SCRATCH_ANCHORED:
+    if not _scratch_scope(state) and str(getattr(state, "node_type", "")) in _SCRATCH_ANCHORED:
         # Existing absolute receipts keep their old paths. A relative read can
         # still find a pre-upgrade draft without moving any historical bytes.
         out.append((Path(state.root) / "scratch" / path).resolve(strict=False))
@@ -644,12 +688,13 @@ def resolve_tool_path(state: Any, value: str, *, write: bool = False, publish_ma
                 if path.parts and path.parts[0] == "workspace":
                     path = Path(*path.parts[1:]) if len(path.parts) > 1 else Path(".")
                 resolved = (working_directory(state, create=False) / path).resolve(strict=False)
-        writable = model_path_is_writable(state, resolved)
         if project is not None:
             from core.side_effect_contract import promised_read_only, refuse_user_source_write
             project_root = Path(project).resolve()
             if resolved.is_relative_to(project_root):
                 refuse_user_source_write(promised_read_only(state), resolved.relative_to(project_root).as_posix())
+        writable = model_path_is_writable(state, resolved, create_only=True)
+        if project is not None:
             if (root_file and same_node(state.node_type, "_orchestrator")
                     and (path.parts == ("project", path.name)
                          or (path.is_absolute() and path.parent.resolve() == project_root))):
@@ -723,6 +768,52 @@ def resolve_tool_path(state: Any, value: str, *, write: bool = False, publish_ma
             "论文库中的 PDF、抽取文本和索引可用 read_file / search_files / list_files 只读访问。"
         )
     return resolved
+
+
+def private_node_work_directory(state: Any) -> Path:
+    """Location of temporary node work, including untrusted extracted inputs."""
+    return run_scratch_directory(state) / "node-work"
+
+
+def checked_output_path(path: Path) -> Path:
+    """Reject aliases in an already authorized, canonical host output tree."""
+    if path.resolve() != path:
+        raise ProjectWorkspaceError(f"Output path was redirected: {path}")
+    if path.exists() and not path.is_dir():
+        if not path.is_file() or path.stat().st_nlink != 1:
+            raise ProjectWorkspaceError(f"Output path is not a standalone file: {path}")
+        if not os.access(path, os.W_OK) or not path.stat().st_mode & 0o222:
+            raise ProjectWorkspaceError(f"Output path is read-only: {path}")
+    return path
+
+
+def mutable_node_path(state: Any, target: Path) -> Path:
+    """Place replaceable node work in private scratch during a read-only request.
+
+    The caller supplies a normal, node-owned path. Never redirect an explicit
+    delivery, a different node's file or a user-provided source into scratch.
+    """
+    from core.sandbox import SandboxContractError, model_path_is_writable
+    from core.side_effect_contract import promised_read_only
+
+    root = working_directory(state, create=False).absolute()
+    path = Path(target).absolute()
+    try:
+        relative = path.relative_to(root if path.is_relative_to(root) else root.resolve())
+    except ValueError as exc:
+        raise ProjectWorkspaceError(f"Work path is outside this node's workspace: {target}") from exc
+    if promised_read_only(state):
+        root = private_node_work_directory(state)
+        if root.is_symlink():
+            raise ProjectWorkspaceError("The private node work directory was redirected")
+    path = root.resolve() / relative
+    try:
+        writable = model_path_is_writable(state, path)
+    except SandboxContractError as exc:
+        raise ProjectWorkspaceError(str(exc)) from exc
+    if ".." in relative.parts or not writable:
+        raise ProjectWorkspaceError(f"Work path is redirected or outside the allowed scope: {target}")
+    return checked_output_path(path)
 
 
 def prepare_execution_directory(state: Any, value: Path | str) -> Path:
@@ -1540,12 +1631,11 @@ def _is_internal_bookkeeping(path: str) -> bool:
 # 里的证据 —— 用户的源码一个字没动。「没改源码」被简写成了「没改文件」，而当时
 # 唯一的判据只认 `.research/`，节点证据反而全被算成「用户文件」。
 #
-# 裁决：三类，判据只按前缀，只在这里算一次 —— 收尾核对、子节点汇总、Reviewer 的
-# 副作用检查、终稿陈述、只读禁写都调这一个函数。
+# 对账时按前缀分三类。写入授权另查目标是否已存在，不能把目录归属当成文件归属。
 #   用户源文件  不属于任何节点作用域、也不是 .research 的路径（项目根的普通文件、
 #               用户带进来的源码）。只读约束下禁写。
 #   节点证据    某个节点 `workspace_prefix` 下的路径（_NODE_WORKSPACES 表，
-#               含扩展节点的 runs/extensions/）。只读约束下照写，但照数。
+#               含扩展节点的 runs/extensions/）。只读约束下只可新建，照数。
 #   .research   平台记账（_INTERNAL_WORKSPACE_PREFIXES）。照写，照数。
 # run 目录里的东西（scratch、transcript、运行日志）不在 Project 里，根本不进这三类。
 USER_SOURCE = "user_source"
@@ -1621,6 +1711,9 @@ def observe_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
 
 def request_completion_checkpoint(state: Any, status: str) -> dict[str, Any] | None:
     """Ask the owning Platform to checkpoint a completed node's dirty paths."""
+    if getattr(state, "node_type", None) == "editor":
+        # A private candidate cannot request publication of pending knowledge.
+        return None
     from core.workspace_runtime import identity
     from core.workspace_files import recover
     recover(state)

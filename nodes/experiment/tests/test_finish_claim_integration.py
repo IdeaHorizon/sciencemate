@@ -79,6 +79,33 @@ def _close(state, methods, *, outcome="success"):
     ))
 
 
+def _evidence_index(log):
+    return log.split("## 证据索引", 1)[1].split("\n## ", 1)[0]
+
+
+def test_one_readable_report_locates_execution_and_field_in_the_same_delivery(tmp_path):
+    state = _bound_state(tmp_path)
+    path = _produce_result(state)
+    receipt = _close(state, _methods(path))
+    ids = receipt["artifact_ids"]
+    assert set(ids) == {"experiment_log", "clean_results", "raw_results"}
+    clean = json.loads(state.read_artifact(ids["clean_results"])["content"])
+    raw = json.loads(state.read_artifact(ids["raw_results"])["content"])
+    report = state.read_artifact(ids["experiment_log"])["content"]
+    assert raw["delivery"] == clean["delivery"] and clean["delivery"]["delivery_id"] in report
+    assert report.index("## 科学报告") < report.index("Sample-count evidence") < report.index("## 工程报告")
+    assert report.index("## 工程报告") < report.index("## 证据索引") < report.index("## Formal input")
+    assert report.count("## 证据索引") == 1 and "/sample_count` = 42" in report
+    assert "工具操作 1 项" in report and "退出码为 0 的有 1 项" in report
+    assert "clean_results.actions" in report and "raw_results.ledger_records" in report
+    assert "写入记录 `actions[0]`" in report
+    observed = clean["evaluation"]["claim_evidence"]["items"][0]["observations"][0]
+    assert observed["producer"] == clean["actions"][0]["action_id"]
+    assert clean["delivery"]["formal_input"]["binding"]["content_hash"][:12] in report
+    assert clean["actions"][0]["command"] == "make" and path.read_bytes() == DATA
+    assert not any(r.get("tool") == "finish.check" for r in raw["ledger_records"])
+
+
 def test_core_reads_count_observed_in_produced_file_even_below_threshold(tmp_path):
     state = _bound_state(tmp_path)
     path = _produce_result(state)
@@ -93,6 +120,33 @@ def test_core_reads_count_observed_in_produced_file_even_below_threshold(tmp_pat
     for artifact_id in receipt["artifact_ids"].values():
         assert state.read_artifact(artifact_id)["metadata"]["frozen"]
     assert path.read_bytes() == DATA
+
+
+def test_engineering_summary_bounds_history_preserves_unknowns_and_does_not_copy_commands():
+    from copy import deepcopy
+    from nodes.experiment.tools import delivery_report
+
+    sample = {
+        "delivery": {"outcome": "blocked", "formal_input": {"status": "none"},
+                     "gaps": [{"name": "x"}], "contradictions": []},
+        "actions": [{"tool": "safe_run_bash", "command": "secret", "exit_code": 1}] * 500
+                   + [{"tool": "finish.check", "exit_code": None}],
+        "jobs": [{"state": "unknown", "terminal": {"derived_state": "COMPLETED", "exit_code": 0}},
+                 {"state": "absent"}, {"state": "terminal", "terminal": {"derived_state": "CANCELLED"}}],
+        "evaluation": {"required_total": 0, "checks": [
+            {"source": "model_interpretation", "passed": False, "evidence": {"executed": False}},
+            {"source": "model_interpretation", "passed": False, "evidence": {"executed": None}},
+            {"source": "model_interpretation", "passed": False, "applicable": False},
+        ]},
+    }
+    before = deepcopy(sample)
+    section = "\n".join(delivery_report.engineering(sample))
+    assert sample == before and "secret" not in section and len(section) < 1300
+    assert "非零 500 项" in section and "actions[500]" in section
+    assert "状态未知" in section and "确认未入队" in section and "COMPLETED" not in section
+    assert "终态 CANCELLED，未记录退出码" in section and "1 项还不能确认" in section
+    assert "确认执行 0 项，确认未执行 1 项，执行情况未知 1 项" in section
+    assert "补充核查通过 0/2 项" in section and "0/0" not in section
 
 
 def test_verified_measurement_and_comparison_audit_share_the_frozen_delivery(tmp_path):
@@ -221,6 +275,71 @@ def test_changed_produced_json_is_rechecked_and_original_delivery_is_preserved(t
     assert declared_measurements(state)["sample_count"]["value"] == 83
     previous = next(row for row in state.artifact_versions(log_id) if row["version"] == first_log["version"])
     assert previous["content"] == first_log["content"]
+    assert "/sample_count` = 42" in _evidence_index(previous["content"])
+    current = _evidence_index(state.read_artifact(log_id)["content"])
+    assert "/sample_count` = 83" in current and "= 42" not in current
+    assert "本轮产物" in current and "count.json" in current
+
+
+@pytest.mark.parametrize("same_measurement", [False, True])
+def test_replayed_receipt_reads_its_own_report_not_the_current_head(tmp_path, monkeypatch, same_measurement):
+    from core import approvals, prereg_commitments
+
+    state = _bound_state(tmp_path)
+    path = _produce_result(state)
+    args = dict(outcome="success", summary="First count", verification=_methods(path))
+    state._tool_dispatches = {"first": "original-dispatch"}
+    with approvals.invocation(state, "finish", args, call_id="first"):
+        first = asyncio.run(finish._finish(state, **args))
+    original = finish._model_finish_receipt(first, state=state)
+    assert original["claim_observations"]["measurements_visible_in_core"] == 1
+    new_bytes = b'{"sample_count":42}' if same_measurement else b'{"sample_count":83}'
+    _produce(state, ledger.open_ledger(state, write=True), "build/count.json", new_bytes)
+    revised = _close(state, _methods(path) if same_measurement else [], outcome="partial")
+    assert revised["revision"] == 2 and revised["artifact_ids"] == first["artifact_ids"]
+    if same_measurement:
+        assert declared_measurements(state)["sample_count"]["value"] == 42
+    monkeypatch.setattr(prereg_commitments, "declared_measurements",
+                        lambda state: pytest.fail("A historical claim cannot use the live Core projection"))
+    replay = finish._model_finish_receipt(first, state=state)
+    recovered = finish._recover_finish(args, state=state, tool_call_id="first")["result"]
+    assert recovered["claim_observations"] == replay["claim_observations"]
+    assert recovered["verification_observations"] == replay["verification_observations"]
+    assert replay["claim_observations"]["counts"] == original["claim_observations"]["counts"]
+    assert replay["verification_observations"] == original["verification_observations"]
+    assert replay["claim_observations"]["core_visibility"] == "not_assessed"
+    assert "measurements_visible_in_core" not in replay["claim_observations"]
+    assert replay["verification_observations"]["details_version"] == 1
+    assert (replay["verification_observations"]["details_sha256"]
+            == first["artifact_identities"]["clean_results"]["content_hash"])
+    assert path.read_bytes() == new_bytes
+    assert len([r for r in ledger.open_ledger(state).records() if r["kind"] == "finish"]) == 2
+
+
+def test_report_projection_fails_visibly_without_falling_back_to_current_body(tmp_path, monkeypatch):
+    state = _bound_state(tmp_path)
+    first = asyncio.run(finish._finish(
+        state, outcome="success", summary="First count", verification=_methods(_produce_result(state))))
+    clean_id = first["artifact_ids"]["clean_results"]
+    clean = state.artifact_version(clean_id, 1)
+    for bad, reason in [
+        (None, "report_unavailable"),
+        ({**clean, "content": ""}, "report_unavailable"),
+        ({**clean, "version": 2}, "report_identity_mismatch"),
+        ({**clean, "name": "other"}, "report_identity_mismatch"),
+        ({**clean, "produced_by_run_id": "other"}, "report_identity_mismatch"),
+        ({**clean, "metadata": {**clean["metadata"], "frozen": False}}, "report_identity_mismatch"),
+        ({**clean, "metadata": {**clean["metadata"], "delivery_id": "other"}}, "report_identity_mismatch"),
+        ({**clean, "content_hash": "0" * 64}, "report_hash_mismatch"),
+        ({**clean, "content": clean["content"] + " "}, "report_hash_mismatch"),
+    ]:
+        monkeypatch.setattr(state, "artifact_version", lambda *args: bad)
+        receipt = finish._model_finish_receipt(first, state=state)
+        assert receipt["status"] == "success" and "claim_observations" not in receipt
+        assert receipt["verification_observations"]["reason"] == reason
+    legacy = finish._model_finish_receipt({**first, "artifact_identities": {}}, state=state)
+    assert legacy["verification_observations"]["status"] == "unavailable"
+    assert "claim_observations" not in legacy
 
 
 def test_resume_of_prepared_legacy_manifest_does_not_retroactively_attach_new_claims(tmp_path, monkeypatch):
@@ -284,10 +403,31 @@ def test_registered_old_source_can_be_inspected_without_claiming_a_new_measureme
     assert entry["object_kind"] == "existing_input_reference"
     assert entry["input_reference"]["role"] == "session_material"
     assert entry["content_verification"]["json_value"] == 42
+    report = state.read_artifact(receipt["artifact_ids"]["experiment_log"])["content"]
+    preview = _evidence_index(report)
+    assert "没有工具操作或受管作业记录" in report and "部分交付" in report
+    assert "已复现" not in report and "0/0" not in report
+    assert "已有输入" in preview and "本轮产物" not in preview
+    assert entry["identity_now"]["sha256"][:12] in preview
     assert not declared_measurements(state)
     records = ledger.open_ledger(state).records()
     assert not any(row["kind"] == "action_started" for row in records)
     assert material.absolute_path.read_bytes() == DATA
+
+
+def test_finite_field_in_nonstandard_json_is_locatable_but_never_recorded_as_a_reading(tmp_path):
+    state = _bound_state(tmp_path)
+    path = _produce(state, ledger.open_ledger(state, write=True), "build/old_grid.json",
+                    b'{"sample_count":42,"degenerate":Infinity}')
+    receipt = _close(state, _methods(path), outcome="partial")
+    assert receipt["status"] == "success", receipt
+    content = state.read_artifact(receipt["artifact_ids"]["clean_results"])["content"]
+    evaluation = json.loads(content)["evaluation"]
+    i = next(i for i, row in enumerate(evaluation["checks"]) if row["name"] == "task_verification_0")
+    assert not evaluation["checks"][i]["passed"]
+    preview = _evidence_index(state.read_artifact(receipt["artifact_ids"]["experiment_log"])["content"])
+    assert "old_grid.json" in preview and "/sample_count" in preview and f"evaluation.checks[{i}]" in preview
+    assert "未核实" in preview and "= 42" not in preview and not declared_measurements(state)
 
 
 @pytest.mark.parametrize("diagnostic_count,expected_status", [(0, "conflicting"), (321, "observed_result")])
@@ -312,6 +452,12 @@ def test_matching_totals_do_not_hide_conflicting_group_counts(tmp_path, diagnost
     assert total["status"] == "observed_result"
     assert organized["status"] == expected_status
     assert [o["json_value"] for o in organized["observations"]] == [321, diagnostic_count]
+    log = state.read_artifact(receipt["artifact_ids"]["experiment_log"])["content"]
+    preview = _evidence_index(log)
+    assert "items[1]" in preview and "main.json" in preview and "diagnostic.json" in preview
+    assert "/organized` = 321" in preview and f"/organized` = {diagnostic_count}" in preview
+    assert ("读数冲突" in preview) == (diagnostic_count == 0)
+    assert json.loads(log.split("## Observed claim evidence\n\n", 1)[1]) == [total, organized]
     assert receipt["claim_observations"]["counts"]["observed_result"] == (1 if diagnostic_count == 0 else 2)
 
 
@@ -342,6 +488,11 @@ def test_conditional_result_and_untriggered_missing_file_in_model_receipt(
     assert receipt["status"] == "success" and receipt["outcome"] == outcome, receipt
     assert receipt["verification_observations"]["not_passed"] == not_passed
     assert receipt["claim_observations"]["counts"] == {status: 1}
+    preview = _evidence_index(state.read_artifact(receipt["artifact_ids"]["experiment_log"])["content"])
+    assert "条件读数" in preview and f"/sample_count` = {sample_count}" in preview
+    assert ("补做证据不足" in preview) == (sample_count == 42)
+    assert ("未触发" in preview) == (sample_count == 200)
+    assert ("/fallback` = 3" in preview) == has_fallback
     assert not declared_discharges(state)
 
 

@@ -139,6 +139,10 @@ const TOOL_ACTIONS: readonly { match: RegExp; copy: ToolAction }[] = [
     copy: { action: { zh: "修改文件", en: "Edit file" }, running: { zh: "正在修改文件", en: "Editing file" } },
   },
   {
+    match: /^request_network_access$/,
+    copy: { action: { zh: "申请联网授权", en: "Request network access" }, running: { zh: "正在申请联网授权", en: "Requesting network access" } },
+  },
+  {
     match: /(^|_)run_bash$/,
     copy: { action: { zh: "运行命令", en: "Run command" }, running: { zh: "正在运行命令", en: "Running command" } },
   },
@@ -161,6 +165,22 @@ const TOOL_ACTIONS: readonly { match: RegExp; copy: ToolAction }[] = [
   {
     match: /^report_blocker$/,
     copy: { action: { zh: "报告阻碍", en: "Report a blocker" }, running: { zh: "正在报告阻碍", en: "Reporting a blocker" } },
+  },
+  {
+    match: /^editor_read$/,
+    copy: { action: { zh: "查阅稿件与材料", en: "Read manuscript and sources" }, running: { zh: "正在查阅稿件与材料", en: "Reading manuscript and sources" } },
+  },
+  {
+    match: /^editor_plan$/,
+    copy: { action: { zh: "拟定编辑方案", en: "Plan revisions" }, running: { zh: "正在拟定编辑方案", en: "Planning revisions" } },
+  },
+  {
+    match: /^editor_edit$/,
+    copy: { action: { zh: "修订稿件副本", en: "Edit manuscript copy" }, running: { zh: "正在修订稿件副本", en: "Editing manuscript copy" } },
+  },
+  {
+    match: /^editor_submit$/,
+    copy: { action: { zh: "交回候选稿", en: "Return candidate draft" }, running: { zh: "正在交回候选稿", en: "Returning candidate draft" } },
   },
   {
     match: /^draft_section$/,

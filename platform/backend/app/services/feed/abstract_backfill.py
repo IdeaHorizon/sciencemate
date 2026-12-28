@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
+from app.services.feed import project_work
 from app.services.feed.profile import journal_key
 from nodes.literature.tools.archive_papers import archive_indexes_only
 from nodes.literature.tools.scihub_fetcher import paper_cache_dir
@@ -119,6 +120,8 @@ async def _lookup(record: dict, client: httpx.AsyncClient, preferred: str | None
     abstract, source = "", ""
 
     async def lookup(name):
+        if project_work.stopped():
+            return name, ""
         old = state.get(name) or {}
         try:
             until = datetime.fromisoformat(str(old.get("retry_after") or ""))
@@ -222,10 +225,13 @@ async def backfill_subscription_abstracts(
     preferred = await asyncio.to_thread(_journal_preferences)
     semaphore = asyncio.Semaphore(3)
     async with httpx.AsyncClient(timeout=httpx.Timeout(8, connect=3), limits=httpx.Limits(max_connections=6, max_keepalive_connections=6), headers={"User-Agent": "harness-literature-abstract/1.0"}) as client:
-        async def one(record: dict) -> dict:
+        async def one(record: dict) -> dict | None:
             async with semaphore:
+                if project_only and project_work.stopped():
+                    return None
                 return await _lookup(record, client, preferred.get(journal_key(record.get("venue"))))
-        updated = await asyncio.gather(*(one(record) for record in candidates))
+        rows = await asyncio.gather(*(one(record) for record in candidates))
+        updated = [row for row in rows if row is not None]
     if project_only:
         for record in updated:
             image = record.get("image") if isinstance(record.get("image"), dict) else {}

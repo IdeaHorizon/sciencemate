@@ -3,7 +3,7 @@
 跟 KB 的 `curator_scan(scan_type=...)` / memory 的 `update_memory(action=...)`
 同样 pattern：单工具 + action enum。
 
-跨节点持久（项目级）。task 清单是节点的私账：它不拦执行——真正的执行闸在
+跨节点持久（按研究工作区分开）。task 清单是节点的私账：它不拦执行——真正的执行闸在
 run_node 派发前查 `pending_post_node_flow`；这里只如实记账。
 
 详见 `core/tasks.py`。
@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from core.state import State
-from core.tasks import TaskList, TaskListError
+from core.tasks import TaskList, TaskListError, task_directory
 from core.tool_registry import ToolDefinition, register_tool
 
 _TASK_ACTIONS = ("create", "contract", "start", "complete", "block", "unblock", "list", "get")
@@ -24,8 +24,7 @@ def _get_task_list(state: State) -> TaskList | None:
     """从 state 找 tasks dir；无 project_root 返 None（不能用 task 系统）。"""
     if not state.project_root:
         return None
-    tasks_dir = state.project_root / "tasks"
-    return TaskList(tasks_dir)
+    return TaskList(task_directory(state))
 
 
 async def _task(
@@ -158,7 +157,7 @@ async def _task(
                         content_hash=prereg_content_hash)
                 elif no_prereg_reason:
                     assignment = PreregAssignment.none(no_prereg_reason)
-                rev = TaskContractLog(state.project_root / "tasks").append(
+                rev = TaskContractLog(tl.tasks_dir).append(
                     task_instance_uuid=uuid,
                     objective=objective or t.title,
                     intended_use=intended_use,
@@ -194,7 +193,8 @@ async def _task(
             }
 
         if action == "start":
-            t = tl.start(task_id, owner_node=state.node_type)
+            t = tl.start(task_id, owner_node=state.node_type,
+                         session_id=str(getattr(state, "session_id", "") or ""))
             return {"status": "success", "task": t.to_dict()}
 
         if action == "complete":
@@ -213,11 +213,20 @@ async def _task(
             return {"status": "success", "task": t.to_dict()}
 
         if action == "list":
+            from core.paths import research_scope
+
             f = filter or "all"
             tasks = tl.list_all() if f == "all" else tl.filter(status=f)
             return {
                 "status": "success",
                 "count": len(tasks),
+                **({
+                    "scope": "current_workspace",
+                    "scope_note": (
+                        "下列任务都属于当前研究，包含此研究其他会话的待办。核对研究清单时要计入它们。"
+                        "查询清单不会授权接手任务。"
+                    ),
+                } if research_scope(state) else {}),
                 "tasks": [t.to_dict() for t in tasks],
             }
 
@@ -255,7 +264,7 @@ register_tool(
             "  - `complete`：标记完成。可选 notes 写完成笔记\n"
             "  - `block`：标 blocked。必填 blocked_reason（非空，说清为什么被卡）\n"
             "  - `unblock`：blocked → pending（恢复可 start）\n"
-            "  - `list`：列 task（可 filter ∈ pending/in_progress/completed/blocked/all）\n"
+            "  - `list`：列本项研究的任务，跨会话共享。按研究查询时计入所有会话的匹配项（可 filter ∈ pending/in_progress/completed/blocked/all）\n"
             "  - `get`：按 task_id 看单个详情\n\n"
             "**何时用 task vs scratchpad vs memory**：\n"
             "  - **task**: 结构化 plan，跨 run 持久，每轮 LLM 看到，状态机驱动\n"

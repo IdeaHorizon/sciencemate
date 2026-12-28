@@ -28,6 +28,7 @@ from app.services.harness_sessions import (
     _ReattachedWorker,
     reattach_session,
 )
+from app.services.restart_resume import worker_presence
 from app.services.session_event_log import registry_row
 
 # 一个真 worker：绑真 socket、拿真锁（写注册表行）、跑真的 serve 分发循环。
@@ -93,11 +94,28 @@ def live_worker(short_root, monkeypatch):
 
 def test_the_registry_row_is_enough_to_find_a_live_worker(live_worker):
     """接回来只靠**注册表行**：后端重启之后它对这个 worker 一无所知。"""
-    proc, _p, _s, state_root, sock = live_worker
+    proc, project_id, session_id, state_root, sock = live_worker
     row = registry_row(state_root / ".chat.lock")
     assert row["pid"] == proc.pid
     assert row["control_socket"] == str(sock)
     assert row["spawn_token"] == "tok-live"
+    assert worker_presence(project_id, session_id) == "live"
+
+
+def test_cannot_replace_a_live_pid_when_lock_probe_fails(tmp_path, monkeypatch):
+    from app.services import harness_sessions as hs
+
+    path = tmp_path / ".chat.lock"
+    monkeypatch.setattr(hs, "_session_lock_path", lambda *_: path)
+    assert worker_presence("p", "s") == "unknown"
+    assert not path.exists()
+    path.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+
+    def denied(*args, **kwargs):
+        raise PermissionError("lock probe denied")
+
+    monkeypatch.setattr(hs.harness_module("shared.lib.filelock"), "acquire", denied)
+    assert worker_presence("p", "s") == "live"
 
 
 def test_a_reattached_worker_is_recognised_as_alive(live_worker):

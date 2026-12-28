@@ -4761,8 +4761,8 @@ def _ensure_external_job_task(state: Any, submission: dict[str, Any], key: str) 
     if not state.project_root:
         return None
     try:
-        from core.tasks import TaskList
-        tasks = TaskList(state.project_root / "tasks")
+        from core.tasks import TaskList, task_directory
+        tasks = TaskList(task_directory(state))
         marker = f"external_job_key={key}"
         existing_task_id = str(submission.get("task_id") or "")
         for task in tasks.list_all():
@@ -4909,7 +4909,8 @@ def reconcile_v3_legacy_job_task(state: Any, submission: dict[str, Any]) -> dict
         project = getattr(state, "project_root", None)
         if job_ledger.bootstrap_phase(state) != "ready" or not project:
             return {"status": "not_applicable", "completed_task_ids": []}
-        tasks_dir = Path(project) / "tasks"
+        from core.tasks import TaskList, task_directory
+        tasks_dir = task_directory(state)
         if not tasks_dir.exists():
             return {"status": "success", "completed_task_ids": []}
         run_id = str(state.run_id)
@@ -4941,7 +4942,6 @@ def reconcile_v3_legacy_job_task(state: Any, submission: dict[str, Any]) -> dict
                        != str(submission.get(field) or "")
                        for field in ("slurm_target", "remote_user", "resource_id"))):
             return {"status": "terminal_identity_unverified", "completed_task_ids": []}
-        from core.tasks import TaskList
         tasks = TaskList(tasks_dir)
         key = _external_job_key(state, submission)
         fields_to_match = ("scheduler", "job_id", "namespace", "launch_host", "scheduler_cluster",
@@ -4997,8 +4997,8 @@ def _ensure_external_job_identity_recovery_task(
     if not state.project_root:
         return None
     try:
-        from core.tasks import TaskList
-        tasks = TaskList(Path(state.project_root) / "tasks")
+        from core.tasks import TaskList, task_directory
+        tasks = TaskList(task_directory(state))
         marker = f"external_job_identity_recovery_key={key}"
         for task in tasks.list_all():
             if marker in task.description:
@@ -5258,8 +5258,8 @@ def _external_job_tasks_for_reconciliation(state: Any) -> list[dict[str, Any]]:
     if not getattr(state, "project_root", None):
         return []
     try:
-        from core.tasks import TaskList
-        tasks = TaskList(state.project_root / "tasks").list_all()
+        from core.tasks import TaskList, task_directory
+        tasks = TaskList(task_directory(state)).list_all()
     except Exception:
         return []
     jobs: list[dict[str, Any]] = []

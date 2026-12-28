@@ -1,5 +1,6 @@
 """A model's description, a real file read, and a measured claim are different facts."""
 from copy import deepcopy
+from itertools import permutations
 
 import pytest
 
@@ -51,6 +52,42 @@ def assess(entries, results, kinds=None):
     kinds = kinds or {}
     methods = [{"id": r["name"], "kind": kinds.get(r["name"], "file")} for r in results]
     return claim_evidence.summarize(None, {"requirements": entries, "checks": methods}, results)
+
+
+def test_readable_index_omits_absent_fields_and_does_not_invent_values():
+    assert not claim_evidence.render_index(None)
+    assert not claim_evidence.render_index({"items": []})
+    checked = file_check("equal")
+    checked["evidence"]["content_verification"] = {"passed": True, "matched_pointers": ["/status"]}
+    result = assess([entry("equal")], [checked])
+    text = "\n".join(claim_evidence.render_index(result))
+    assert "/status" in text and "字段匹配" in text and "= 42" not in text
+    assert "clean_results" in text and "evaluation.claim_evidence.items" in text
+
+
+def test_index_locates_failed_requests_without_leaking_expected_values_or_counting_skipped_branches():
+    checks = [{"name": "formal", "passed": True},
+              {"name": "bad", "passed": False}, {"name": "skipped", "passed": False, "applicable": False}]
+    methods = [{"id": "bad", "kind": "file", "path": "/run/one.json", "json_equals": {"/k": "SECRET"}},
+               {"id": "skipped", "kind": "file", "path": "/run/two.json", "json_value": "/n"}]
+    plan = {"checks": methods, "requirements": [entry("bad", "skipped")]}
+    summary = claim_evidence.summarize(None, plan, checks)
+    index = claim_evidence.render_index(summary, {"task_verification": plan, "checks": checks})
+    text = "\n".join(index)
+    assert "未核实" in text and "one.json" in text and "/k" in text and "evaluation.checks[1]" in text
+    assert "two.json" not in text and "SECRET" not in text and not summary["items"][0]["observations"]
+
+
+def test_index_bounds_untrusted_text_and_prioritizes_disputes_without_changing_indices():
+    row = file_check("a", path="/run/bad`\n## Injected.json")
+    other = file_check("b", value=0, path="/run/b.json")
+    dispute = dict(entry("a", "b"), agree=True, requirement="x`\n## Injected\n" + "x" * 5000)
+    result = assess([entry("a") for _ in range(95)] + [dispute], [row, other])
+    before = deepcopy(result)
+    text = "\n".join(claim_evidence.render_index(result))
+    assert "items[95]" in text and "读数冲突" in text and "= 0" in text
+    assert "\n## Injected" not in text and len(text) < 3000 and "省略" in text
+    assert result == before
 
 
 def test_numeric_value_comes_from_matching_field_and_exact_binding(bound):
@@ -150,6 +187,131 @@ def test_same_total_cannot_hide_disagreeing_group_counts_across_outputs(bound, d
     report = assess([entry("table", commitment="sample_count"), agreement], [canonical, auxiliary])
     assert report["items"][1]["status"] == expected
     assert bool(report["measured_metrics"]) == (diagnostic == 321)
+
+
+@pytest.mark.parametrize("order", [("table", "diag", "missing"), ("missing", "diag", "table")])
+@pytest.mark.parametrize("value", [0, 321])
+def test_missing_check_cannot_erase_a_dispute_or_decide_the_dependent_branch(bound, order, value):
+    checks = [file_check("table", value=321), file_check("diag", "/count", value),
+              {"name": "missing", "passed": False}, file_check("other", "/other", 42),
+              file_check("result", "/result", 5)]
+    rows = [entry("result", trigger="table"), entry("result", trigger="other"),
+            entry("table", commitment="sample_count"), {**entry(*order), "agree": True}]
+    result = assess(rows, checks)
+    assert [item["status"] for item in result["items"]] == (
+        ["trigger_unknown", "observed_result", "conflicting", "conflicting"] if value == 0 else
+        ["not_triggered", "observed_result", "measured", "unverified"])
+    assert result["items"][-1]["missing_checks"] == ["missing"]
+    assert bool(result["measured_metrics"]) == (value == 321)
+
+
+def test_inactive_comparison_cannot_dispute_the_canonical_measurement(bound):
+    comparison = {**entry("result", "other", trigger="gate"), "agree": True}
+    result = assess([comparison, entry("result", commitment="sample_count")],
+                    [file_check("gate", "/gate", 200), file_check("result"), file_check("other", "/other", 0)])
+    assert result["items"][0]["status"] == "not_triggered"
+    assert result["measured_metrics"]["sample_count"]["value"] == 42
+
+
+@pytest.mark.parametrize("trigger", ["a", "b"])
+def test_dispute_precedes_missing_fields_and_condition_regardless_of_order(bound, trigger):
+    # Compare valid zero with a nonzero reading, another vote and a missing field.
+    rows = [file_check("a", value=321), file_check("b", "/value", 0, "/run/other.json"),
+            file_check("vote", "/count", 321, "/run/third.json"),
+            {"name": "absent", "passed": False}, {"name": "fallback", "passed": False}]
+    metric = entry("a", commitment="sample_count")
+    branch = entry("fallback", trigger=trigger)
+    for order in permutations(("a", "b", "vote", "absent")):
+        cross = dict(entry(*order), agree=True)
+        for requirements in permutations((cross, metric, branch)):
+            result = assess(requirements, rows)
+            expected = {id(metric): "conflicting", id(cross): "conflicting", id(branch): "trigger_unknown"}
+            assert [i["status"] for i in result["items"]] == [expected[id(r)] for r in requirements]
+            assert not result["measured_metrics"]
+            assert not result["closure_discharges"]
+
+
+@pytest.mark.parametrize("trigger", ["a", "b"])
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_conflicting_trigger_does_not_select_a_branch_or_discharge_it(bound, trigger, order):
+    key = "Q1#2"
+    formal = {"id": key, "kind": "check", "required": True, "command": "verify",
+              "source": "node_inputs.required_outputs"}
+    receipt = {"name": key, "passed": True, "required": True, "source": formal["source"],
+               "evidence": {"action_id": "checked", "executed": True, "exit_code": 0, "command": "verify"}}
+    rows = [file_check("a", "/coverage", 333), file_check("b", "/coverage", 91, "/other.json"),
+            file_check("branch", "/estimate", -2), file_check("independent", value=0)]
+    entries = [entry("branch", commitment=key, trigger=trigger), dict(entry(*order), agree=True),
+               entry("independent", commitment="sample_count")]
+    plan = {"requirements": entries, "checks": [{"id": r["name"], "kind": "file"} for r in rows]}
+    result = claim_evidence.summarize(None, plan, [receipt, *rows], [formal])
+    assert [i["status"] for i in result["items"]] == ["trigger_unknown", "conflicting", "measured"]
+    assert not result["closure_discharges"]
+    assert result["measured_metrics"]["sample_count"]["value"] == 0
+
+
+@pytest.mark.parametrize("source", ["missing", "unknown_producer", "runtime_record_reference"])
+def test_missing_or_untrusted_value_does_not_create_a_dispute(bound, source):
+    missing = file_check("missing", "/value", 321, "/old.json")
+    missing["evidence"].update(object_kind=source, producers=[])
+    missing["passed"] = source != "missing"
+    rows = [file_check("valid", value=0), missing, file_check("alt", "/actual", -2)]
+    report = assess([entry("valid", commitment="sample_count"), dict(entry("valid", "missing"), agree=True),
+                     entry("alt", trigger="valid")], rows)
+    assert [i["status"] for i in report["items"]] == ["measured", "unverified", "observed_result"]
+    assert report["measured_metrics"]["sample_count"]["value"] == 0
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_conditional_agreement_only_compares_applicable_results(bound, active):
+    rows = [file_check("trigger", "/n", 199 if active else 200), file_check("a", value=0),
+            file_check("b", "/value", -0.01, "/other.json"), file_check("alt", "/estimate", 2)]
+    cross = dict(entry("a", "b", trigger="trigger"), agree=True)
+    result = assess([entry("alt", trigger="a"), entry("a", commitment="sample_count"), cross], rows)
+    expected = (["trigger_unknown", "conflicting", "conflicting"] if active
+                else ["observed_result", "measured", "not_triggered"])
+    assert [i["status"] for i in result["items"]] == expected
+
+
+def test_disputed_metric_cannot_drive_a_condition_even_without_an_explicit_agree(bound):
+    rows = [file_check("a", value=321), file_check("b", value=0, path="/other.json"),
+            file_check("alt", "/estimate")]
+    report = assess([entry("a", "b", commitment="sample_count"), entry("alt", trigger="a")], rows)
+    assert [i["status"] for i in report["items"]] == ["conflicting", "trigger_unknown"]
+
+
+def test_separate_incompatible_measurements_of_one_metric_cannot_drive_a_condition(bound):
+    rows = [file_check("a", value=321), file_check("b", value=0, path="/other.json"),
+            file_check("alt", "/estimate")]
+    entries = [entry("a", commitment="sample_count"), entry("b", commitment="sample_count"),
+               entry("alt", trigger="a")]
+    report = assess(entries, rows)
+    assert not report["measured_metrics"]
+    assert report["items"][2]["status"] == "trigger_unknown"
+
+
+def test_other_matches_on_the_same_check_do_not_turn_trigger_into_branch_measurement(bound):
+    mixed = file_check("size_plus_note")
+    mixed["evidence"]["content_verification"]["matched_pointers"] = ["/note"]
+    report = assess([entry("size_plus_note", commitment="sample_count", trigger="n")],
+                    [file_check("n"), mixed])
+    assert not report["measured_metrics"]
+
+
+def test_same_field_names_with_no_shared_commitment_or_agreement_are_not_compared(bound):
+    report = assess([entry("a", commitment="sample_count"), entry("b"), entry("alt", trigger="a")],
+                    [file_check("a", value=321), file_check("b", value=0, path="/other.json"),
+                     file_check("alt", "/estimate")])
+    assert [i["status"] for i in report["items"]] == ["measured", "observed_result", "not_triggered"]
+    assert report["measured_metrics"]["sample_count"]["value"] == 321
+
+
+def test_json_equals_check_cannot_certify_a_disputed_pointer(bound):
+    row = file_check("equals")
+    row["evidence"]["content_verification"] = {"passed": True, "matched_pointers": ["/v"]}
+    rows = [row, file_check("a", "/v", 4), file_check("b", "/v", 5, "/other.json")]
+    result = assess([entry("equals"), dict(entry("a", "b"), agree=True)], rows)
+    assert [i["status"] for i in result["items"]] == ["conflicting", "conflicting"]
 
 
 def test_agreement_needs_different_fields_even_when_two_check_names_are_given():

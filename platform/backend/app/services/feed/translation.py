@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.database import get_session_factory
 from app.models.user import User
-from app.services.feed import bridge
+from app.services.feed import bridge, curation
 from app.services.model_backends import credential_is_optional, resolved_api_key, select_effective_backend
 
 logger = logging.getLogger(__name__)
@@ -30,6 +30,13 @@ def translation_ready(item) -> bool:
 
 def source_key(item) -> str:
     return hashlib.sha256(f"{item.id}\0{item.title}\0{item.summary or ''}".encode()).hexdigest()
+
+
+def _permitted(card, user):
+    """A mixed card can still be translated for an independent subscription."""
+    sources = set(card.recommendation_sources)
+    return ("project" not in sources or bool(sources - {"project"})
+            or curation.is_enabled(user))
 
 
 class FeedTranslationWorker:
@@ -58,33 +65,42 @@ class FeedTranslationWorker:
                 if backend is None or not (resolved_api_key(backend) or credential_is_optional(backend)):
                     continue
                 pool = await feed_today(limit=1000000, offset=0, ready_only=False, user=user, db=db)
-                batch = [card.item for card in pool.feed if not translation_ready(card.item)
-                         and self.retry_after.get((str(user_id), source_key(card.item)), 0) <= now][:3 * max(1, min(settings.feed_translation_concurrency, 8))]
-                # Reserve one batch for articles still fetching images/metadata.
-                # Their title and any already available abstract can be cached now.
+                def candidates(view):
+                    return [
+                        card for card in view.feed
+                        if _permitted(card, user) and not translation_ready(card.item)
+                        and self.retry_after.get((str(user_id), source_key(card.item)), 0) <= now
+                    ]
+
                 preparing = await preparing_translation_pool(user, db)
-                early = [card.item for card in preparing.feed if not translation_ready(card.item)
-                         and self.retry_after.get((str(user_id), source_key(card.item)), 0) <= now][:3]
+                early = candidates(preparing)[:3]
                 capacity = 3 * max(1, min(settings.feed_translation_concurrency, 8))
+                batch = candidates(pool)[:capacity]
                 if early and (capacity > 3 or not batch):
                     batch = batch[:max(0, capacity - len(early))] + early
                 await db.commit()
             if not batch:
                 continue
-            for item in batch:
-                self.retry_after[(str(user_id), source_key(item))] = time.monotonic() + 300
-            async def translate_batch(part):
-                payload = LiteratureTranslateIn(papers=[{
-                    "key": str(item.id), "title": item.title[:1000],
-                    "abstract": (item.summary or "")[:50000] or None,
-                    "doi": item.extra.get("doi"), "url": item.url,
-                    "authors": item.authors[:10], "venue": (item.venue or "")[:1000] or None,
-                } for item in part], generate_summaries=False, combine_translation=True)
+            async def translate_batch(cards):
                 async with self.semaphore:
+                    part = []
                     try:
                         started = time.monotonic()
                         async with factory() as db:
                             current_user = await db.get(User, user_id)
+                            if not current_user or not current_user.is_active:
+                                return 0
+                            part = [card.item for card in cards if _permitted(card, current_user)]
+                            if not part:
+                                return 0
+                            for item in part:
+                                self.retry_after[(str(user_id), source_key(item))] = started + 300
+                            payload = LiteratureTranslateIn(papers=[{
+                                "key": str(item.id), "title": item.title[:1000],
+                                "abstract": (item.summary or "")[:50000] or None,
+                                "doi": item.extra.get("doi"), "url": item.url,
+                                "authors": item.authors[:10], "venue": (item.venue or "")[:1000] or None,
+                            } for item in part], generate_summaries=False, combine_translation=True)
                             result = await translate_literature_page(
                                 payload, user=current_user, db=db, background=True,
                             )
@@ -94,6 +110,9 @@ class FeedTranslationWorker:
                         raise
                     except Exception:
                         logger.exception("Feed background translation batch failed")
-            await asyncio.gather(*(translate_batch(batch[i:i + 3]) for i in range(0, len(batch), 3)))
-            attempted += len(batch)
+                    return len(part)
+
+            attempted += sum(await asyncio.gather(*(
+                translate_batch(batch[i:i + 3]) for i in range(0, len(batch), 3)
+            )))
         return attempted

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from app.config import settings
+from app.services.local_execution import _machine_missing_for_unattended, project_autonomy_policy
+from app.services.unattended import EXECUTION_BOUNDARY_UNKNOWN, judge_unattended
 
 
 def _probe_returning(stdout: bytes, returncode: int = 0):
@@ -54,6 +57,48 @@ async def test_probe_records_the_enforcement_facts_instead_of_demanding_docker(_
     await _bridge._record_what_this_machine_enforces()
 
     assert _bridge.app.state.execution_boundary == record
+    assert _machine_missing_for_unattended() == record["missing_for_unattended"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", [
+    b"", b"{}", b"null", b"[]", b"invalid JSON", b'{"missing_for_unattended":[]}',
+    b'{"policy":"personal","backend":"local","enforced":[],"missing_for_attended":[]}',
+    b'{"policy":"personal","backend":"local","enforced":[],"missing_for_attended":[],'
+    b'"missing_for_unattended":[]}',
+    b'{"policy":"personal","backend":"local","enforced":["write_boundary","net_deny",'
+    b'"git_unwritable"],"missing_for_attended":[],"missing_for_unattended":[]}',
+    b'{"policy":"personal","backend":"local","enforced":"write_boundary","missing_for_attended":[],'
+    b'"missing_for_unattended":[]}',
+])
+async def test_bad_probe_never_enables_automatic_continuation(_bridge, monkeypatch, output):
+    monkeypatch.setattr(_bridge.asyncio, "create_subprocess_exec", _probe_returning(output))
+    await _bridge._record_what_this_machine_enforces()
+    assert _bridge.app.state.sandbox_readiness.startswith("none: ")
+    record = _bridge.app.state.execution_boundary
+    assert record["missing_for_unattended"] == [EXECUTION_BOUNDARY_UNKNOWN]
+
+    class Db:
+        async def scalar(self, query):
+            return SimpleNamespace(
+                operation_mode="unattended", autonomous_authorized_risk_classes=["compute"],
+            )
+
+    policy = await project_autonomy_policy(Db(), SimpleNamespace(id="p1"))
+    assert not policy.unattended and not policy.resume_after_restart
+    assert policy.authorized_risk_classes == ("compute",)
+    assert "未能确认" in policy.blocked_reason
+
+
+@pytest.mark.parametrize("record", [None, {}, {"missing_for_unattended": []}])
+def test_missing_live_receipt_only_matters_with_an_enabled_bridge(_bridge, monkeypatch, record):
+    _bridge.app.state.execution_boundary = record
+    for own_machine in (True, False):
+        verdict = judge_unattended(_machine_missing_for_unattended(),
+                                   weak_resource_walls_are_acceptable=own_machine, lang="en")
+        assert not verdict.allowed and "could not be verified" in verdict.reason
+    monkeypatch.setattr(settings, "harness_bridge_enabled", False)
+    assert _machine_missing_for_unattended() == []
 
 
 @pytest.mark.asyncio
@@ -106,6 +151,7 @@ async def test_a_probe_that_times_out_is_also_an_answer(_bridge, monkeypatch):
     await _bridge._record_what_this_machine_enforces()
 
     assert "timed out" in _bridge.app.state.execution_boundary["unavailable_reason"]
+    assert _machine_missing_for_unattended() == [EXECUTION_BOUNDARY_UNKNOWN]
 
 
 def test_the_probe_script_asks_the_isolation_layer_not_docker(_bridge):
@@ -147,6 +193,7 @@ async def test_a_probe_that_cannot_even_start_is_also_an_answer(_bridge, monkeyp
     record = _bridge.app.state.execution_boundary
     assert record["backend"] is None
     assert "could not run the execution boundary probe" in record["unavailable_reason"]
+    assert _machine_missing_for_unattended() == [EXECUTION_BOUNDARY_UNKNOWN]
 
 
 @pytest.mark.asyncio

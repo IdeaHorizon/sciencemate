@@ -1,7 +1,7 @@
 import { say, type Language } from "../../../shared/i18n/language.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
 import { activityForSnapshot } from "../../execution/lib/run-activity-detail.ts";
-import { childProgressMeta, summarizeChildStep } from "../../execution/lib/child-step-summary.ts";
+import { actionCount, summarizeChildStep } from "../../execution/lib/child-step-summary.ts";
 import { nodeDisplayName } from "../../execution/lib/display-names.ts";
 import { parseRunLineage } from "../../execution/lib/research-map.ts";
 import type { ChatPause } from "../../chat/types.ts";
@@ -12,7 +12,6 @@ export type SessionLiveBanner =
       kind: "running";
       nodeLabel: string;
       headline: string;
-      liveAction?: string;
       progressMeta?: string;
       targetNode?: { nodeType: string; stepId?: string };
     }
@@ -30,7 +29,7 @@ export type SessionLiveBanner =
  * - Returns `null` whenever the session is idle / ended (zero clutter on
  *   completed conversations).
  * - When actively running: tells the PI at a glance *which node is working*,
- *   *what sub-goal it is currently tackling*, and *how far along it is* — even
+ *   *which action is active*, and *how many actions are recorded* — even
  *   while scrolled up reading earlier conclusions.
  * - When awaiting human input/decision/permission: pins a calm jump cue to
  *   the active HITL card so it is never lost off-screen.
@@ -77,8 +76,7 @@ export function projectSessionLiveBanner(input: {
       kind: "running",
       nodeLabel: nodeDisplayName(nodeType, lang),
       headline: summary.headline ?? say({ zh: "正在推进研究步骤", en: "Working on this step" }, lang),
-      liveAction: summary.liveAction,
-      progressMeta: childProgressMeta(summary, lang).join(" · ") || undefined,
+      progressMeta: summary.actionCount ? actionCount(summary.actionCount, lang) : undefined,
       targetNode: { nodeType, stepId: activeChild.id },
     };
   }

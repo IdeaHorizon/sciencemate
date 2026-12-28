@@ -142,3 +142,22 @@ def test_an_unreadable_record_is_an_empty_dict(tmp_path):
     lock.write_text("{ broken", encoding="utf-8")
     assert registry_row(lock) == {}
     assert registry_row(tmp_path / "missing.lock") == {}
+
+
+def test_reverse_lookup_keeps_byte_positions_across_pages_and_an_unfinished_tail(tmp_path):
+    from app.services.session_event_log import reverse_control_events
+
+    path = tmp_path / "events.jsonl"
+    records = [
+        {"type": "result", "request_id": "previous", "data": {}},
+        {"type": "started", "request_id": "new"},
+        {"type": "progress", "detail": "甲\u2028乙" * 81000},
+        {"type": "result", "request_id": "new", "data": {"final": "x" * 270000}},
+    ]
+    lines = [(json.dumps(r, ensure_ascii=False) + "\n").encode() for r in records]
+    path.write_bytes(b"".join(lines) + b'{"type":"error"}')
+    assert list(reverse_control_events(path)) == [
+        (sum(map(len, lines[:n])), records[n - 1]) for n in (4, 2, 1)
+    ]
+    batch = read_events(path)
+    assert batch.events == records and batch.ends[-1] == sum(map(len, lines))

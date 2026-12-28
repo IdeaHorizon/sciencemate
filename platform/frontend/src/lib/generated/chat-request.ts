@@ -53,6 +53,8 @@ export interface TextAnswer {
 export interface ChatRequest {
   answer: Answer;
   input_id?: string | null;
+  upload_ids?: Array<string> | null;
+  retry_of?: string | null;
   target?: InputTarget | null;
   time_budget?: DurationBudget | AbsoluteBudget | null;
   history?: Array<ChatMessageIn>;

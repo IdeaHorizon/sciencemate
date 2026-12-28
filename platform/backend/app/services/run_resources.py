@@ -76,17 +76,17 @@ class ResourceWatch:
 
     def __init__(self) -> None:
         self._notice: tuple[str, float] | None = None
-        self._sample: tuple[str, float, Usage | None] | None = None
+        self._sample: tuple[tuple[int, str, str], float, Usage | None] | None = None
         self._warning: str | None = None
         self._lock = asyncio.Lock()
 
     def before_experiment(self, run_id: str, until: float) -> None:
         self._notice = (run_id, until)
 
-    def observe(self, run_id: str, now: float, usage: Usage | None) -> None:
+    def observe(self, owner: tuple[int, str, str], now: float, usage: Usage | None) -> None:
         # Require consecutive independent observations, except at critical levels.
         last = self._sample
-        self._sample = (run_id, now, usage)
+        self._sample = (owner, now, usage)
         self._warning = None
         if not usage or not (kind := usage.pressure()):
             return
@@ -95,7 +95,7 @@ class ResourceWatch:
             or (usage.total and usage.rss >= usage.total * 0.85)
             or (
                 last
-                and last[0] == run_id
+                and last[0] == owner
                 and 1 <= now - last[1] <= 10
                 and last[2]
                 and last[2].pressure() == kind
@@ -107,7 +107,8 @@ class ResourceWatch:
         async with self._lock:
             now = time.monotonic()
             last = self._sample
-            if not last or last[0] != run_id or now - last[1] >= 1:
+            owner = (pid, run_id, attempt_id)
+            if not last or last[0] != owner or now - last[1] >= 1:
                 try:
                     usage = await asyncio.wait_for(
                         asyncio.to_thread(measure, pid, run_id, attempt_id), timeout=1
@@ -116,7 +117,7 @@ class ResourceWatch:
                     # Process exit, a missing probe or a slow host must not break the session.
                     log.debug("Resource sample unavailable for %s", run_id, exc_info=True)
                     usage = None
-                self.observe(run_id, now, usage)
+                self.observe(owner, now, usage)
             usage = self._sample[2]
             if self._warning == "processes" and usage:
                 return {

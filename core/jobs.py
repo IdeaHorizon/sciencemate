@@ -197,7 +197,8 @@ def declare(state: Any, *, purpose: str, resources: str = "",
     )
     # 存下命令行签名：守护进程重启/孤儿化之后 pid 会变，签名是唯一还认得出
     # "还是同一个服务"的东西（见 resolve_live_pids 的根因说明）。
-    payload = {"_op": "declare", **rec.as_dict()}
+    from core.workspace_runtime import identity
+    payload = {"_op": "declare", **rec.as_dict(), "research_workspace_id": identity(state).get("workspace_id")}
     if pid is not None:
         sig = process_signature(pid)
         if sig:
@@ -243,7 +244,15 @@ def load(state: Any, *, only_open: bool = False) -> list[JobRecord]:
     except OSError:
         log.warning("jobs.jsonl 读取失败", exc_info=True)
         return []
-    return _records_from_lines(lines, only_open=only_open)
+    from core.workspace_runtime import identity
+    records = _records_from_lines(lines, only_open=only_open)
+    workspace = identity(state)
+    if not workspace.get("project_runtime_path"):
+        return records
+    # Keep full occupancy available via observe(). Old journals predate independent
+    # workspaces, so only their primary can resume those unlabelled entries.
+    return [record for record in records
+            if (record.raw.get("research_workspace_id") or "primary") == workspace["workspace_id"]]
 
 
 class JobsLedgerUnreadable(RuntimeError):

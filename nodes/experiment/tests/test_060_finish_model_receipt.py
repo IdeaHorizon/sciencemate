@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from core.state import State
 from core.tool_registry import execute as execute_tool
 from nodes.experiment.tools import delivery_transaction, finish, ledger, run_bootstrap
@@ -200,7 +202,31 @@ def test_runtime_manifest_is_a_versioned_reference_and_never_a_sampling_result(t
     assert not finish._file_evidence(state, sources, check, allow_input_reference=True)["passed"]
 
 
-def test_finished_payload_can_reconcile_its_actual_native_receipt_without_relaunch(tmp_path, monkeypatch):
+async def _observed_tree_receipt(state, args, argv):
+    """A fixed test process outside the managed backend. Never relabel a Job receipt."""
+    import os
+    from shared.lib import process_control
+    from shared.lib.cancellable_subprocess import _settle_tree, group_killer
+    from nodes.experiment.tools import action_boundary
+
+    handle = action_boundary.begin(state, tool="safe_run_bash", command=args["cmd"], work_root=args["cwd"])
+    marker = process_control.new_launch_marker()
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=args["cwd"], env={**os.environ, process_control.LAUNCH_MARKER: marker},
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, **process_control.group_spawn_kwargs())
+    # Bind the process group and birth identity while the fixture waits on stdin.
+    close_group = group_killer(proc)
+    tree = process_control.ProcessTree(proc.pid, marker)
+    stdout, _ = await proc.communicate(b"x")
+    assert stdout.strip() == b"123" and proc.returncode == 0
+    return await _settle_tree(
+        state, proc, tree, None, None, close_group,
+        backend_name=None, marker=marker, payload_status="done", payload_returncode=proc.returncode,
+        owner_action_id=handle.action_id)
+
+
+@pytest.mark.parametrize("source", ["managed", "observed_tree"])
+def test_finished_payload_can_reconcile_its_actual_native_receipt_without_relaunch(tmp_path, monkeypatch, source):
     import shlex
     import shutil
     import sys
@@ -217,14 +243,25 @@ def test_finished_payload_can_reconcile_its_actual_native_receipt_without_relaun
     with monkeypatch.context() as m:
         m.setattr(process_control.ProcessTree, "settle", unavailable)
         m.setattr(process_control, "observe_previous_exit", unavailable)
-        args = {"cmd": shlex.quote(sys.executable) + " -c " + shlex.quote("print(123)"), "cwd": str(work)}
+        code = "print(123)" if source == "managed" else "import sys; sys.stdin.read(1); print(123)"
+        argv = [sys.executable, "-c", code]
+        args = {"cmd": shlex.join(argv), "cwd": str(work)}
         with approvals.invocation(state, "safe_run_bash", args, call_id="physical-read"):
-            first = asyncio.run(safe_bash._safe_run_bash(state, **args))
-    assert first["status"] == "unknown", first
-    receipt = first["process_tree_receipt"]
+            if source == "managed":
+                first = asyncio.run(safe_bash._safe_run_bash(state, **args))
+                assert first["status"] == "unknown", first
+                receipt = first["process_tree_receipt"]
+            else:
+                receipt = asyncio.run(_observed_tree_receipt(state, args, argv))
+                assert receipt["scope"]["kind"] == "observed_tree"
     assert receipt["payload_returncode"] == 0 and receipt["cleanup_confirmed"] is False
-    assert process_control.observe_previous_exit({**receipt, "scope": {**receipt["scope"], "host": {}}}) is False
-    assert process_control.observe_previous_exit({**receipt, "basis": "kernel_scope"}) is False
+    scope = receipt["scope"]
+    wrong_basis = "kernel_scope" if receipt["basis"] == "observed_tree" else "observed_tree"
+    assert process_control.observe_previous_exit({**receipt, "scope": {**scope, "host": {}}}) is False
+    assert process_control.observe_previous_exit({**receipt, "basis": wrong_basis}) is False
+    if scope["kind"] == "cgroup":
+        assert scope["stop_confirmed"] is True
+        assert not process_control.observe_previous_exit({**receipt, "scope": {**scope, "stop_confirmed": False}})
     import os
     live = {"pid": os.getpid(), "birth_identity": process_control.birth_identity(os.getpid())}
     assert not process_control.observe_previous_exit({**receipt, "known_processes": [*receipt["known_processes"], live]})
@@ -232,22 +269,34 @@ def test_finished_payload_can_reconcile_its_actual_native_receipt_without_relaun
         result = asyncio.run(finish._finish(state, outcome="partial", summary="Output still needs interpretation."))
         assert result["status"] == "success", result
         from nodes.experiment.completion_admission import _effect_snapshot
-        assert not _effect_snapshot(state)["actions"]
+        actions = _effect_snapshot(state)["actions"]
         rows = ledger.open_ledger(state).records()
         repaired = [r for r in rows if r.get("observation_source") == "process_tree_reobserved"]
-        assert len(repaired) == 1 and repaired[0]["exit_code"] == 0
         from core.tool_registry import get_tool
         recover = get_tool("safe_run_bash").interrupted_recovery
         state._tool_dispatches = {"physical-read": receipt["owner"]["dispatch_anchor"]}
         restored = recover(args, state=state, tool_call_id="physical-read")
-        assert restored["result"]["status"] == "process_exited" and restored["result"]["returncode"] == 0
+        if scope["kind"] == "job":
+            # A finished payload does not acknowledge termination of the Windows Job.
+            from core.completion import CompletionContext
+            from nodes.experiment.completion_admission import experiment_completion_admission
+            assert scope["backend"] == "win32" and not process_control.observe_previous_exit(receipt)
+            assert [a["action_id"] for a in actions] == [receipt["owner"]["action_id"]]
+            assert actions[0]["state"] == "started" and not repaired and restored is None
+            ctx = CompletionContext(harness=None, state=state, messages=[], turn=1, can_reenter=True)
+            decision = experiment_completion_admission(ctx, None)
+            assert (decision.disposition, decision.code) == ("suspend", "experiment_live_or_unknown_effect")
+        else:
+            assert not actions
+            assert len(repaired) == 1 and repaired[0]["exit_code"] == 0
+            assert restored["result"]["status"] == "process_exited" and restored["result"]["returncode"] == 0
         assert recover({**args, "cmd": "different"}, state=state, tool_call_id="physical-read") is None
         state._tool_dispatches["physical-read"] = "another invocation"
         assert recover(args, state=state, tool_call_id="physical-read") is None
-        assert len([r for r in rows if r.get("kind") == "action_started" and r["tool"] == "safe_run_bash"]) == 1
         assert asyncio.run(finish._finish(state, outcome="partial", summary="Output still needs interpretation."))["status"] == "success"
-        assert len([r for r in ledger.open_ledger(state).records()
-                    if r.get("observation_source") == "process_tree_reobserved"]) == 1
+        rows = ledger.open_ledger(state).records()
+        assert len([r for r in rows if r.get("kind") == "action_started" and r["tool"] == "safe_run_bash"]) == 1
+        assert [r for r in rows if r.get("observation_source") == "process_tree_reobserved"] == repaired
     finally:
         if receipt.get("retained_scratch_path"):
             shutil.rmtree(receipt["retained_scratch_path"], ignore_errors=True)

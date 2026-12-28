@@ -21,6 +21,7 @@ import asyncio
 import copy
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,12 @@ from app.services.execution_ingest import (
     RECOVERED_CHILD_RUN_KEY,
     ExecutionIngestService,
     IngestContext,
+    IngestOutcome,
+    child_run_identity,
+    _parse_time,
 )
 from app.services.harness_contract import workspace_transcript_module
+from app.services.session_event_log import names_another_run
 
 
 
@@ -169,7 +174,8 @@ async def _child_run_of(db: AsyncSession, context: IngestContext,
             ExecutionEvent.file_identity.in_(
                 transcript_file_identities(file_identity)
             ),
-            ExecutionEvent.run_id.startswith(prefix),
+            ExecutionEvent.parent_run_id == context.run_id,
+            ExecutionEvent.run_id.startswith(prefix, autoescape=True),
         )
         .order_by(ExecutionEvent.sequence.desc())
         .limit(1)
@@ -179,8 +185,10 @@ async def _child_run_of(db: AsyncSession, context: IngestContext,
     return str(attributed)[len(prefix):] or None
 
 
-async def _adapter_state_for(db: AsyncSession, context: IngestContext,
-                             states: dict[str, dict], file_identity: str) -> dict:
+async def _adapter_state_for(
+    db: AsyncSession, context: IngestContext, states: dict[str, dict], file_identity: str,
+    *, child: bool = False,
+) -> dict:
     """取这份 transcript 的 adapter_state；**新建时**才去库里问那两件持久事实。
 
     此前归属判定是作为实参 `await` 的（`_harness_adapter_state(..., await
@@ -190,8 +198,10 @@ async def _adapter_state_for(db: AsyncSession, context: IngestContext,
     cached = states.get(file_identity)
     if cached is not None:
         return cached
-    owning = await _owning_transcript(db, context, file_identity)
-    recovered = None if owning else await _child_run_of(db, context, file_identity)
+    # A child may be the first visible file during recovery. Never let
+    # arrival order override its own run_start or a durable child mapping.
+    recovered = None if child else await _child_run_of(db, context, file_identity)
+    owning = not (child or recovered) and await _owning_transcript(db, context, file_identity)
     return _harness_adapter_state(
         states, file_identity, owning, recovered_child_run_id=recovered
     )
@@ -349,8 +359,10 @@ async def ingest_transcript_wrapper(
     context: IngestContext,
     event: dict[str, Any],
     harness_states: dict[str, dict],
-) -> dict[str, Any]:
-    """摄取一条 transcript 包装事件，返回它内部那条原生事件。
+    run_created_at: datetime | None = None,
+    outcomes: list[IngestOutcome] | None = None,
+) -> dict[str, Any] | None:
+    """摄取一条 transcript 包装事件。原文明确属于其他 run 时跳过并返回 None。
 
     调用方拿返回值做自己的副作用（进度播报、checkpoint 请求…）；**摄取本身
     只有这一处**。
@@ -378,20 +390,43 @@ async def ingest_transcript_wrapper(
         )
     else:
         raw_line, native = _read_native_record(transcript_path, byte_start, byte_end, budget)
+    # A tailer may have wrapped delayed bytes under the next RPC. Check the
+    # source before creating adapter state or projecting a child. Interjections
+    # use message IDs, while work_submission_id retains the original assignment.
+    assignment = native.get("work_submission_id") or native.get("submission_id")
+    if assignment and names_another_run(assignment, context.run_id):
+        return None
+    # The tailer labels bytes with its current RPC, including child files
+    # without submission IDs. A newly discovered file may predate this run.
+    # A recent envelope cannot renew stale bytes, even on a legacy worker.
+    if run_created_at is not None:
+        if run_created_at.tzinfo is None:
+            run_created_at = run_created_at.replace(tzinfo=UTC)
+        if _parse_time(native.get("at")) < run_created_at:
+            return None
     try:
         native = codec.restore_workspace_record(native, transcript_path)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise RuntimeError(f"Invalid external workspace record: {exc}") from exc
     file_identity = file_identity_of(transcript_path)
-    await service.ingest_raw_record(
+    # The transaction stages a shallow map. Only this source's state can
+    # change, even if the session already contains hundreds of child files.
+    if file_identity in harness_states:
+        harness_states[file_identity] = copy.deepcopy(harness_states[file_identity])
+    outcome = await service.ingest_raw_record(
         db,
         context=context,
         file_identity=file_identity,
         byte_offset=byte_start,
         raw_line=raw_line,
         raw=native,
-        adapter_state=await _adapter_state_for(db, context, harness_states, file_identity),
+        adapter_state=await _adapter_state_for(
+            db, context, harness_states, file_identity,
+            child=child_run_identity(native) is not None,
+        ),
     )
+    if outcomes is not None:
+        outcomes.append(outcome)
     return native
 
 
@@ -406,7 +441,7 @@ class TranscriptWritePendingError(OperationalError):
 
 async def commit_transcript_wrapper(db: AsyncSession, *, harness_states: dict[str, dict],
                                     ingest=None, wait_for_writer: bool = False,
-                                    **kwargs) -> dict[str, Any]:
+                                    **kwargs) -> dict[str, Any] | None:
     """Commit one source fact; retry only SQLite busy/locked transactions.
 
     Adapter state becomes visible only with its committed projection. A retry
@@ -416,7 +451,8 @@ async def commit_transcript_wrapper(db: AsyncSession, *, harness_states: dict[st
     ingest = ingest or ingest_transcript_wrapper
     attempt = 0
     while True:
-        staged = copy.deepcopy(harness_states)
+        staged = (harness_states.copy() if ingest is ingest_transcript_wrapper
+                  else copy.deepcopy(harness_states))
         try:
             native = await ingest(db, harness_states=staged, **kwargs)
             await db.commit()

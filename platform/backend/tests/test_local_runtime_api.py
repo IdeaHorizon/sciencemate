@@ -149,6 +149,16 @@ RUNTIME_TABLES = [
 ]
 
 
+def _verified_execution_boundary() -> dict:
+    """A complete startup probe for tests that run without the app lifespan."""
+    return {
+        "backend": "test", "policy": "personal",
+        "enforced": ["write_boundary", "git_unwritable", "net_deny", "group_kill", "walltime",
+                     "mem_cap", "pids_cap"],
+        "missing_for_unattended": [], "missing_for_attended": [],
+    }
+
+
 @pytest_asyncio.fixture
 async def runtime_client(tmp_path_factory):
     # 库的形状照个人档来：一个文件、按产品的方言给池（`get_engine` 同一套）。
@@ -908,6 +918,41 @@ def test_memory_inventory_reports_observed_memory() -> None:
 
 
 @pytest.mark.asyncio
+async def test_background_curation_saves_independently_of_personal_instructions(runtime_client):
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    other = _headers(await _token(client, "outsider@other.local"))
+    url = "/api/v1/settings/research"
+    initial = (await client.get(url, headers=headers)).json()
+    enabled = await client.patch(url, headers=headers, json={"background_curation": True})
+    assert enabled.status_code == 200
+    assert enabled.json() == {**initial, "background_curation": True}
+    assert (await client.get(url, headers=other)).json()["background_curation"] is False
+
+    personal = {
+        "response_language": "en",
+        "citation_style": "numeric",
+        "evidence_standard": "strict",
+        "memory_enabled": False,
+        "instructions": [{"title": "Evidence", "instruction": "Compare sources."}],
+    }
+    saved = (await client.put(url, headers=headers, json=personal)).json()
+    assert saved["background_curation"] is True
+    for invalid in (
+        {},
+        {"background_curation": "true"},
+        {"background_curation": False, "instructions": []},
+    ):
+        rejected = await client.patch(url, headers=headers, json=invalid)
+        assert rejected.status_code == 422
+    assert (await client.get(url, headers=headers)).json() == saved
+
+    disabled = await client.patch(url, headers=headers, json={"background_curation": False})
+    assert disabled.json() == {**saved, "background_curation": False}
+    assert (await client.get(url, headers=headers)).json() == disabled.json()
+
+
+@pytest.mark.asyncio
 async def test_personal_research_settings_are_persistent_and_user_isolated(
     runtime_client,
 ) -> None:
@@ -1182,10 +1227,8 @@ async def test_run_and_harness_events_are_visible_before_model_turn_finishes(
     transcript.parent.mkdir(parents=True)
     native = {
         "event": "llm_response",
-        "at": datetime.now(UTC).isoformat(),
         "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
     }
-    encoded = (json.dumps(native) + "\n").encode()
     from app.services.project_repository import get_project_repository
 
     repository = get_project_repository()
@@ -1196,7 +1239,6 @@ async def test_run_and_harness_events_are_visible_before_model_turn_finishes(
     script.write_text("print('durable')\n", encoding="utf-8")
     checkpoint_native = {
         "event": "workspace_checkpoint_requested",
-        "at": datetime.now(UTC).isoformat(),
         "node_type": "literature",
         "run_id": "harness-durable-run",
         "run_status": "completed",
@@ -1206,11 +1248,15 @@ async def test_run_and_harness_events_are_visible_before_model_turn_finishes(
         "additions": 1,
         "deletions": 0,
     }
-    checkpoint_encoded = (json.dumps(checkpoint_native) + "\n").encode()
-    transcript.write_bytes(encoded + checkpoint_encoded)
     observations: dict[str, object] = {}
 
     async def fake_harness_turn(**kwargs):
+        # This worker produces facts only after the platform has created the run.
+        native["at"] = datetime.now(UTC).isoformat()
+        encoded = (json.dumps(native) + "\n").encode()
+        checkpoint_native["at"] = datetime.now(UTC).isoformat()
+        checkpoint_encoded = (json.dumps(checkpoint_native) + "\n").encode()
+        transcript.write_bytes(encoded + checkpoint_encoded)
         async with factory() as observer:
             run = await observer.get(Run, kwargs["run_id"])
             attempt = await observer.scalar(
@@ -2593,11 +2639,18 @@ async def test_two_formal_turns_only_ingest_live_transcript_ranges(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [True, False])
 async def test_failed_formal_turn_survives_reload_and_can_retry(
-    runtime_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    runtime_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified: bool
 ) -> None:
     client, factory = runtime_client
     monkeypatch.setattr(settings, "harness_bridge_enabled", True)
+    # No startup probe runs in the test bridge. Assert both policy outcomes
+    # without dropping the upstream rejection or changing manual retry.
+    monkeypatch.setattr(
+        app.state, "execution_boundary", _verified_execution_boundary() if verified else None,
+        raising=False,
+    )
     monkeypatch.setattr(settings, "harness_state_root", str(tmp_path))
     researcher = await _token(client, "researcher@atrium.local")
     created = await client.post(
@@ -2719,12 +2772,13 @@ async def test_failed_formal_turn_survives_reload_and_can_retry(
     assert persisted_failure["title"] and persisted_failure["body"]
     assert persisted_failure["recovery"], "要用户动手的失败必须说得出现在能做什么"
     assert "内部错误" not in json.dumps(persisted_failure, ensure_ascii=False)
-    assert run_detail.json()["eventCount"] == 6
+    assert run_detail.json()["eventCount"] == (6 if verified else 7)
     failed_projection = await client.get(
         f"/api/v1/sessions/{conversation_id}/events", headers=_headers(researcher)
     )
     failed_kinds = [event["kind"] for event in failed_projection.json()["items"]]
     assert failed_kinds == [
+        *([] if verified else ["autonomy.downgraded"]),
         "run.started",
         "session.message",
         "step.started",
@@ -4031,7 +4085,6 @@ async def test_a_refused_checkpoint_is_witnessed_but_does_not_kill_the_turn(
     # 拒绝。选这个失败方式是因为它走真实校验路径，不靠打桩。
     checkpoint_native = {
         "event": "workspace_checkpoint_requested",
-        "at": datetime.now(UTC).isoformat(),
         "node_type": "literature",
         "run_id": "harness-refused-run",
         "run_status": "completed",
@@ -4041,10 +4094,12 @@ async def test_a_refused_checkpoint_is_witnessed_but_does_not_kill_the_turn(
         "additions": 1,
         "deletions": 0,
     }
-    checkpoint_encoded = (json.dumps(checkpoint_native) + "\n").encode()
-    transcript.write_bytes(checkpoint_encoded)
 
     async def fake_harness_turn(**kwargs):
+        # This worker produces facts only after the platform has created the run.
+        checkpoint_native["at"] = datetime.now(UTC).isoformat()
+        checkpoint_encoded = (json.dumps(checkpoint_native) + "\n").encode()
+        transcript.write_bytes(checkpoint_encoded)
         await kwargs["on_protocol_event"](
             {
                 "type": "transcript",

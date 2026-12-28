@@ -68,12 +68,19 @@ def job_state(job: CnkiJob) -> str:
     } else "queued"
 
 
-async def job_view(db, job: CnkiJob, *, papers=False, page_size: int | None = None, cursor: str | None = None) -> dict:
-    # All paper writes take the same user lock. Taking it before a page watermark
-    # prevents an in-flight transaction from committing an older unseen update.
+async def job_view(db, job: CnkiJob, *, papers=False, page_size: int | None = None, cursor: str | None = None,
+                   interruption: tuple[str, str] | None = None) -> dict:
+    # An empty SQLite poll can be read-only if it also leaves the cursor untouched.
+    # A pending writer may already have assigned a timestamp to the first paper.
+    linked = CnkiJobPaper.job_id == job.id
+    empty_poll = False
     if papers and page_size is not None:
-        await lock_user(db, job.user_id)
-    count = await db.scalar(select(func.count()).select_from(CnkiJobPaper).where(CnkiJobPaper.job_id == job.id))
+        if db.get_bind().dialect.name == "sqlite":
+            empty_poll = await db.scalar(select(CnkiJobPaper.job_id).where(linked).limit(1)) is None
+        if not empty_poll:
+            # Serialize the page watermark with paper writes.
+            await lock_user(db, job.user_id)
+    count = 0 if empty_poll else await db.scalar(select(func.count()).select_from(CnkiJobPaper).where(linked))
     result = {"id": job.id, "query": job.query, "category": job.category, "recurring": job.recurring,
               "enabled": job.enabled and not job.recurring, "state": job_state(job), "count": count,
               "phase": (job.checkpoint or {}).get("phase", "index"),
@@ -92,6 +99,8 @@ async def job_view(db, job: CnkiJob, *, papers=False, page_size: int | None = No
     if (job.checkpoint or {}).get("reset_session"):
         result.update(detail="正在恢复知网采集会话，完成后继续本次检索并更新结果",
                       error_code=None, http_status=None, endpoint=None)
+    if interruption and result["executor"] == "server" and result["state"] in {"queued", "working"}:
+        result.update(state="error", error_code=interruption[0], detail=interruption[1])
     if papers:
         statement = select(CnkiPaper).join(CnkiJobPaper, CnkiJobPaper.paper_id == CnkiPaper.id).where(
             CnkiJobPaper.job_id == job.id, CnkiPaper.user_id == job.user_id)
@@ -121,12 +130,12 @@ async def job_view(db, job: CnkiJob, *, papers=False, page_size: int | None = No
                     condition = or_(condition, and_(CnkiPaper.updated_at == after, CnkiPaper.id > after_id))
                 statement = statement.where(condition)
             statement = statement.where(CnkiPaper.updated_at <= through).order_by(CnkiPaper.updated_at, CnkiPaper.id)
-            rows = list((await db.scalars(statement.limit(page_size + 1))).all())
+            rows = [] if empty_poll else list((await db.scalars(statement.limit(page_size + 1))).all())
             more = len(rows) > page_size
             rows = rows[:page_size]
             next_position = [job.id, rows[-1].updated_at.isoformat(), rows[-1].id, through.isoformat()] if more else [job.id, through.isoformat(), None, None]
             result.update(paper_ids=[p.id for p in rows], has_more=more,
-                          next_cursor=base64.urlsafe_b64encode(json.dumps(next_position).encode()).decode())
+                          next_cursor=(cursor or "") if empty_poll else base64.urlsafe_b64encode(json.dumps(next_position).encode()).decode())
         else:
             statement = statement.order_by(CnkiPaper.metadata_json["pub_date"].as_string().desc(),
                                            CnkiPaper.observed_at.desc(), CnkiPaper.id)

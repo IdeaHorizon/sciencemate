@@ -25,9 +25,10 @@ import json
 import shutil
 import stat
 import tarfile
+import tempfile
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from core import materials
@@ -100,9 +101,9 @@ def _write_witness_manifest(target: Path, *, material: str) -> None:
     try:
         body = json.dumps(_witness_extracted(target, material=material),
                           ensure_ascii=False, indent=1)
-        tmp = manifest.with_name(manifest.name + ".tmp")
-        tmp.write_text(body, encoding="utf-8")
-        tmp.replace(manifest)
+        # A user file or a parallel extraction can already own this name.
+        with manifest.open("x", encoding="utf-8") as stream:
+            stream.write(body)
     except OSError:
         pass
 
@@ -127,7 +128,7 @@ def _member_target(root: Path, member_name: str) -> Path | None:
     parts = PurePosixPath(member_name.replace("\\", "/")).parts
     if not parts or parts[0] in ("/", "") or any(part in ("..", "") for part in parts):
         return None
-    if PurePosixPath(member_name).is_absolute():
+    if PurePosixPath(member_name).is_absolute() or any(PureWindowsPath(p).drive for p in parts):
         return None
     return root.joinpath(*parts)
 
@@ -201,12 +202,17 @@ async def extract_material(*, state: State, name: str, **_: Any) -> dict:
     worktree = getattr(state, "project_worktree", None)
     if not worktree:
         return {"status": "error", "error": "这个 run 没有绑定项目工作区，没有材料可解。"}
-    root = Path(worktree)
+    from core.project_workspace import mutable_node_path, working_directory
+    from core.side_effect_contract import promised_read_only
+
+    root = Path(worktree).resolve()
     try:
         safe = materials.safe_name(name)
     except materials.MaterialError as exc:
         return {"status": "error", "error": str(exc)}
     source = materials.materials_dir(root) / safe
+    if source.resolve() != source:
+        return {"status": "error", "error": "Material path was redirected"}
     if not source.is_file():
         known = sorted(ref.name for ref in materials.inventory(root))
         return {
@@ -217,9 +223,15 @@ async def extract_material(*, state: State, name: str, **_: Any) -> dict:
             ),
         }
     target = extracted_dir(root, safe)
-    relative = str(target.relative_to(root))
+    if target.resolve() != target:
+        return {"status": "error", "error": "Material extraction directory was redirected"}
+    protected = promised_read_only(state) is not None
+    private = protected and not target.is_dir()
+    if private:
+        target = mutable_node_path(state, working_directory(state, create=False) / "materials" / target.name)
+    relative = str(target if private else target.relative_to(root))
     if target.is_dir():
-        if not witness_manifest_path(target).is_file():
+        if not protected and not witness_manifest_path(target).is_file():
             # #730 之前解开的：补一份见证（字节不动）。
             _write_witness_manifest(target, material=safe)
         files, total = _summary(target)
@@ -237,16 +249,15 @@ async def extract_material(*, state: State, name: str, **_: Any) -> dict:
             "status": "error",
             "error": f"{safe} 不是 tar/zip 归档，这里解不开；如果它本来就是数据文件，直接读它。",
         }
-    partial = target.with_name(target.name + ".partial")
-    if partial.exists():
-        shutil.rmtree(partial)
-    partial.mkdir(parents=True)
     try:
-        files, total, skipped = extractor(source, partial)
-        _make_read_only(partial)
-        partial.rename(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".extract-", dir=target.parent) as batch:
+            partial = Path(batch) / "contents"
+            partial.mkdir()
+            files, total, skipped = extractor(source, partial)
+            _make_read_only(partial)
+            partial.rename(target)
     except (tarfile.TarError, zipfile.BadZipFile, OSError) as exc:
-        shutil.rmtree(partial, ignore_errors=True)
         return {"status": "error", "error": f"解开 {safe} 失败：{type(exc).__name__}: {exc}"}
     # 外来内容的入库咽喉（#730）：不拦、不改字节，落一份见证给读的那一刻用。
     _write_witness_manifest(target, material=safe)
@@ -256,7 +267,7 @@ async def extract_material(*, state: State, name: str, **_: Any) -> dict:
         "files": files,
         "bytes": total,
         "skipped_members": skipped,
-        "note": (
+        "note": (f"已解到本次运行的私有临时目录 {relative}/，项目原件未动。" if private else
             f"已解到 {relative}/（{files} 个文件，{materials.human_size(total)}）。"
             "这个目录和材料本身一样不进 Git、只读；分析结果和脚本写回你自己的节点目录。"
         ),

@@ -2087,24 +2087,26 @@ def describe_recorded_decision(entry: dict | None) -> str | None:
 async def _recover_decision_dispatch(arguments, *, state, tool_call_id):
     """Reconcile the child dispatched by this exact interrupted decision call."""
     from core import child_dispatch
-    from core.conversation_store import dispatch_anchors
+    from core.conversation_store import conversation_workspace, dispatch_anchors
     from shared.tools.run_node import _import_child_dispatch, _recover_run_node, run_has_live_executor
 
     action = arguments.get("action")
     if action not in {"revise", "redirect_upstream"}:
         return None
     try:
-        checkpoint = json.loads((state.root / "messages_checkpoint.json").read_text())
+        checkpoint = child_dispatch.checkpoint(state)
         anchor = dispatch_anchors(checkpoint).get(tool_call_id)
         if not anchor:
             return None
         boundary = datetime.fromisoformat(anchor.replace("Z", "+00:00"))
         authorizations = []
+        workspace = conversation_workspace(state)
         with state.transcript_path.open(encoding="utf-8") as stream:
             for line in stream:
                 try:
                     row = json.loads(line)
                     if (row.get("event") == "decision_action_authorized"
+                            and row.get("conversation_workspace") == workspace
                             and row.get("producing_run_id") == arguments.get("producing_run_id")
                             and row.get("chosen_action") == action
                             and datetime.fromisoformat(

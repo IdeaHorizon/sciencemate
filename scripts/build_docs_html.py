@@ -937,6 +937,11 @@ def page_tool_detail(tool: dict, data: dict) -> str:
     else:
         requires_row = ""
 
+    if tool["module"] == "nodes.editor.tools.manuscript":
+        requires_row += (
+            '<dt>编辑权限</dt><dd><a href="../nodes/editor.html">'
+            '仅限 Writing 委托的稿件副本</a>，不能写入项目或发布稿件。</dd>'
+        )
     if tool["name"] in {"asset_reuse", "research_learning"}:
         requires_row += (
             '<dt>授权与复核</dt><dd><a href="../research-learning.html">'

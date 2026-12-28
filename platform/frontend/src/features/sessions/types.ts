@@ -84,6 +84,7 @@ export interface SessionExecutionView extends RunExecutionView {
   observation?: {
     workerState: string;
     observer: "connected" | "recovering" | "unknown";
+    recordingDelayed?: boolean;
     heartbeatAt: string | null;
     lastProgressAt: string | null;
     disconnectCount: number;

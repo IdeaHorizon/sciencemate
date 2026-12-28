@@ -10,13 +10,13 @@ from core.loop_hooks import LoopHook, register_loop_hook
 
 async def writing_delivery_observations(state: Any) -> dict:
     """Read actual delivery identities; never repair files or decide task outcome."""
-    from .tools.w_common import paper_dir
+    from .tools.w_common import paper_dir, render_dir
     from .tools.w_deliver import (file_sha, manuscript_revision, render_freshness,
                                   review_binding_errors, review_consistency, read_report_observation)
 
     paper = paper_dir(state)
     receipt = state.hook_state.get("writing_delivery_receipt") or {}
-    render = read_report_observation(paper / "render_report.json")
+    render = read_report_observation(render_dir(state) / "render_report.json")
     record = state.read_artifact(receipt.get("artifact_id") or "") if receipt else None
     observations = []
     available_files = []

@@ -152,7 +152,8 @@ tools:
   - create_claim                    # v2.0：仅 project_synthesis scope 允许写 synthesis claim_type
 
 loop_hooks:
-  - project_orientation   # v2.1 定向层：开局注入项目现状（交付面/research_state/MEMORY 头）
+  - reviewer_orientation           # 全文审稿先读冻结稿
+  - project_orientation            # 保留项目路径和运行环境
   - writing_source_context          # actual source/snapshot reads survive ordinary compaction
   - reviewer_critique_lands         # #194/#301/#395-6：轮次耗尽也必须留下审查结论
 

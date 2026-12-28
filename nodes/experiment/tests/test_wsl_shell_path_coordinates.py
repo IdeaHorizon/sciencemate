@@ -1,6 +1,7 @@
 """A WSL shell must never borrow the host Git Bash mount table."""
 from __future__ import annotations
 
+import json
 import os
 import shlex
 
@@ -51,6 +52,16 @@ def test_cd_then_relative_redirect_keeps_wsl_coordinates(tmp_path, wsl_paths):
     command = "cd " + shlex.quote(_linux(wsl_paths, directory)) + " && printf ready > ../out.txt"
     assert safe_bash._analyze_shell_path_effects(command, str(tmp_path)) == [
         ("redirect", str(directory.parent / "out.txt")),
+    ]
+
+
+def test_required_wsl_cd_does_not_leak_the_host_cwd(tmp_path, wsl_paths):
+    root = tmp_path / "workspace"
+    source = root / "build" / "src"
+    command = "cd " + shlex.quote(_linux(wsl_paths, source)) + " && echo ok; tar xf a -C ../../runtime/geog"
+    prepared, _ = safe_bash._harden_leading_cd(command)
+    assert safe_bash._analyze_shell_path_effects(prepared, str(root)) == [
+        ("tar", str(root / "runtime" / "geog")),
     ]
 
 
@@ -151,8 +162,17 @@ def test_unknown_wsl_target_does_not_recommend_fixing_host_cygpath(tmp_path, wsl
     block = safe_bash._bash_path_effects_guard(
         state, "touch /home/lujy/miniconda3/pkgs/.wtest", str(state.root),
     )
-    assert block["pause_event"]["metadata"]["target"] == safe_bash.UNRESOLVED
-    context = block["pause_event"]["context"]
+    # The host cannot project this guest path. Keep an observation, not a
+    # fictitious host write grant. Actual denials are exercised on real WSL.
+    assert block is None
+    records = [json.loads(line) for line in state.transcript_path.read_text(encoding="utf-8").splitlines()]
+    observation, = [r for r in records if r["event"] == "bash_path_observation_unresolved"]
+    assert observation["op"] == "touch"
+    assert observation["target"] == safe_bash.UNRESOLVED
+    assert observation["authoritative_for_permissions"] is False
+    with bash_paths.shell_path_resolution():
+        scope, context = safe_bash._classify_write_path(observation["target"], state)
+    assert scope == "unresolved_target"
     assert "WSL" in context and "实际写入能力" in context
     assert "cygpath.exe" not in context
     assert "D:\\ScienceMate\\Resources\\git\\home" not in context

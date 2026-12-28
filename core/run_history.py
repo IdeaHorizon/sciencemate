@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.naming import same_node
+from core.paths import project_run_path, research_scope, run_in_scope
 
 log = logging.getLogger(__name__)
 
@@ -62,9 +63,10 @@ def producer_run_dir(state, run_id: str) -> Path | None:
     if (not isinstance(run_id, str) or not run_id or run_id in {'.', '..'}
             or any(character in run_id for character in '/\\:')):
         raise ValueError('producer_run_id must be one native run ID')
+    scope = research_scope(state)
     sibling = state.root.parent / run_id
     if sibling.is_dir() and sibling.resolve().parent == state.root.parent.resolve():
-        return sibling
+        return sibling if run_in_scope(sibling, scope) else None
     workspace = getattr(state, 'project_worktree', None)
     if workspace is None:
         return None
@@ -72,6 +74,8 @@ def producer_run_dir(state, run_id: str) -> Path | None:
     if not any(true_producer(state.read_artifact(row['id']))[1] == run_id
                for row in state.list_artifacts()):
         return None
+    if scope:
+        return project_run_path(state, run_id)
     try:
         relative = state.root.parent.resolve().relative_to(Path(workspace).resolve())
     except ValueError:
@@ -441,6 +445,7 @@ def load_runs(
     exclude_run_id: str | None = None,
     node_type: str | None = None,
     include_in_flight: bool = False,
+    scope_state=None,
     limit: int = DEFAULT_SCAN_LIMIT,
 ) -> list[RunRecord]:
     """兄弟 run 的权威列表，**新→旧**。
@@ -459,7 +464,12 @@ def load_runs(
         return []
 
     out: list[RunRecord] = []
+    # One runtime directory can contain several studies. Filter before
+    # reading their contents and before ranking/truncating the candidates.
+    scope = research_scope(scope_state)
     for d in dirs:
+        if scope_state is not None and not run_in_scope(d, scope):
+            continue
         if exclude_run_id and d.name == exclude_run_id:
             continue
         rec = _to_record(d)
@@ -490,9 +500,10 @@ def load_project_runs(state, *, limit: int = DEFAULT_SCAN_LIMIT,
     records = {}
     for root in project_run_roots(state):
         for record in load_runs(root, project_id=state.project_id, node_type=node_type,
-                                exclude_run_id=state.run_id, limit=limit):
+                                scope_state=state, exclude_run_id=state.run_id, limit=limit):
             records[str(record.state_dir.resolve())] = record
-    return sorted(records.values(), key=lambda record: record.order_key, reverse=True)[:limit]
+    ordered = sorted(records.values(), key=lambda record: record.order_key, reverse=True)
+    return ordered[:limit] if limit and limit > 0 else ordered
 
 
 def latest(runs: Iterable[RunRecord], *, node_type: str | None = None
@@ -623,7 +634,7 @@ class ChildActivity:
         return max(0.0, now - self.last_write_ns / 1e9)
 
 
-def child_activity(base_dir: Path | None, *, project_id: str | None,
+def child_activity(base_dir: Path | None, *, project_id: str | None, scope_state=None,
                    session_id: str | None = None, exclude_run_id: str | None = None) -> ChildActivity:
     """在飞子 run 现在在干什么。
 
@@ -631,7 +642,7 @@ def child_activity(base_dir: Path | None, *, project_id: str | None,
     "有 transcript 没 summary" 就是第二个事实来源。
     """
     runs = [r for r in load_runs(base_dir, project_id=project_id, session_id=session_id,
-                                 exclude_run_id=exclude_run_id,
+                                 scope_state=scope_state, exclude_run_id=exclude_run_id,
                                  include_in_flight=True, limit=0)
             if r.in_flight]
     total = latest = 0

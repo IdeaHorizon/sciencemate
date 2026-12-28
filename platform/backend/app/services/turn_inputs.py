@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.execution import (
+    CLEANLY_FINISHED_RUN_STATUSES,
     STREAM_TERMINAL_RUN_STATUSES,
     Command,
     Run,
@@ -145,6 +146,91 @@ async def _owner(db, session):
     return await latest_root_run(db, *key)
 
 
+@dataclass(frozen=True, slots=True)
+class UploadClaim:
+    command_id: str
+    input_id: str
+    upload_ids: tuple[str, ...]
+    retryable: bool
+    explicit_only: frozenset[str]
+
+
+async def upload_claims(db, session_id: str, actor_id: str) -> dict[str, UploadClaim]:
+    """Latest claim per receipt, including non-writing dialogue and failed inputs.
+
+    Only fetch receipt metadata. A closed command still owns its uploads.
+    """
+    prefix = f"input:{session_id}:"
+    rows = await db.execute(
+        select(
+            Command.id, Command.idempotency_key, Command.kind, Command.result["status"].as_string(),
+            Command.payload["uploadIds"], Command.payload["clarificationUploads"],
+            Command.result["dialogue_only"].as_boolean(),
+            Command.payload["researchDecision"]["action"].as_string(),
+            Command.payload["researchSelection"]["uploads"],
+        )
+        .join(SessionMessage, SessionMessage.command_id == Command.id)
+        .where(
+            Command.session_id == session_id, Command.actor_user_id == actor_id,
+            Command.idempotency_key.startswith(prefix), SessionMessage.role == "user",
+        )
+        .order_by(SessionMessage.sequence)
+    )
+    claims = {}
+    for command_id, key, kind, status, upload_ids, continued, dialogue, action, applied in rows:
+        ids = tuple(dict.fromkeys([*(upload_ids or []), *(continued or [])]))
+        if ids:
+            # A preview or acknowledgement can finish successfully without
+            # consuming the originals. They remain claimed until an explicit
+            # reattachment. A clarification has its own continuation protocol.
+            preview = status == "completed" and dialogue and action in {"read", "reply"}
+            # The persisted selection names exact receipts, including which
+            # version won a same-name clarification. Unused receipts remain
+            # claimed for legacy clients, but can be picked individually.
+            deferred = frozenset()
+            if (kind == "run.start" and status in CLEANLY_FINISHED_RUN_STATUSES
+                    and action in {"use", "create", "fork"} and isinstance(applied, list)):
+                deferred = frozenset(ids).difference(applied)
+            claim = UploadClaim(
+                command_id, key[len(prefix):], ids,
+                kind == CLOSED and (status in {"incomplete", "withdrawn"} or bool(preview)),
+                deferred,
+            )
+            claims.update(dict.fromkeys(ids, claim))
+    return claims
+
+
+async def _claim_uploads(db, session, user, upload_ids, retry_of):
+    # Called under lock_inputs. Replays have already returned their original
+    # receipt. Never assign a failed/withdrawn request's files to the next turn.
+    from app.services.project_repository import get_project_repository
+
+    if upload_ids == [] and not retry_of:
+        return {"uploadIds": []}
+    sid = session.session_id
+    data = get_project_repository().workspace_catalogue(session.project_id).read()
+    staged = data["automatic"][sid].get("uploads", {})
+    owned = {ref["id"]: ref.get("name", key) for key, ref in staged.items()
+             if ref.get("uploaded_by") == str(user.id)}
+    claims = await upload_claims(db, sid, user.id) if owned else {}
+    selected = list(upload_ids or ())
+    if any(uid not in owned or (uid in claims and uid not in claims[uid].explicit_only)
+           for uid in selected):
+        raise HTTPException(409, "This attachment is unavailable or already assigned")
+    claim = None
+    if retry_of:
+        claim = next((c for c in claims.values() if c.input_id == retry_of), None)
+        if (not claim or not claim.retryable or
+                any(uid not in owned or claims.get(uid) != claim for uid in claim.upload_ids)):
+            raise HTTPException(409, "The original attachments are unavailable for reuse")
+        selected = [*claim.upload_ids, *selected]
+    elif upload_ids is None:
+        selected = [uid for uid in owned if uid not in claims]
+    if len(selected) > 32 or len({owned[uid] for uid in selected}) != len(selected):
+        raise HTTPException(409, "Select up to 32 attachments with distinct filenames")
+    return {"uploadIds": selected, **({"retryOf": claim.command_id} if claim else {})}
+
+
 async def admit(
     db: AsyncSession,
     session: SessionProjection,
@@ -153,6 +239,8 @@ async def admit(
     *,
     target: InputTarget | None = None,
     input_id: str | None = None,
+    upload_ids: list[str] | None = None,
+    retry_of: str | None = None,
     deadline: dict | None = None,
     steer_only: bool = False,
 ) -> Admission:
@@ -169,7 +257,9 @@ async def admit(
     ).first()
     if previous:
         command, message = previous
-        if message.content != text or command.payload.get("target") != wanted:
+        if (message.content != text or command.payload.get("target") != wanted
+                or command.payload.get("submittedUploadIds") != upload_ids
+                or command.payload.get("retryInputId") != retry_of):
             raise HTTPException(409, "This input ID already belongs to another submission")
         await db.commit()
         return stored_admission(command, message)
@@ -188,6 +278,11 @@ async def admit(
             raise HTTPException(409, "Unknown turn in this session")
         route = "unused"
     elif mode == "continue":
+        snapshot = session.platform_context_snapshot or {}
+        if snapshot.get("automaticWorkspace"):
+            origin = ((current.summary or {}).get("researchWorkspace") or {}).get("id")
+            if not origin or origin != (snapshot.get("researchWorkspace") or {}).get("id"):
+                raise HTTPException(409, "Cannot continue a turn in a different research workspace")
         # Continue claims the next turn once, even when two tabs use different input IDs.
         pending = (await db.execute(pending_inputs(session.session_id).limit(1))).first()
         # An unattended retry can own the successor before its Run row exists.
@@ -210,7 +305,12 @@ async def admit(
         route = "queued"
         predecessor = current.id
     elif occupied and current:
-        route = "interject"
+        # An unaddressed request may change studies. Only explicit steering
+        # can enter a running automatic session before target resolution.
+        if (session.platform_context_snapshot or {}).get("automaticWorkspace"):
+            route, predecessor = "queued", current.id
+        else:
+            route = "interject"
     else:
         waiting = (await db.execute(pending_inputs(session.session_id).limit(1))).first()
         route = "queued" if waiting else "start"
@@ -239,6 +339,18 @@ async def admit(
             raise HTTPException(409, say({
                 "zh": "原研究时限已到，未追加预算。", "en": "The original research budget expired.",
             }, language_for(user)))
+    attachments = {}
+    if upload_ids is not None:
+        attachments["submittedUploadIds"] = upload_ids
+    if retry_of:
+        attachments["retryInputId"] = retry_of
+    if (session.platform_context_snapshot or {}).get("automaticWorkspace"):
+        if route != "unused":
+            attachments.update(await _claim_uploads(db, session, user, upload_ids, retry_of))
+            if route == "interject" and attachments["uploadIds"]:
+                raise HTTPException(409, "Queue this message to include the staged attachments")
+    elif upload_ids or retry_of:
+        raise HTTPException(409, "This conversation does not use staged attachments")
     command = Command(
         tenant_id=session.tenant_id,
         workspace_id=session.workspace_id,
@@ -250,6 +362,7 @@ async def admit(
         kind={"interject": STEER, "unused": CLOSED}.get(route, PENDING),
         payload={
             "target": wanted,
+            **attachments,
             "predecessor": predecessor,
             **binding,
             **({"researchDeadline": deadline} if deadline else {}),
@@ -385,6 +498,8 @@ async def interject_queued(db, session, user, command_id, run_id):
     command = await _owned_input(db, session, user, command_id)
     if command.kind != PENDING:
         raise HTTPException(409, "This input is already being processed")
+    if command.payload.get("uploadIds"):
+        raise HTTPException(409, "Queued attachments require research selection")
     key = (session.project_id, session.session_id)
     binding = runtime.live_binding(*key)
     if not (binding and binding.run_id == run_id and runtime.is_occupied(*key)):

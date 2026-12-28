@@ -91,21 +91,35 @@ def frozen_review_subject(state):
     return record, path, raw, subject
 
 
-def _parts(state):
+def _parts(state, *, selected=False):
     if state.node_type == "_reviewer":
         record, path, raw, subject = frozen_review_subject(state)
         return [(path, record["content"], raw)], subject
-    paths = project_tex_sources(state)
     spec = project_spec(state)
     entry = (Path(spec["root"]) / spec["main_tex"]).resolve()
-    paths = sorted(paths, key=lambda path: (path.resolve() != entry, str(path)))
+    subject = {"kind": "current_project_sources", "main_entry": str(entry),
+               "note": "Source-file order is navigation; follow the main entry's input/include sequence. No TeX macro expansion is claimed."}
+    if selected:
+        # A pre-build manifest may contain unrelated draft/template TeX. Use
+        # the selected entry and its literal includes for automatic reading.
+        from .w_structure import _literal_document
+        _, files, missing, dynamic, cycles, _ = _literal_document(spec, preview=True, tex_only=True)
+        paths = [Path(spec["root"]) / name for name in files]
+        subject["unresolved_includes"] = bool(missing or dynamic or cycles)
+    else:
+        paths = sorted(project_tex_sources(state), key=lambda path: (path.resolve() != entry, str(path)))
     parts = []
     for path in paths:
         raw = path.read_bytes()
         parts.append((path, raw.decode("utf-8-sig"), raw))
-    return parts, {"kind": "current_project_sources", "main_entry": str(entry),
-                   "note": "Source-file order is navigation; follow the main entry's input/include sequence. No TeX macro expansion is claimed."}
+    return parts, subject
 
+
+def argument_revision(parts):
+    """Identify the very same source bytes in author views and paged reads."""
+    return "sha256:" + hashlib.sha256(json.dumps(
+        [(str(path), hashlib.sha256(raw).hexdigest()) for path, _, raw in parts],
+        ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 async def _read_argument_context(state, offset=0, max_chars=36000, expected_revision="", revision_offset=None, **_):
@@ -124,12 +138,12 @@ async def _read_argument_context(state, offset=0, max_chars=36000, expected_revi
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or not 1000 <= max_chars <= 60000:
         return {"status": "error", "error": "max_chars must be1000–60000"}
     try:
-        parts, subject = _parts(state)
+        automatic = state.hook_state.get("writing_editorial_context") or {}
+        selected = bool(expected_revision and expected_revision == automatic.get("revision"))
+        parts, subject = _parts(state, selected=selected)
     except (ValueError, OSError, UnicodeError) as exc:
         return {"status": "error", "error": str(exc)}
-    revision = "sha256:" + hashlib.sha256(json.dumps(
-        [(str(path), hashlib.sha256(raw).hexdigest()) for path, _, raw in parts],
-        ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    revision = argument_revision(parts)
     if expected_revision and expected_revision != revision:
         return {"status": "changed", "revision": revision,
                 "error": "Manuscript bytes changed between reads; restart at offset0 rather than combine revisions."}

@@ -151,6 +151,7 @@ export function SessionComposerBar({
   targets = [],
   onTargetChange,
   targetBusy,
+  targetLocked,
 }: {
   science: ScienceGoalControls | null;
   mode: OperationMode | null;
@@ -184,6 +185,7 @@ export function SessionComposerBar({
   targets?: readonly ComposerTargetOption[];
   onTargetChange?: (value: string) => void;
   targetBusy?: boolean;
+  targetLocked?: boolean;
 }) {
   const t = useT();
   const [openMenu, setOpenMenu] = useState<"mode" | "model" | "target" | "context" | null>(null);
@@ -346,19 +348,23 @@ export function SessionComposerBar({
             type="button"
             className={`composer-chip${currentTarget && currentTarget.kind !== "local" ? " is-on" : ""}`}
             onClick={() => setOpenMenu(openMenu === "target" ? null : "target")}
-            disabled={!canChangeMode || targetBusy}
-            title={t({ zh: "模型命令在哪里跑", en: "Where the assistant's commands run" })}
+            disabled={!canChangeMode || targetBusy || targetLocked}
+            title={targetLocked
+              ? t({ zh: "本轮结束后可切换项目执行位置", en: "Change the project target after this turn ends" })
+              : t({ zh: "模型命令在哪里跑", en: "Where the assistant's commands run" })}
           >
             {targetBusy ? <Loader2 size={13} className="spin" /> : <Server size={13} />}
-            <span className="composer-chip-text">{targetLabel(currentTarget)}</span>
+            <span className="composer-chip-text">{currentTarget ? targetLabel(currentTarget)
+              : t({ zh: "执行位置不可用", en: "Target unavailable" })}</span>
           </button>
-          <Popover open={openMenu === "target"} onClose={() => setOpenMenu(null)}>
+          <Popover open={openMenu === "target" && !targetLocked && !targetBusy} onClose={() => setOpenMenu(null)}>
             <p className="composer-popover-title">{t({ zh: "命令在哪里跑", en: "Where commands run" })}</p>
             {targets.map((option) => (
               <button
                 key={option.value}
                 type="button"
                 className="composer-popover-item"
+                disabled={!canChangeMode || targetBusy || targetLocked}
                 onClick={() => {
                   setOpenMenu(null);
                   if (option.value !== (target ?? "local")) onTargetChange(option.value);

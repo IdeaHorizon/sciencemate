@@ -126,6 +126,7 @@ def _report(backend) -> dict:
         "net_scope": backend.net_scope if caps else "none",
         "job_loopback": backend.job_loopback if caps else "host_shared",
         "write_boundary_scope": backend.write_boundary_scope if caps else "none",
+        "restricted_read_mechanism": backend.restricted_read_mechanism if caps else "none",
         "unix_socket_reachable": backend.unix_socket_reachable,
         "pids_event_source": backend.pids_event_source,
         "reason": reason,
@@ -212,6 +213,9 @@ def run(spec_path: str) -> int:
             capabilities=frozenset(spec.get("capabilities") or ()),
             ephemeral=bool(spec.get("ephemeral")),
             private_cache=bool(spec.get("private_cache")),
+            staged_workspace=bool(spec.get("staged_workspace")),
+            restricted_reads=bool(spec.get("restricted_reads")),
+            read_grants=tuple(Path(p) for p in spec.get("read_grants") or ()),
         )
         launch = backend.prepare(command, state=None)
     except (IsolationContractError, KeyError, OSError) as exc:

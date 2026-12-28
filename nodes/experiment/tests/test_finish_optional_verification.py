@@ -6,6 +6,7 @@ method and resend its full 12.6KB finish request.
 These are native lifecycle tests, not production acceptance evidence.
 """
 import json
+import shlex
 import pytest
 from core import tool_registry
 
@@ -34,7 +35,7 @@ def test_incorrect_optional_grep_does_not_rewrite_correct_output_or_require_repl
     target = state.root / RESULT
     before = (target.read_bytes(), target.stat().st_mtime_ns)
     verification = [{"requirement": "Confirm this run used no cached points", "checks": [{
-        "kind": "check", "command": f"grep -q 'cached=0' {target}", "expect_exit": 0,
+        "kind": "check", "command": f"grep -q 'cached=0' {shlex.quote(str(target))}", "expect_exit": 0,
     }]}]
 
     result = _close(state, verification)
@@ -145,7 +146,15 @@ def test_partial_real_output_does_not_need_a_checklist_to_remain_available(tmp_p
 
 
 def test_advisory_only_reference_does_not_bind_an_undeclared_delivery_object(tmp_path):
-    state = _state(tmp_path)
+    state = _state(tmp_path, task="Report the observations from this run.")
+    _check_reference_replay(state, requested=False)
+
+
+def test_original_file_requirement_survives_an_advisory_reference(tmp_path):
+    _check_reference_replay(_state(tmp_path), requested=True)
+
+
+def _check_reference_replay(state, *, requested):
     _payload(state)
     target = state.root / RESULT
     request = dict(outcome='success', summary='An observation, without claiming a file delivery.',
@@ -154,9 +163,16 @@ def test_advisory_only_reference_does_not_bind_an_undeclared_delivery_object(tmp
     first = _run(finish._finish(state, **request))
     assert first['status'] == 'success', first
     _, clean = _artifacts(state, first)
-    assert finish._accepted_source_objects(clean) == []
+    objects = finish._accepted_source_objects(clean)
+    if requested:
+        assert [obj['path'] for obj in objects] == [str(target)]
+    else:
+        assert objects == []
     target.unlink()
 
     again = _run(finish._finish(state, **request))
 
-    assert again['status'] == 'success' and again['reused_manifest'], again
+    if requested:
+        assert not again.get('reused_manifest') and again.get('outcome') == 'partial', again
+    else:
+        assert again['status'] == 'success' and again['reused_manifest'], again
