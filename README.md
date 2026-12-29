@@ -1,144 +1,128 @@
 # ScienceMate
 
-**Agent for Science · Personal edition** &nbsp; · &nbsp; [简体中文](README.zh-CN.md) &nbsp; · &nbsp; [Release notes](https://github.com/IdeaHorizon/sciencemate/releases/latest) &nbsp; · &nbsp; [Run from source](DEVELOPMENT.md)
+**Agent for Science · Personal edition**　[简体中文](README.zh-CN.md) · [Download](https://github.com/IdeaHorizon/sciencemate/releases/latest) · [Quick start](#quick-start) · [Watch the demos](#watch-the-demos) · [Run from source](DEVELOPMENT.md)
 
-ScienceMate is a desktop research agent that searches the literature, runs experiments and drafts manuscripts. Start with a question, a dataset or an existing paper. Inspect the files behind an answer, redirect work in progress or test a different method in a separate branch.
+**ScienceMate is a desktop research agent.** Start with an open question, a dataset, an existing codebase or a half-written paper. ScienceMate can search the literature, design a comparison, write and run code, analyze the results and deliver figures, a report or a manuscript with its source files.
 
-**[Download for macOS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg)** (Apple Silicon) &nbsp; · &nbsp; **[Download for Windows](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe)** (x64) &nbsp; · &nbsp; [Installation and checksums](#installation)
+You work with one lead agent. It reads the materials you already have, handles straightforward requests directly and calls in specialist agents when needed. You can ask it to check a single citation or follow a study over many sessions, revisiting the plan as new evidence comes in.
 
-## Check a result in a research branch
+![ScienceMate shows a simulation plot, its interpretation and source files beside the sequence of analysis, experiment, review and writing steps.](docs/guide/en/overview.png)
 
-Switching from 8 to 16 threads cuts the median runtime by **2 seconds**. Why does the full batch take **20 seconds longer**? Open the raw CSV, try a different metric in a new branch and compare both answers.
+*In this example, the agent returns to analysis after checking the simulation and finds that the data cannot establish a precise critical temperature. The conversation and execution history are scripted.*
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/walkthrough/en/workspace.png">
-  <img src="docs/walkthrough/en/compare.webp" alt="In ScienceMate, open runs.csv beside the chart, create an independent research branch, compare mean runtimes and return to the original median analysis.">
-</picture>
+## What can you ask ScienceMate to do?
 
-[**Download the walkthrough**](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/walkthrough/en/compare.mp4) (30 s MP4 with close-ups) · [Full-resolution screenshot](docs/walkthrough/en/workspace.png) · [Sample CSV](docs/walkthrough/runs.csv)
-
-*Recorded in the v0.7.0 Personal interface with synthetic timings, prepared files and scripted model replies. The video skips waiting time.*
-
-## Try it with the same data
-
-1. **Connect a model** during setup or in **Settings → Models & keys**. Enter the endpoint, model name and an API key if your provider requires one.
-2. Choose **Projects → New project**, give it a name and select **Create and open**. ScienceMate opens the first session on this computer by default.
-3. Download [`runs.csv`](https://raw.githubusercontent.com/IdeaHorizon/sciencemate/main/docs/walkthrough/runs.csv), choose **Add a file** and send the request below with the attachment.
-
-> Plot the median runtime for each thread count in runs.csv. How much time do we save by going from 8 to 16 threads? Keep all five trials.
-
-![The CSV attached to the request, with the approval mode and model beside the composer](docs/walkthrough/en/attach.png)
-
-4. Open **Research workspace** (the branch icon in the session header) → **Create independent research branch**. In the new session, ask a different question about the same measurements.
-
-> Use the mean and keep the 46 s run. Which finishes the batch sooner, 8 or 16 threads?
-
-| Threads | Five runtimes (s) | Median | Mean | Batch total |
-| ---: | --- | ---: | ---: | ---: |
-| 8 | 20, 21, 20, 19, 20 | 20 s | 20 s | **100 s** |
-| 16 | 17, 18, 16, 46, 23 | **18 s** | 24 s | 120 s |
-
-Select the original session in the sidebar to check the first answer. The sample shows why the choice of metric matters. It does not explain the slow trial or predict performance on your hardware.
-
-## Keep working on a study
-
-A **project** is a Git repository on the machine you choose. It can hold several **studies**, each with its own plans, experiments and manuscripts. A **session** is a conversation about the work. Several sessions can continue the same study.
-
-| What you want to do | Where to start |
+| Research task and example request | What the agent can deliver |
 | --- | --- |
-| Pick up a draft in a fresh conversation | Open **Research workspace**, select the study and choose **Continue in a new session**. |
-| Test another method while keeping the baseline | Choose **Create independent research branch**. The new branch starts from the selected study. |
-| Start a separate question | Say “Start a new study” and attach its inputs in the same message. Name any material you want to reuse from another study. |
-| Check a claim | Open a linked file beside the conversation. Use **Run details** to inspect the steps, **Files** for project materials and **Outputs** for deliverables. |
-| Change the goal | State the new goal in chat. Delivery checks compare the files with the revised request. |
+| **Literature review**<br>Why do these papers disagree about the same method? | Original sources, differences in study design, counterevidence and gaps in coverage. |
+| **Research design**<br>What two mechanisms could explain this anomaly? Design one test that distinguishes them. | Testable hypotheses, controls, predicted outcomes and decision criteria set in advance. |
+| **Data preparation and observation**<br>Combine records from three stations. Check the units, gaps and conflicting readings. | Cleaned data, source locations, exclusions and unresolved discrepancies. |
+| **Experiments and replication**<br>Reproduce the baseline, then disable one component at a time. Keep the failed runs. | Runnable code, parameters, raw measurements, logs and deviations from the plan. |
+| **Theory and proofs**<br>Where does this proof use independence? Find a counterexample without it. | A derivation, its assumptions, counterexamples or the remaining gap in the proof. |
+| **Analysis and visualization**<br>Recalculate the effect by batch. Plot uncertainty and label the sample sizes. | A summary table, editable figures, plotting code and limits on the interpretation. |
+| **Independent review**<br>Check this draft against the raw results. Which claim is most vulnerable? | Specific objections, evidence locations, the scope of the review and suggested tests. |
+| **Writing and editing**<br>Apply the journal template and check that the numbers agree across figures and text. | A revised paper, figures, references and a PDF with its matching LaTeX source archive. |
 
-### Take the question further
+## Quick start
 
-- **Literature.** Follow fields, journals and authors in **Feed**. Ask which papers report total runtime and which only report the fastest trial. Request the source for each number.
-- **Experiments.** Give ScienceMate your benchmark code and a time budget. Ask it to alternate 8- and 16-thread runs, save the raw logs and report evidence both for and against the apparent speedup.
-- **Manuscript.** Ask for a figure and a Results paragraph that distinguish typical runtime from batch time. An independent editor can check figures against the text on the same proof. Request the PDF and matching source archive together.
+1. **Install the desktop app.** Download the `-arm64.dmg` for macOS 13+ on Apple Silicon or `ScienceMate-Setup.exe` for Windows 10 or 11 on x64 from [Releases](https://github.com/IdeaHorizon/sciencemate/releases/latest). Check the [signing and checksum notes](docs/guide/install.md) before opening it.
+2. **Connect a model.** During setup or in **Settings → Models & keys**, choose a provider and enter the model name and any required API key. For a local or self-hosted model, supply its OpenAI-compatible endpoint ending in `/v1`.
+3. **Create a project.** Select **+** beside **Projects**, enter a name and choose **Create and open**. The first session opens on your computer by default.
+4. **Give the agent a task.** Ask a question directly or use **Add a file** to attach your materials. Describe the output you need, the compute budget and any steps you want to approve first.
 
-### Choose how often to be consulted
+To try it without your own files, attach this [sample CSV](https://raw.githubusercontent.com/IdeaHorizon/sciencemate/main/docs/guide/ising/magnetization.csv) and send the following request.
 
-The approval mode beside the message box applies to **all sessions in the project**.
+> These are simulations of a 32 × 32 lattice, with four runs per temperature. Average mean_abs_m at each temperature and plot the curve. Keep the raw data. What does the curve show? Can these data alone establish the critical temperature? Do not run new simulations.
 
-| Mode | What happens |
+## Watch the demos
+
+Expand any clip to watch it here. The recordings use the app built from this repository and [locally simulated data](docs/guide/ising/). The files, model replies and execution history were prepared for the demo. Waiting time is trimmed. Actual steps and results depend on the model, inputs and permissions.
+
+### 1. Set the task and permissions
+
+Choose **Assisted** beside the message box to review key decisions. Attach the measurements and send them with your question. Once the agent responds, open the linked files to check the numbers.
+
+<details>
+<summary>▶ Choose an approval mode, attach a CSV and see the result (21 s)</summary>
+
+![Select Assisted in a new session, attach the measurements, ask a question and inspect the chart and its limitations.](docs/guide/en/start.webp)
+
+[Download the MP4 with close-ups](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/guide/en/start.mp4)
+
+</details>
+
+### 2. See why the plan changed
+
+**Run details** shows each specialist's task, tools and results. Open **Decisions & pivots** to see the options and the choice made. When the study covers just one lattice size, for example, you can request additional sizes or ask for a report that states the limitation.
+
+<details>
+<summary>▶ Follow the handoff between agents and inspect a decision (16 s)</summary>
+
+![Open the node flow and trace a decision from analysis to experiment and back to analysis.](docs/guide/en/trace.webp)
+
+[Download the MP4 with close-ups](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/guide/en/trace.mp4)
+
+</details>
+
+### 3. Check the revisions against the review
+
+An independent reviewer checks a specific version for gaps in the evidence. The writer and academic editor can then revise the manuscript. Open the files linked in chat and switch between drafts to see which results stayed and which claims changed.
+
+![The review lists the disputed claim, data checks and figure caption beside the revised research note.](docs/guide/en/manuscript.png)
+
+<details>
+<summary>▶ Compare the first draft, review and revised report (15 s)</summary>
+
+![Open the original draft from the review, then check the figure and conclusion in the revised report.](docs/guide/en/review.webp)
+
+[Download the MP4 with close-ups](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/guide/en/review.mp4)
+
+</details>
+
+## Choose how much to delegate
+
+The approval mode applies to **all sessions in a project**. Ask “Status?” during a run or say “Next turn, plot the residuals” to queue a follow-up. You can also add constraints, redirect the study or stop work. **Settings → Usage** shows token consumption and known costs.
+
+| Mode | When you get involved |
 | --- | --- |
 | **Assisted** | You confirm key research decisions and new permissions. Routine work continues. |
-| **Autonomous** (default) | Routine decisions get an independent check. ScienceMate asks about ambiguous choices or extra permissions. |
-| **Unattended** | ScienceMate tries alternatives within existing permissions and reports what blocked it if it cannot continue. |
-| **Continuous research** | ScienceMate keeps testing and improving results after delivery. It continues to use model and compute quotas until stopped, without granting extra permissions. |
+| **Autonomous** (default) | Routine decisions get an independent check. The agent asks about ambiguous choices or extra permissions. |
+| **Unattended** | The agent tries alternatives within existing permissions and reports blockers without waiting for a reply. |
+| **Continuous research** | The agent explores other directions when blocked and keeps testing results after delivery. It uses model and compute quotas until stopped, within existing permissions. |
 
-### Choose where work runs
+## Continue a study across sessions
 
-- **This computer** is the default. The desktop app bundles Python, Git, a shell and the TeX engine. The first PDF build needs internet access for TeX packages and fonts.
-- **Your Linux server** can keep working after you close Desktop. In **Settings → Compute & runtimes**, connect over SSH and configure the server's model. Choose that server and a root folder when creating a project. Reconnect to check progress and retrieve results.
-- **Model access** is a separate choice. Saved API keys are encrypted on the selected machine. Requests to a hosted model can include prompts, file excerpts and tool output even when the project runs locally. Choose an endpoint suitable for your research data.
-
-This repository contains the Personal edition. Shared organization servers, accounts and invitations belong to the Professional edition.
-
-## Installation
-
-| Platform | [v0.7.0 Personal](https://github.com/IdeaHorizon/sciencemate/releases/tag/v0.7.0) | Publisher information |
-| --- | --- | --- |
-| macOS 13+, Apple Silicon | Open the [DMG](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg) and drag ScienceMate to Applications. | Ad hoc signed, without Apple notarization. |
-| Windows 10 or 11, x64 | Run [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe). The default installation is per user. | No Authenticode publisher signature. |
-
-Your OS may warn on first launch. Check the installer against [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/SHA256SUMS) before opening it. The app verifies updates using a signed manifest.
+- **Projects and versions.** Each project is a Git repository on the machine you choose. It can hold multiple studies. Check inputs in **Files**, inspect edits in **Changes** and retrieve deliverables in **Outputs**. To try a new method while preserving the baseline, open **Research workspace** in the session header and create an independent research branch.
+- **Progress and memory.** Use **Progress** to check tasks and **Memory** to revisit project knowledge. Background curation in **Settings → Knowledge base** can index selected evidence and flag disagreements. To pick up a study, select it in **Research workspace** and choose **Continue in a new session**.
+- **Personal and project instructions.** Set language, citation style and evidence standards in **Settings → Instructions** for new sessions. Use **Project settings** for instructions that apply only to that project.
 
 <details>
-<summary>Install from a terminal</summary>
+<summary>See an example asking the agent to retain failed controls and reproduction commands</summary>
 
-Download and review the script before running it. Both scripts check the installer against the release checksums.
-
-**macOS** (Apple Silicon)
-
-```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.sh -o install.sh
-less install.sh
-sh install.sh
-```
-
-**Windows** (PowerShell)
-
-```powershell
-Invoke-WebRequest https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.ps1 -OutFile install.ps1
-notepad .\install.ps1
-.\install.ps1
-```
-
-For a dry run, set `AFS_DRY_RUN=1`. On Windows, `AFS_SILENT=1` installs without launching the app. Use `AFS_INSTALL_DIR` to choose an installation directory.
+![Personal instructions with language, citation style, evidence standards and standing instructions.](docs/guide/en/personal.png)
 
 </details>
 
-## Updates and troubleshooting
+### Teach specialists a reusable method
 
-Check **Settings → About & updates** when active tasks have finished. Some updates require a new installer. Update personal remote runtimes separately when their jobs are idle.
-
-- **A session failed** — open its menu and choose **Diagnostics summary** for version, IDs and event headers. If the export fails, select **Download quick diagnostics** before refreshing. **Diagnostics with chat** can include research content, paths and tool results.
-- **The app won't start** — unzip the [offline diagnostics tool](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Offline.zip) and open `ScienceMate-Diagnostics.html` in a browser. Select the relevant logs and review the report locally.
-- **[Report an issue](https://github.com/IdeaHorizon/sciencemate/issues/new)** with your OS, version, reproduction steps and redacted error codes. Keep credentials, logs, diagnostic archives and private research out of public issues.
+If you compare baselines, metrics, sample sources and conflicting evidence in every literature review, save that procedure as a skill. Open the sample [SKILL.md](docs/guide/en/evidence-table/SKILL.md) and choose **Download raw file**. In **Project settings → Project skills**, click **Import skill**, choose the file, select **Literature review** and **Analysis**, then save. The skill becomes available the next time those nodes run.
 
 <details>
-<summary>Local data and self-check commands</summary>
+<summary>See how to assign the evidence table skill to two specialists</summary>
 
-The default data root is `~/.harness-framework/` on macOS and `%LOCALAPPDATA%\afs\` on Windows. It contains `db.sqlite`, `logs/backend.log` and the default project storage. Check your chosen project folder or remote server if you changed the location.
-
-**macOS**
-
-```sh
-"/Applications/ScienceMate.app/Contents/Resources/python/bin/python3" -m app.launcher doctor
-```
-
-**Windows** (default installation)
-
-```powershell
-Set-Location "$env:LOCALAPPDATA\Programs\ScienceMate"
-& ".\Resources\python\python.exe" -B -m app.launcher doctor
-```
+![The evidence-table skill is enabled for the Analysis and Literature review nodes in Project skills.](docs/guide/en/skills.png)
 
 </details>
 
----
+## Models, compute and data
 
-[Development and tests](DEVELOPMENT.md) · [All releases](https://github.com/IdeaHorizon/sciencemate/releases) · [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) · Third-party notices for bundled components are in preparation.
+- **Model choice.** Connect DeepSeek, Kimi, OpenAI, a compatible endpoint or a local model server. Use the model picker beside the message box to change the session model or set the project default.
+- **On your computer.** The desktop app bundles Python, Git, a shell and a TeX engine. The first PDF build needs internet access to download TeX packages and fonts. Open **Compute** to see available CPUs, memory, storage and GPUs.
+- **On a remote machine.** For long runs, connect a personal Linux server over SSH in **Settings → Compute & runtimes** and configure the model on that server. Choose the server and root folder when creating a project. Remote work can continue after you close the desktop app. Reconnect to check progress and retrieve results.
+- **What leaves the machine.** Saved API keys are encrypted on the selected machine. Even for a local project, requests to an external model can include prompts, file excerpts and tool output. Choose a model service appropriate for your data.
+
+This repository contains the Personal edition and the research agent source. Developers can also [run the agent from the command line](DEVELOPMENT.md#use-the-harness-on-its-own).
+
+[Installation, updates and troubleshooting](docs/guide/install.md) · [Development and tests](DEVELOPMENT.md) · [Report an issue](https://github.com/IdeaHorizon/sciencemate/issues/new) · [All releases](https://github.com/IdeaHorizon/sciencemate/releases) · [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+
+Third-party notices for bundled components are in preparation. Please remove credentials, logs and unpublished research from public issue reports.

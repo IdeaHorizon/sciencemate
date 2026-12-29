@@ -1,144 +1,128 @@
 # ScienceMate
 
-**Agent for Science · 个人版** &nbsp; · &nbsp; [English](README.md) &nbsp; · &nbsp; [更新日志](https://github.com/IdeaHorizon/sciencemate/releases/latest) &nbsp; · &nbsp; [从源码运行](DEVELOPMENT.md)
+**Agent for Science · 个人版**　[English](README.md) · [下载桌面版](https://github.com/IdeaHorizon/sciencemate/releases/latest) · [快速上手](#快速上手) · [操作演示](#操作演示) · [从源码运行](DEVELOPMENT.md)
 
-ScienceMate 是一款桌面端科研智能体，能查文献、跑实验、画图和写论文。你可以从一个问题、一份数据或一篇已有的稿件开始，随时打开原始文件核对结论，中途调整目标，或另开研究分支试一种新方法。
+**ScienceMate 是一款桌面科研 Agent。** 你可以给它一个还没想清楚的问题、一组实验数据、一个代码仓库或一篇写到一半的论文。它能查阅文献、设计对照、编写并运行代码、分析结果，最后交付可核对的图表、报告或论文源码。
 
-**[下载 macOS 版](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg)**（Apple Silicon） · **[下载 Windows 版](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe)**（x64） · [安装与校验](#安装与校验)
+你只需要和主 Agent 对话。它会先读已有材料，能直接解决的问题就直接处理，需要专业判断时再把任务分给不同的研究节点。你可以只让它查一个引用，也可以让它持续跟进一项研究，在证据有变化时重新判断下一步。
 
-## 用研究分支复核结论
+![ScienceMate 主界面。左侧对话展示模拟曲线、结论和原始文件，右侧执行过程展示分析、实验、审稿与写作节点的协作。](docs/guide/zh-CN/overview.png)
 
-从 8 线程加到 16 线程，耗时中位数缩短了 **2 秒**，为什么跑完 5 次反而多用了 **20 秒**？打开原始 CSV，另开分支换个指标，再切回原会话对照两次分析。
+*示例中，Agent 在核对模拟结果后回到分析环节，指出现有数据还不足以确定临界温度。对话与执行记录为预设示例。*
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/walkthrough/zh-CN/workspace.png">
-  <img src="docs/walkthrough/zh-CN/compare.webp" alt="在 ScienceMate 中对照曲线查看 runs.csv，创建独立研究分支比较平均耗时，再切回原会话核对中位数。">
-</picture>
+## 可以把哪些研究交给 Agent
 
-[**下载演示视频**](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/walkthrough/zh-CN/compare.mp4)（约 30 秒，MP4，含局部放大） · [高清截图](docs/walkthrough/zh-CN/workspace.png) · [示例 CSV](docs/walkthrough/runs.csv)
-
-*录制于个人版 v0.7.0 的实际界面。计时数据为模拟数据，文件和模型回复预先准备，视频省略了等待时间。*
-
-## 用同一份数据试一次
-
-1. **连接模型**。在首次设置或「设置 → 模型与密钥」里填写服务地址、模型名称，以及服务商要求的 API 密钥。
-2. **新建项目**。打开「项目 → 新建项目」，填写名称，选择「创建并打开」。默认在本机运行，创建后自动进入第一个会话。
-3. **附上数据**。下载 [`runs.csv`](https://raw.githubusercontent.com/IdeaHorizon/sciencemate/main/docs/walkthrough/runs.csv)，点击「添加文件」，把附件和下面的问题一起发出。
-
-> 根据 runs.csv 画出各线程数的耗时中位数。从 8 线程加到 16 线程，能省多少时间？保留全部 5 次测量。
-
-![输入框中的提问和本次发送的 runs.csv，下方可以选择审批模式和模型](docs/walkthrough/zh-CN/attach.png)
-
-4. **保留原分析，换个问法**。点击会话顶部的分支图标，打开「研究工作区 → 创建独立研究分支」。在新会话里继续问。
-
-> 改用平均耗时，保留 46 秒那次。8 和 16 线程，哪个跑完整批更快？
-
-| 线程数 | 5 次耗时（秒） | 中位数 | 平均值 | 总用时 |
-| ---: | --- | ---: | ---: | ---: |
-| 8 | 20、21、20、19、20 | 20 秒 | 20 秒 | **100 秒** |
-| 16 | 17、18、16、46、23 | **18 秒** | 24 秒 | 120 秒 |
-
-在侧栏点回原会话，就能对照两次分析。这组数据说明了统计指标为什么会影响选择。仅凭这 5 次记录，还无法解释第 4 次为什么变慢，也不能推断你的机器上哪种配置更快。
-
-## 在同一个项目里推进多项研究
-
-一个**项目**对应所选机器上的一个 Git 仓库。项目里可以有多项**研究**，各自保存计划、实验和稿件。**会话**是你与智能体沟通的地方，多个会话可以接着做同一项研究。
-
-| 想做什么 | 怎样操作 |
+| 研究任务与提问示例 | 可以拿到什么 |
 | --- | --- |
-| 换个会话，接着改原稿 | 打开「研究工作区」，选中已有研究，点「新开会话继续」。 |
-| 保留基线，试另一种方法 | 点「创建独立研究分支」，从选中研究的现有进度开始。 |
-| 从头研究另一个问题 | 在消息里写明「新建一项研究」，同时附上材料。需要复用其他研究的文件时，指明来源和文件名。 |
-| 核对结论的依据 | 点击回复中的文件，在右侧对照查看。「执行过程」显示具体步骤，「文件」和「成果」分别列出项目材料和交付物。 |
-| 中途改变目标 | 在对话里明确说出新的要求。交付时，系统会按调整后的目标核对实际文件。 |
+| **文献调研**<br>两篇论文对同一方法的评价相反，差别出在哪里？ | 原文出处、可比条件、相反证据，以及未能核实的部分。 |
+| **选题与研究设计**<br>有哪两种机制能解释这个异常？怎样用一次实验区分它们？ | 可检验的假设、对照组、预期结果和事先约定的判断标准。 |
+| **数据准备与观察研究**<br>把三个站点的观测记录合在一起，检查单位、缺测和冲突。 | 清洗后的数据、来源索引、排除记录和待核对的异常。 |
+| **实验与复现**<br>用仓库里的脚本复现基线，逐一关闭模块，保留失败的运行。 | 可复跑的代码、参数、原始结果、运行日志和偏差说明。 |
+| **理论推导**<br>哪一步用到了独立性假设？去掉它能否构造反例？ | 推导步骤、成立条件、反例或仍待证明的环节。 |
+| **分析与科学制图**<br>按批次重算效应大小，画出不确定性，标清每组样本量。 | 汇总表、可修改的图、绘图源码和结论的适用范围。 |
+| **独立审稿**<br>对照原始结果审读这版稿件，挑出最可能被质疑的主张。 | 具体质疑、证据位置、核查范围和建议补做的检验。 |
+| **论文写作与编辑**<br>按期刊模板重排论文，核对图表和正文里的数字。 | 修订稿、图表、参考文献，以及同一版本的 PDF 和 LaTeX 源码包。 |
 
-### 沿着这个问题继续研究
+## 快速上手
 
-- **查文献**。在「科研资讯」里关注学科、期刊和学者。让 ScienceMate 找出哪些论文报告了总耗时，哪些只报告最快的一次，并标出每个数字的出处。
-- **做实验**。提供自己的测试代码和时间预算，让 8 线程与 16 线程交替运行，保存原始日志，并在报告中同时列出支持和质疑加速效果的证据。
-- **写论文**。要求用一张图和一段结果描述，区分典型耗时和整批耗时。独立编辑可以对照同一版校样检查图表与正文。定稿时，可以一起取回同一版本的 PDF 和源码包。
+1. **安装桌面版。** 从[发布页](https://github.com/IdeaHorizon/sciencemate/releases/latest)下载 macOS 13+（Apple Silicon）的 `-arm64.dmg` 或 Windows 10 / 11（x64）的 `ScienceMate-Setup.exe`。首次打开前请查看[签名与校验说明](docs/guide/install.zh-CN.md)。
+2. **连接模型。** 首次设置时，或在「设置 → 模型与密钥」中，选择服务商并填写模型名和所需的 API 密钥。使用本地或自建服务时，再填入兼容 OpenAI 的接口地址（以 `/v1` 结尾）。
+3. **新建项目。** 点击「项目」旁的 ＋，输入名称，选择「创建并打开」。默认在本机工作，打开的第一个会话就能提问。
+4. **提出任务。** 直接说出研究问题，或用「添加文件」附上材料。写明希望拿到的成果、可用算力和哪些步骤需要你先确认。
 
-### 哪些决定需要你确认
+手头没有材料，可以先加上这份 [CSV 示例数据](https://raw.githubusercontent.com/IdeaHorizon/sciencemate/main/docs/guide/ising/magnetization.csv)，发送下面这段话。
 
-输入框旁的审批模式对**项目内所有会话**生效。
+> 这是 32 × 32 晶格的模拟结果。每个温度做了 4 次模拟。请按温度汇总 mean_abs_m，画出均值曲线，保留原始数据。曲线能说明什么？仅凭这组数据能确定临界温度吗？本轮不追加模拟。
 
-| 模式 | 工作方式 |
-| --- | --- |
-| **协作** | 常规工作自动推进，关键研究决策和新增授权由你确认。 |
-| **自主**（默认） | 常规决策由系统独立复核。遇到无法判断的选择或需要额外权限时再问你。 |
-| **无人值守** | 在已有权限内尝试其他方案，无法继续时说明原因，不等待人工确认。 |
-| **持续科研** | 交付阶段成果后继续检验和改进。不会新增授权，停止前会持续消耗模型和算力额度。 |
+## 操作演示
 
-### 项目和计算放在哪里
+下面三段可分别展开观看。界面录自当前源码，数据来自[本地模拟](docs/guide/ising/)。演示文件、模型回复和节点执行记录预先准备，视频省略了等待时间。实际研究中的步骤和结果取决于模型、材料与授权。
 
-- **本机**是默认选项。桌面应用自带 Python、Git、Shell 和 TeX 引擎。首次编译 PDF 需要联网下载 TeX 宏包和字体。
-- **个人 Linux 服务器**可以在桌面端关闭后继续执行任务。在「设置 → 算力与环境」中通过 SSH 连接服务器，配置服务器上的模型。新建项目时选择服务器和根文件夹，重新连接后可以查看进度和结果。
-- **模型服务单独选择**。保存的 API 密钥会在所选机器上加密存储。即使项目在本机运行，发送给外部模型的请求也可能包含提问、文件片段和工具输出。请根据研究数据的保密要求选择服务。
+### 1. 交代任务和权限
 
-本仓库提供个人版源码和安装包。团队共用的组织服务器、账号和邀请功能属于专业版。
-
-## 安装与校验
-
-| 平台 | [个人版 v0.7.0](https://github.com/IdeaHorizon/sciencemate/releases/tag/v0.7.0) | 签名情况 |
-| --- | --- | --- |
-| macOS 13 及以上，Apple Silicon | 打开 [DMG](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg)，将 ScienceMate 拖入「应用程序」。 | 使用临时签名，未经 Apple 公证。 |
-| Windows 10 / 11，x64 | 运行 [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe)，默认安装到当前用户目录。 | 安装器未附 Authenticode 发布者签名。 |
-
-首次打开时系统可能提示风险。请先用 [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/SHA256SUMS) 核对安装包。应用内更新会验证更新清单的签名。
+在输入框旁选择「协作」，让 Agent 在关键选择前询问你。附上测量文件，和问题一起发送。拿到回答后，可以点开文件核对每个数字。
 
 <details>
-<summary>从终端安装</summary>
+<summary>▶ 选择审批模式、添加 CSV、发送任务并查看图表（21 秒）</summary>
 
-可以先下载并查看脚本，再运行。两个脚本都会核对安装包与发布页提供的校验值。
+![从空白会话开始，选择协作模式，添加数据并提出研究问题，最后查看带有结论边界的图表。](docs/guide/zh-CN/start.webp)
 
-**macOS**（Apple Silicon）
-
-```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.sh -o install.sh
-less install.sh
-sh install.sh
-```
-
-**Windows**（PowerShell）
-
-```powershell
-Invoke-WebRequest https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.ps1 -OutFile install.ps1
-notepad .\install.ps1
-.\install.ps1
-```
-
-设置 `AFS_DRY_RUN=1` 可以先预览安装步骤。Windows 下设置 `AFS_SILENT=1` 可静默安装且不启动应用，`AFS_INSTALL_DIR` 可指定安装目录。
+[下载含局部放大的 MP4](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/guide/zh-CN/start.mp4)
 
 </details>
 
-## 更新与排查
+### 2. 看懂 Agent 为什么改变计划
 
-等当前任务结束后，打开「设置 → 关于与更新」检查更新。部分版本需要重新安装桌面应用。个人远程运行环境请等服务器任务空闲后单独更新。
-
-- **会话出错**时，从会话菜单选择「下载诊断摘要」，查看版本、标识和近期事件索引。若导出失败，请先点「一键下载诊断报告」再刷新。「下载诊断包（含对话）」可能包含研究内容、文件路径和工具结果。
-- **应用无法启动**时，解压 [离线诊断工具](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Offline.zip)，用浏览器打开 `ScienceMate-Diagnostics.html`。选择相关日志，在本机预览报告。
-- **[公开反馈问题](https://github.com/IdeaHorizon/sciencemate/issues/new)**时，请提供操作系统、版本、复现步骤和脱敏后的错误码。请勿公开密钥、日志、诊断包或未公开的研究材料。
+「执行过程」显示各节点接到了什么任务、调用了哪些工具、交回了什么结果。在「决策与调整」里，可以看到当时有哪些选项、最后选了哪一个。比如只测了一种晶格尺寸时，你可以让 Agent 补算其他尺寸，也可以要求它先交付已有结果并注明局限。
 
 <details>
-<summary>本机数据目录和自检命令</summary>
+<summary>▶ 从节点流程追到一次研究决策（16 秒）</summary>
 
-macOS 默认数据目录是 `~/.harness-framework/`，Windows 是 `%LOCALAPPDATA%\afs\`。目录下包含 `db.sqlite`、`logs/backend.log` 和默认项目存储目录。自选根文件夹或使用远程服务器的项目，请到相应位置查看。
+![打开执行过程，沿分析、实验、再分析的路径查看为何限制结论范围。](docs/guide/zh-CN/trace.webp)
 
-**macOS**
-
-```sh
-"/Applications/ScienceMate.app/Contents/Resources/python/bin/python3" -m app.launcher doctor
-```
-
-**Windows**（默认安装位置）
-
-```powershell
-Set-Location "$env:LOCALAPPDATA\Programs\ScienceMate"
-& ".\Resources\python\python.exe" -B -m app.launcher doctor
-```
+[下载含局部放大的 MP4](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/guide/zh-CN/trace.mp4)
 
 </details>
 
----
+### 3. 从审稿意见核对到修订稿
 
-[开发与测试](DEVELOPMENT.md) · [全部版本](https://github.com/IdeaHorizon/sciencemate/releases) · [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) · 随包第三方组件声明正在整理中。
+审稿节点独立检查指定版本，指出证据上的问题。需要改稿时，写作和学术编辑节点可以据此修订。点击对话中的文件，在右侧切换原稿和修订稿，逐项确认保留了哪些结果、删掉了哪些断言。
+
+![对话列出待核对的主张、数据和图注，右侧预览修订后的研究简报。](docs/guide/zh-CN/manuscript.png)
+
+<details>
+<summary>▶ 对照初稿、审稿意见和修订后的简报（15 秒）</summary>
+
+![从审读意见打开初稿，再切换到修改后的简报核对图表和结论。](docs/guide/zh-CN/review.webp)
+
+[下载含局部放大的 MP4](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/guide/zh-CN/review.mp4)
+
+</details>
+
+## 你决定 Agent 可以走多远
+
+审批模式对**项目内所有会话**生效。运行时可以问“进度如何？”，也可以说“跑完再画一张残差图”把任务排到下一轮。你随时可以补充要求、调整目标或停止任务。在「设置 → 用量统计」里查看 token 消耗和已知费用。
+
+| 模式 | 哪些事需要你参与 |
+| --- | --- |
+| **协作** | 你确认关键研究决策和新增授权，常规工作自动推进。 |
+| **自主**（默认） | 系统独立复核常规决策，判断不清或需要额外权限时再问你。 |
+| **无人值守** | Agent 在已有权限内尝试其他方案。无法继续时说明原因，不等待人工确认。 |
+| **持续科研** | 方向受阻时重新调研，交付阶段成果后继续检验和改进。不会新增授权，停止前会持续消耗模型和算力额度。 |
+
+## 让研究跨会话延续
+
+- **项目与版本。** 每个项目对应所选机器上的一个 Git 仓库，可以容纳多项研究。用「文件」查看材料，「改动」检查修改，「成果」取回交付物。要测试另一种方法，打开会话顶部的「研究工作区」，创建独立研究分支，保留原方案供比较。
+- **进展与记忆。** 在「进展」查看任务，在「记忆」回看项目积累的信息。开启「设置 → 知识库」里的后台整理后，Agent 可以索引选定证据并标出分歧。选中已有研究，点「新开会话继续」就能接着做。
+- **个人与项目指令。** 在「设置 → 个人指令」里设定回答语言、引用格式和证据标准，新会话会沿用这些偏好。只适用于某个项目的规则写在「项目设置」里。
+
+<details>
+<summary>查看个人指令示例，要求保留失败的对照组和复现命令</summary>
+
+![个人指令页面包含语言、引用风格、证据标准和长期指令。](docs/guide/zh-CN/personal.png)
+
+</details>
+
+### 把常用研究方法交给指定节点
+
+例如，每次读论文都要比较基线、指标、样本来源和相反证据，可以把这套方法保存成一个技能。打开示例 [SKILL.md](docs/guide/zh-CN/evidence-table/SKILL.md)，点击下载原始文件，再到「项目设置 → 项目技能」中点击「导入 Skill」。导入后，勾选「文献调研」和「分析」并保存。下次这两个节点运行时即可使用。
+
+<details>
+<summary>查看如何把跨论文证据对照表分配给两个节点</summary>
+
+![项目技能中已启用 evidence-table，分配给分析和文献调研节点。](docs/guide/zh-CN/skills.png)
+
+</details>
+
+## 模型、算力与数据
+
+- **模型选择。** 可以连接 DeepSeek、Kimi、OpenAI 和兼容接口，也可以使用本机模型服务。在输入框旁切换会话模型，或将它设为项目默认模型。
+- **本机运行。** 桌面版自带 Python、Git、Shell 和 TeX 引擎。首次编译 PDF 需要联网下载 TeX 宏包和字体。打开「算力」可查看可用的 CPU、内存、存储和 GPU。
+- **远程计算。** 需要长时间运行时，可以在「设置 → 算力与环境」里通过 SSH 连接个人 Linux 服务器，并配置服务器使用的模型。新建项目时选中服务器和根文件夹。关闭桌面应用后，远程任务仍可继续，重新连接即可查看进度和结果。
+- **数据去向。** 保存的 API 密钥在所选机器上加密存储。即使项目在本机，发给外部模型的请求仍可能包含提问、文件片段和工具输出。请按研究数据的保密要求选择模型服务。
+
+本仓库提供个人版桌面应用和科研 Agent 源码。开发者也可以[单独运行命令行 Agent](DEVELOPMENT.md#use-the-harness-on-its-own)。
+
+[安装、更新与排查](docs/guide/install.zh-CN.md) · [开发与测试](DEVELOPMENT.md) · [反馈问题](https://github.com/IdeaHorizon/sciencemate/issues/new) · [全部版本](https://github.com/IdeaHorizon/sciencemate/releases) · [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+
+随包第三方组件声明正在整理中。公开反馈时请先移除密钥、日志和未公开的研究材料。
