@@ -1,65 +1,97 @@
-# ScienceMate (Agent for Science) — Research Platform
+# ScienceMate
 
-English | [简体中文](README.zh-CN.md)
+**Agent for Science · Personal edition** &nbsp; · &nbsp; [简体中文](README.zh-CN.md) &nbsp; · &nbsp; [Release notes](https://github.com/IdeaHorizon/sciencemate/releases/latest) &nbsp; · &nbsp; [Run from source](DEVELOPMENT.md)
 
-Install it, open it, and say what you want to research — it writes the code, runs the computation, reads the results, and writes the paper.
+ScienceMate is a desktop research agent that searches the literature, runs experiments and drafts manuscripts. Start with a question, a dataset or an existing paper. Inspect the files behind an answer, redirect work in progress or test a different method in a separate branch.
 
-Data and computation stay **on your own machine or a personal Linux server you choose**: every project is a git repository on its selected machine, and model keys are stored encrypted there. Python, git, LaTeX (tectonic), and a bash shell for running experiments ship with the app — **nothing to set up first**.
+**[Download for macOS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg)** (Apple Silicon) &nbsp; · &nbsp; **[Download for Windows](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe)** (x64) &nbsp; · &nbsp; [Installation and checksums](#installation)
 
-- Current version: [v0.7.0](../../releases/tag/v0.7.0) · [Download for macOS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg) · [Download for Windows](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe) · changelog in [Releases](../../releases)
-- This repository holds the **source code** of the Personal edition and its **releases** (installers and updates). The installers are built from this tree; see [DEVELOPMENT.md](DEVELOPMENT.md) to run it from source.
-- This is the **Personal edition**: projects run on this computer by default, with optional personal Linux servers over SSH. The Professional edition adds a shared organization server for teams and is not distributed here.
+## Check a result in a research branch
 
-## A look at the interface
+Switching from 8 to 16 threads cuts the median runtime by **2 seconds**. Why does the full batch take **20 seconds longer**? Open the raw CSV, try a different metric in a new branch and compare both answers.
 
-Open a research session inside a project and say what you need in the input box — model, collaboration mode, and files are all attached right next to it:
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/walkthrough/en/workspace.png">
+  <img src="docs/walkthrough/en/compare.webp" alt="In ScienceMate, open runs.csv beside the chart, create an independent research branch, compare mean runtimes and return to the original median analysis.">
+</picture>
 
-![ScienceMate research session: say what you want to research in the input box](docs/screenshot.png)
+[**Download the walkthrough**](https://github.com/IdeaHorizon/sciencemate/raw/refs/heads/main/docs/walkthrough/en/compare.mp4) (30 s MP4 with close-ups) · [Full-resolution screenshot](docs/walkthrough/en/workspace.png) · [Sample CSV](docs/walkthrough/runs.csv)
 
----
+*Recorded in the v0.7.0 Personal interface with synthetic timings, prepared files and scripted model replies. The video skips waiting time.*
 
-## What it does
+## Try it with the same data
 
-- **Personal remote runtimes** — select a Linux server and its root folder when creating a project; remote workers continue after Desktop closes. Configure SSH and server-side models in Settings → Runtime environments.
+1. **Connect a model** during setup or in **Settings → Models & keys**. Enter the endpoint, model name and an API key if your provider requires one.
+2. Choose **Projects → New project**, give it a name and select **Create and open**. ScienceMate opens the first session on this computer by default.
+3. Download [`runs.csv`](https://raw.githubusercontent.com/IdeaHorizon/sciencemate/main/docs/walkthrough/runs.csv), choose **Add a file** and send the request below with the attachment.
 
-- **One sentence in, a study out** — code, computation, results, and a written paper, on your computer or chosen personal server
-- **Projects are git repositories** — one repository per project on its selected machine; git is the record of what changed and when
-- **Research intelligence built in** — follow fields, journals, and scholars; the feed uses them to pick what is worth your time; literature search in English and Chinese
-- **Figures** — charts are laid out to a print type area, and the type area decides the canvas; data plots follow a design contract
-- **Experiment nodes** — experiment orchestration with run contracts and output postconditions
+> Plot the median runtime for each thread count in runs.csv. How much time do we save by going from 8 to 16 threads? Keep all five trials.
 
-## Install
+![The CSV attached to the request, with the approval mode and model beside the composer](docs/walkthrough/en/attach.png)
 
-### Download the installer
+4. Open **Research workspace** (the branch icon in the session header) → **Create independent research branch**. In the new session, ask a different question about the same measurements.
 
-| Platform | Download | Size |
-|---|---|---|
-| macOS (Apple Silicon) | [ScienceMate-0.7.0-arm64.dmg](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg) | See release assets |
-| Windows 10 / 11 (64-bit) | [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe) | See release assets |
+> Use the mean and keep the 46 s run. Which finishes the batch sooner, 8 or 16 threads?
 
-Checksums: [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/SHA256SUMS) · all files: [Releases](../../releases/latest)
+| Threads | Five runtimes (s) | Median | Mean | Batch total |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | 20, 21, 20, 19, 20 | 20 s | 20 s | **100 s** |
+| 16 | 17, 18, 16, 46, 23 | **18 s** | 24 s | 120 s |
 
-- **macOS**: open the dmg and drag ScienceMate into Applications. The first launch is blocked once because the app is not yet signed: **System Settings → Privacy & Security → scroll down → "Open Anyway"**, then confirm. One time per machine.
-- **Windows**: run `ScienceMate-Setup.exe`. If SmartScreen shows "Windows protected your PC", click **More info → Run anyway**. One time per machine.
+Select the original session in the sidebar to check the first answer. The sample shows why the choice of metric matters. It does not explain the slow trial or predict performance on your hardware.
 
-### Or install with one command
+## Keep working on a study
 
-#### macOS (Apple Silicon)
+A **project** is a Git repository on the machine you choose. It can hold several **studies**, each with its own plans, experiments and manuscripts. A **session** is a conversation about the work. Several sessions can continue the same study.
 
-One command:
+| What you want to do | Where to start |
+| --- | --- |
+| Pick up a draft in a fresh conversation | Open **Research workspace**, select the study and choose **Continue in a new session**. |
+| Test another method while keeping the baseline | Choose **Create independent research branch**. The new branch starts from the selected study. |
+| Start a separate question | Say “Start a new study” and attach its inputs in the same message. Name any material you want to reuse from another study. |
+| Check a claim | Open a linked file beside the conversation. Use **Run details** to inspect the steps, **Files** for project materials and **Outputs** for deliverables. |
+| Change the goal | State the new goal in chat. Delivery checks compare the files with the revised request. |
 
-```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.sh | sh
-```
+### Take the question further
 
-The app opens itself when the install finishes. **No "unidentified developer" prompt** — Gatekeeper only inspects files carrying the quarantine mark, and that mark is added by browsers when saving files. `curl` doesn't add it.
+- **Literature.** Follow fields, journals and authors in **Feed**. Ask which papers report total runtime and which only report the fastest trial. Request the source for each number.
+- **Experiments.** Give ScienceMate your benchmark code and a time budget. Ask it to alternate 8- and 16-thread runs, save the raw logs and report evidence both for and against the apparent speedup.
+- **Manuscript.** Ask for a figure and a Results paragraph that distinguish typical runtime from batch time. An independent editor can check figures against the text on the same proof. Request the PDF and matching source archive together.
+
+### Choose how often to be consulted
+
+The approval mode beside the message box applies to **all sessions in the project**.
+
+| Mode | What happens |
+| --- | --- |
+| **Assisted** | You confirm key research decisions and new permissions. Routine work continues. |
+| **Autonomous** (default) | Routine decisions get an independent check. ScienceMate asks about ambiguous choices or extra permissions. |
+| **Unattended** | ScienceMate tries alternatives within existing permissions and reports what blocked it if it cannot continue. |
+| **Continuous research** | ScienceMate keeps testing and improving results after delivery. It continues to use model and compute quotas until stopped, without granting extra permissions. |
+
+### Choose where work runs
+
+- **This computer** is the default. The desktop app bundles Python, Git, a shell and the TeX engine. The first PDF build needs internet access for TeX packages and fonts.
+- **Your Linux server** can keep working after you close Desktop. In **Settings → Compute & runtimes**, connect over SSH and configure the server's model. Choose that server and a root folder when creating a project. Reconnect to check progress and retrieve results.
+- **Model access** is a separate choice. Saved API keys are encrypted on the selected machine. Requests to a hosted model can include prompts, file excerpts and tool output even when the project runs locally. Choose an endpoint suitable for your research data.
+
+This repository contains the Personal edition. Shared organization servers, accounts and invitations belong to the Professional edition.
+
+## Installation
+
+| Platform | [v0.7.0 Personal](https://github.com/IdeaHorizon/sciencemate/releases/tag/v0.7.0) | Publisher information |
+| --- | --- | --- |
+| macOS 13+, Apple Silicon | Open the [DMG](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-0.7.0-arm64.dmg) and drag ScienceMate to Applications. | Ad hoc signed, without Apple notarization. |
+| Windows 10 or 11, x64 | Run [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Setup.exe). The default installation is per user. | No Authenticode publisher signature. |
+
+Your OS may warn on first launch. Check the installer against [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/SHA256SUMS) before opening it. The app verifies updates using a signed manifest.
 
 <details>
-<summary>See what the script does first, or install manually</summary>
+<summary>Install from a terminal</summary>
 
-The script does five things: download the dmg → verify against `SHA256SUMS` → mount → copy into Applications → open. It stops on any failure.
+Download and review the script before running it. Both scripts check the installer against the release checksums.
 
-Read before you run:
+**macOS** (Apple Silicon)
 
 ```sh
 curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.sh -o install.sh
@@ -67,158 +99,46 @@ less install.sh
 sh install.sh
 ```
 
-Just show what it would do, touch nothing: `AFS_DRY_RUN=1 sh install.sh`
+**Windows** (PowerShell)
 
-You can also download the `.dmg` from [Releases](../../releases) and drag it into Applications. If you download through a browser, the system blocks the first launch (the app has no signing certificate yet): **System Settings → Privacy & Security → scroll down → "Open Anyway" → confirm once more**. One time per machine.
+```powershell
+Invoke-WebRequest https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.ps1 -OutFile install.ps1
+notepad .\install.ps1
+.\install.ps1
+```
+
+For a dry run, set `AFS_DRY_RUN=1`. On Windows, `AFS_SILENT=1` installs without launching the app. Use `AFS_INSTALL_DIR` to choose an installation directory.
 
 </details>
 
-#### Windows (10 / 11, 64-bit)
+## Updates and troubleshooting
 
-One command (PowerShell):
+Check **Settings → About & updates** when active tasks have finished. Some updates require a new installer. Update personal remote runtimes separately when their jobs are idle.
 
-```powershell
-irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.ps1 | iex
-```
-
-The app opens itself when the install finishes. **No "Windows protected your PC" prompt** — SmartScreen only blocks files carrying the mark-of-the-web, and that mark is added by browsers when saving files. `irm` doesn't add it.
-
-Double-clicking the installer gives you a wizard with three questions: where to install (default shown on screen, editable, with a "Browse…" button), a desktop shortcut, and a Start-menu entry. The Start menu gets an uninstall shortcut, so does "Apps & features", and your data is kept by default. **Paths with Chinese characters work, and no administrator rights are needed** (everything installs into your own user profile).
+- **A session failed** — open its menu and choose **Diagnostics summary** for version, IDs and event headers. If the export fails, select **Download quick diagnostics** before refreshing. **Diagnostics with chat** can include research content, paths and tool results.
+- **The app won't start** — unzip the [offline diagnostics tool](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Offline.zip) and open `ScienceMate-Diagnostics.html` in a browser. Select the relevant logs and review the report locally.
+- **[Report an issue](https://github.com/IdeaHorizon/sciencemate/issues/new)** with your OS, version, reproduction steps and redacted error codes. Keep credentials, logs, diagnostic archives and private research out of public issues.
 
 <details>
-<summary>See what the script does first, or install unattended</summary>
+<summary>Local data and self-check commands</summary>
 
-The script does four things: download `Setup.exe` → verify against `SHA256SUMS` → remove the mark-of-the-web → run the installer. It stops on any failure.
-
-Read before you run:
-
-```powershell
-irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/install.ps1 -OutFile install.ps1
-notepad install.ps1
-.\install.ps1
-```
-
-Environment variables (`irm | iex` cannot take parameters, so configuration goes through env vars):
-
-```powershell
-$env:AFS_SILENT=1        # unattended: no wizard, no launch after install; shortcuts still created
-$env:AFS_NO_LAUNCH=1     # install without launching
-$env:AFS_DRY_RUN=1       # print what it would do, do nothing
-$env:AFS_INSTALL_DIR="D:\Tools\ScienceMate"   # where to install
-.\install.ps1
-```
-
-</details>
-
-> The app is a self-contained window — double-click the icon and go. The backend starts and stops with the app; closing the window is the exit.
-
-## Quick start
-
-On first launch it asks three things. Every step can be skipped, and anything you skip is waiting for you in Settings:
-
-1. **Which model** — pick a provider, address, and API key. The key is stored encrypted on this machine and never sent anywhere else.
-2. **Which fields you follow** — a few research directions; the feed uses them to choose what is worth your time today.
-3. **What to open first** — the page the app lands on each time you open it.
-
-![First-run wizard: which model](docs/onboarding-model.png)
-
-Then walk through a real task. Say you have experiment data you want to understand:
-
-**① Create a project**, give it a name, and drop your data file (say `runs.csv`) into it — a git repository is created on the selected machine.
-
-![New project: just give it a name](docs/new-project.png)
-
-**② Say what you want in the input box**, for example:
-
-> `runs.csv` holds measurements for three treatment groups, 12 samples each. Check normality, choose an appropriate test for mean differences, produce a print-ready comparison figure with significance markers, and write the conclusion in the voice of a Results section — two or three sentences.
-
-**③ It takes over**: writes the code, runs the computation, reads the results, and hands you the figure and the analysis — every step committed to the project's git repository, always reviewable with `git log`.
-
-**④ Keep talking if it's not right**: different colors, different size, a different test, one more control group — iterate inside the same project.
-
-That's the whole pitch: **say what you want to research, and it does the rest.**
-
-Science Boost is off by default and applies to the current conversation. Use chat to refine the goal, stop the current request, or resume work. Switching modes preserves research history and approvals. Submitted compute jobs continue to run.
-
-## Updates
-
-The app checks for new versions by itself; when one exists you'll see a line in the UI — "new version · update now". Click it and the app downloads, verifies the signature, and restarts. **Updates only replace the program; your project data is never touched.**
-
-An in-app update replaces the platform code and the interface. Some releases also change parts it cannot replace — the bundled Python, the TeX engine, or the window itself. When that happens the app says so and points you to the installer; installing over the old copy keeps your projects and settings.
-
-Settings → About shows the current version and update source, and can check for updates manually.
-
-## Working with a team
-
-This edition runs on your machine only. Shared organization servers, accounts, and invitations are part of the Professional edition.
-
-## Where your things live
+The default data root is `~/.harness-framework/` on macOS and `%LOCALAPPDATA%\afs\` on Windows. It contains `db.sqlite`, `logs/backend.log` and the default project storage. Check your chosen project folder or remote server if you changed the location.
 
 **macOS**
 
-```
-~/.harness-framework/
-  db.sqlite            settings and index (readable by you only)
-  project-worktrees/   one git repository per project
-  logs/backend.log     look here when something breaks
+```sh
+"/Applications/ScienceMate.app/Contents/Resources/python/bin/python3" -m app.launcher doctor
 ```
 
-**Windows**
+**Windows** (default installation)
 
+```powershell
+Set-Location "$env:LOCALAPPDATA\Programs\ScienceMate"
+& ".\Resources\python\python.exe" -B -m app.launcher doctor
 ```
-%LOCALAPPDATA%\afs\                    data (same three items)
-%LOCALAPPDATA%\Programs\ScienceMate\   the app itself
-```
 
-Uninstall = drag the app from Applications to the Trash on macOS; on Windows use the Start-menu uninstall entry, or delete the `%LOCALAPPDATA%\Programs\ScienceMate` folder. Data stays in the data directory on both platforms — deleting it is up to you.
-
-## System requirements
-
-|  | macOS | Windows |
-|---|---|---|
-| Version | 13 or newer, Apple Silicon (M series) | 10 / 11, 64-bit |
-| Disk | about 1.5 GB | about 1 GB (915 MB installed) |
-| Privileges | standard user | standard user, **no administrator** |
-
-Both platforms need a working model API key.
-
-## Security & signatures
-
-The Windows Personal installer has no Authenticode publisher signature. The update manifest is signed with Ed25519, and each release includes SHA-256 checksums.
-
-- The install scripts verify every download against the release's `SHA256SUMS`; a mismatch aborts the install.
-- Update payloads carry an ed25519 signature (`manifest.json.sig`); anything that doesn't verify is rejected.
-- Installers are **not code-signed**: installers downloaded through a browser get stopped once by SmartScreen / Gatekeeper (see the install section above for the one-time unblock); installs via the scripts raise no prompt.
-
-## Troubleshooting
-
-- In the session menu, choose **Diagnostics summary** for version, identifiers and recent event headers without chat text or raw logs. If the export fails, select **Download quick diagnostics** before refreshing the window.
-- If the app cannot start, download the [offline diagnostics tool](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.7.0/ScienceMate-Offline.zip), unzip it and open ScienceMate-Diagnostics.html in a browser. Choose any relevant startup records and logs, then review and save the report locally. The tool does not upload files.
-- **Diagnostics with chat** may include research content, tool results and file paths. Review the archive before sharing it privately.
-
-### Local checks
-
-1. Read the last few dozen lines of the log:
-   - macOS: `~/.harness-framework/logs/backend.log`
-   - Windows: `%LOCALAPPDATA%\afs\logs\backend.log`
-2. Run the self-check:
-
-   macOS
-
-   ```sh
-   "/Applications/ScienceMate.app/Contents/Resources/python/bin/python3" -m app.launcher doctor
-   ```
-
-   Windows
-
-   ```powershell
-   cd $env:LOCALAPPDATA\Programs\ScienceMate
-   & ".\Resources\python\python.exe" -B -m app.launcher doctor
-   ```
-
-   It prints where the data root, UI, harness, git, model shell, PDF engine, and sandbox live — whichever line says `not found` is your culprit.
-3. When filing a [public issue](../../issues/new), share only the version, steps and redacted error codes. Keep diagnostic reports, raw logs and credentials private.
+</details>
 
 ---
 
-*Licensed under the [Apache License 2.0](LICENSE). Third-party notices for the bundled components (Python, git, tectonic, biber, Node dependencies) are being finalised.*
+[Development and tests](DEVELOPMENT.md) · [All releases](https://github.com/IdeaHorizon/sciencemate/releases) · [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) · Third-party notices for bundled components are in preparation.
