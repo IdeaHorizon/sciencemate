@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, ValidationError
@@ -19,6 +20,7 @@ from app.models.execution import Run, SessionProjection
 from app.models.model_backend import ModelBackendConfig, UserModelBackendPreference
 from app.models.user import User, UserRole
 from app.schemas.research_settings import ResearchSettingsOut, ResearchSettingsWrite
+from app.services import research_recovery
 from app.schemas.settings import (
     SettingsModel,
     InterfaceSettings,
@@ -457,6 +459,32 @@ async def _effective_id(
     return selected.id if selected else None
 
 
+class ResearchFallback(BaseModel):
+    backend_id: UUID | None
+
+
+@router.put("/model-roles/research-fallback")
+async def set_research_fallback(
+    data: ResearchFallback,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict:
+    preferences = dict(user.preferences or {})
+    preferences.pop("researchFallback", None)
+    if data.backend_id:
+        backend = await research_recovery.eligible(db, user, str(data.backend_id))
+        if not backend:
+            raise HTTPException(409, detail=say({
+                "zh": "请选择可用于推理的有效连接。",
+                "en": "Choose a ready reasoning connection.",
+            }, language_for(user)))
+        preferences["researchFallback"] = {
+            "id": backend.id, "identity": research_recovery.identity(backend),
+        }
+    user.preferences = preferences
+    await db.commit()
+    return {"backend_id": data.backend_id}
+
+
 @router.get("/model-roles")
 async def get_model_roles(
     user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
@@ -477,6 +505,8 @@ async def get_model_roles(
         raise HTTPException(status_code=503, detail=exc.said_in(lang)) from exc
     # 组织提供的模型也是候选 —— 先对一次表（桌面上才有这回事）。
     await bring_in_what_others_provide(db, user)
+    standby = await research_recovery.standby(db, user)
+    configured = (user.preferences or {}).get("researchFallback")
     out = []
     for item in specs:
         selected = await select_effective_backend(db, user, role=item.id)
@@ -484,6 +514,9 @@ async def get_model_roles(
             {
                 **item.to_public_dict(language_for(user)),
                 "bound_backend_id": selected.id if selected else None,
+                **({"fallback_backend_id": standby.id if standby else None,
+                    "fallback_unavailable": bool(configured and not standby)}
+                   if item.id == REASONING_ROLE else {}),
                 "bound_display_name": selected.display_name if selected else None,
                 "bound_model": selected.model if selected else None,
                 # 缺角色的**后果**在 absence_note / absence_impact 里（前者给

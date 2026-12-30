@@ -23,7 +23,7 @@ import logging
 import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -56,6 +56,7 @@ from .pause import (
 )
 from .state import State
 from .tool_call_recovery import parse_tool_arguments
+from .turn_timing import TurnTiming
 
 log = logging.getLogger("agent_loop")
 
@@ -754,7 +755,11 @@ async def run_loop(
         raise ValueError("Work-yield recovery and result flag must have explicit boolean/string types")
 
     from core import supervision
-    with _cancel.bind_run(state), supervision.scope(state, messages, llm):
+    with (
+        _cancel.bind_run(state),
+        supervision.scope(state, messages, llm),
+        _summarizer.token_count_scope(),
+    ):
         try:
             from core.completion_driver import drive
 
@@ -764,8 +769,12 @@ async def run_loop(
                     return result
                 recovered = (_acknowledged_work_yield(state, messages, yield_after_tools,
                     start_turn=start_turn, result_flag=yield_result_flag) if recover_tool_yield else None)
-                return recovered if recovered is not None else await _run_loop_body(harness, state, messages, llm,
-                    start_turn=start_turn, yield_after_tools=yield_after_tools, yield_result_flag=yield_result_flag)
+                if recovered is not None:
+                    return recovered
+                with TurnTiming(state) as timing:
+                    return await _run_loop_body(harness, state, messages, llm, timing=timing,
+                        start_turn=start_turn, yield_after_tools=yield_after_tools,
+                        yield_result_flag=yield_result_flag)
 
             result = await drive(harness, state, messages, llm, candidate_loop)
             # A stop may arrive during the last generation/tool/hook, after
@@ -777,6 +786,10 @@ async def run_loop(
             if not _cancel.signal_for(state):
                 raise
             result = interrupted_result(state, messages, where=getattr(exc, "where", "loop.await"))
+        finally:
+            if getattr(state, "_scoped_reader", None):
+                from core.scoped_review import release
+                release(state)
         # 终局盖章（#735）：每一次 run_loop 返回（含 pause 挂起）在此留一条
         # 统一记录 —— 取证从此问一个事件，不用按九个终止路径各翻各的。
         from core.completion import configured
@@ -804,7 +817,7 @@ async def _run_loop_body(
     state: State,
     messages: list[LLMMessage],
     llm: LLMClient,
-    *, start_turn: int | None = None, yield_after_tools: tuple[str, ...] = (),
+    *, timing: TurnTiming, start_turn: int | None = None, yield_after_tools: tuple[str, ...] = (),
     yield_result_flag: str | dict[str, str] = "",
 ) -> LoopResult:
     """为单个节点跑一次 LLM 调用工具的循环。
@@ -965,6 +978,7 @@ async def _run_loop_body(
         # 咽喉拦截（#284）发生在**轮中**（工具派发/模型请求那一刻），它拿不到
         # 这里的 turn 变量 —— 记一份，好让 cancel_meta 照旧带上 cancelled_at_turn
         # （run_node 的现场打印在读它）。
+        timing.begin(turn)
         state.hook_state["_current_turn"] = turn
         # 上限也要记：`_current_turn` 早就在了，但没有上限，
         # "还剩几轮"这个问题在框架里就无处可答（见 core/turn_budget.py）。
@@ -1005,7 +1019,9 @@ async def _run_loop_body(
         if closing(state):
             raise ResearchTimeExpired()
         from core.workspace_runtime import refresh_context
+        timing.switch("workspace")
         refresh_context(state, messages)
+        timing.switch("other")
 
         # A child can finish while the user is still talking to the scheduler.
         # Take the completed dialogue/tool results before the next model call.
@@ -1017,6 +1033,10 @@ async def _run_loop_body(
                                                    or state.hook_state.get("_review_returns")):
             from core.result_review import present
             present(state, messages)
+
+        if state.hook_state.get("_scoped_evidence_reviews"):
+            from core.scoped_review import advance
+            advance(state, llm, messages)
 
         # A restart must reattach the selected physical job before another
         # model turn. Submission and ordinary status queries remain nonblocking.
@@ -1220,6 +1240,7 @@ async def _run_loop_body(
             tool_catalog.measure(state, request_tools)
             measured_tools = request_tools
 
+        timing.switch("context")
         # Evict older tool views. Their receipts remain available by range.
         from .tool_result_view import page_byte_limit, project_tool_results
         if (_wv := _ctx_view.get(state)) is not None:
@@ -1236,7 +1257,7 @@ async def _run_loop_body(
                     budget_bytes=_ws_budget, **_wv.stats(),
                 )
 
-        from .context_lifecycle import prepare_request_client, refocus_history
+        from .context_lifecycle import prepare_request_client, project_long_request, refocus_history
         if state.hook_state.pop("_refocus_after_stall", False):
             refocus_history(harness, state, messages, turn=turn, reason="stalled_revision",
                             output_tokens=_output_budget)
@@ -1260,7 +1281,8 @@ async def _run_loop_body(
         tool_view = project_tool_results(harness, state, messages, output_tokens=_send_output_budget)
         _eff, _window, _over, _cap_known = _summarizer.presend_overflow(
             harness, state, tool_view, output_tokens=_send_output_budget)
-        if _over > 0:
+        _gate_reproject = _over > 0
+        if _gate_reproject:
             if (_wv := _ctx_view.get(state)) is not None:
                 _budget2 = _summarizer.derived_tool_budget_bytes(
                     harness, state, tool_view, output_tokens=_send_output_budget)
@@ -1307,16 +1329,23 @@ async def _run_loop_body(
         # Keep full canonical state through compaction and the last LRU pass.
         # Only now may an owner remove a proven duplicate from its own slot in
         # a disposable request view. The checkpoint/rollback view stays full.
-        tool_view = project_tool_results(harness, state, messages, output_tokens=_send_output_budget)
+        # The gate has already rendered this exact view unless it had to
+        # evict receipts or change the output allowance.
+        if _gate_reproject:
+            tool_view = project_tool_results(
+                harness, state, messages, output_tokens=_send_output_budget)
         request_ctx = replace(ctx, messages=tool_view)
         _request_messages = loop_hooks.place_background_snapshots(
             hooks, loop_hooks.project_final_request(hooks, request_ctx))
+        _request_messages = project_long_request(
+            harness, state, _request_messages, output_tokens=_send_output_budget)
+        _req_bytes, _req_digest = digest_messages(_request_messages)
         if _request_messages is not messages:
             try:
                 state.append_transcript(
                     "final_request_projection", turn=turn, request_only=True,
                     canonical_digest=digest_messages(messages)[1],
-                    request_digest=digest_messages(_request_messages)[1],
+                    request_digest=_req_digest,
                     splices=[{"start": i, "delete": 1, "messages": [msg_to_jsonable(after)]}
                              for i, (before, after) in reversed(list(enumerate(zip(messages, _request_messages))))
                              if before != after],
@@ -1326,12 +1355,13 @@ async def _run_loop_body(
                 if tool_view is not messages:
                     raise
                 _request_messages = messages
+                _req_bytes, _req_digest = digest_messages(messages)
         from .context_lifecycle import RequestContext
         _request_context = RequestContext.measure(harness, state, _request_messages,
                                                   output_tokens=_send_output_budget)
         _local_prompt_est = _request_context.message_tokens
+        timing.switch("other")
         # ── (2) LLM 调用 ────────────────────────────────────────────
-        _req_bytes, _req_digest = digest_messages(_request_messages)
         state.append_transcript(
             "llm_request", turn=turn, n_messages=len(_request_messages),
             request_bytes=_req_bytes, request_digest=_req_digest,
@@ -1349,6 +1379,7 @@ async def _run_loop_body(
                 request_llm = copy.copy(request_llm)
                 request_llm.stream_display = preview.append
         try:
+            timing.switch("model")
             response = await request_llm.chat(
                 _request_messages,
                 tools=request_tools or None,
@@ -1358,6 +1389,7 @@ async def _run_loop_body(
                 timeout=harness.llm_timeout_s,        # v1.4: owner_config 可 override（None = 用 LLMClient default）
                 max_retries=harness.llm_max_retries,  # v2.x: owner_config 可 override transient 错重试次数
             )
+            timing.switch("other")
         except (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError) as exc:
             # Bind to this generation boundary. A disconnect inside a tool may
             # have an unknown side effect and carries no such observation.
@@ -1365,6 +1397,7 @@ async def _run_loop_body(
                                              "request_digest": _req_digest}
             raise
         except LLMHTTPError as _http_exc:
+            timing.switch("other")
             # context 超限 400 是**框架自己的估算错了**的权威证据，不是节点故障。
             # 服务端在报错正文里给了真实数字（窗口、实收 input tokens）——
             # 喂给校准（观测比只升不降），回滚本轮，下一轮的触发/预算/发送闸
@@ -2016,8 +2049,15 @@ async def _run_loop_body(
         binding_for_tools = getattr(type(request_llm), "tool_request_binding", None)
         tool_request = ToolRequest(binding_for_tools(request_llm) if binding_for_tools else None)
         # On a recovery request do not pre-execute a disallowed polling call.
+        timing.switch("tools")
         _pre_executed = {} if intervention else await _pre_execute_safe_prefix(
             state, harness, batch_calls, turn=turn, tool_request=tool_request)
+        timing.switch("other")
+        # A completed parallel prefix is one read-only operation. Publish all
+        # its receipts and lookup entries together before any serial dispatch.
+        batch_succeeded = all(
+            item.get("result", {}).get("status") == "success" for item in _pre_executed.values()
+        )
         for call in batch_calls:
             from core.naming import canonical_tool_name
 
@@ -2035,6 +2075,7 @@ async def _run_loop_body(
 
             tool_name = canonical_tool_name(call["function"]["name"])
             raw_args = call["function"].get("arguments")
+            precomputed = _pre_executed.pop(call["id"], None)
             reused_read_content = None
             try:
                 args = parse_tool_arguments(raw_args)
@@ -2054,6 +2095,11 @@ async def _run_loop_body(
                 repair.note_success(tool_name)      # 一次成功即清零
                 if deferred is None and tool_name in allowed_tools:
                     deferred = await supervision.before_action(state, tool_name, args)
+                    if (deferred is None and coordinator and tool_name in {"write_file", "edit_file"}
+                            and not supervision.pending(state, blocking_only=True)):
+                        from core.research_alignment import before_write
+
+                        deferred = await before_write(state, request_llm, tool_name, args)
                 if deferred is not None:
                     _executed_for_real = False
                     result = deferred
@@ -2108,15 +2154,14 @@ async def _run_loop_body(
                         )
                         state.tool_calls_made += 1
                     else:
-                        _pre = _pre_executed.pop(call["id"], None)
-                        if _pre is not None and "exception" in _pre:
-                            raise _pre["exception"]     # 串行语义：异常在自己的槽位抛
-                        if _pre is not None:
+                        if precomputed is not None and "exception" in precomputed:
+                            raise precomputed["exception"]     # 串行语义：异常在自己的槽位抛
+                        if precomputed is not None:
                             # 预执行段已真跑过（只读工具）；这里只消费结果。
                             # 不设 _current_tool_call_id_being_executed：那是给
                             # run_node 嵌套级联用的，纯读工具不嵌套。
-                            result = _pre["result"]
-                            read_revision = _pre["revision"]
+                            result = precomputed["result"]
+                            read_revision = precomputed["revision"]
                         else:
                             # 给嵌套调用（run_node）看见当前父级的 tool_call_id —— cascade resume 用
                             state.hook_state["_current_tool_call_id_being_executed"] = call["id"]
@@ -2126,7 +2171,13 @@ async def _run_loop_body(
                                 from core.conversation_store import UnconfirmedToolOutcome
                                 try:
                                     async with dispatch_update:
-                                        result = await tool_request.execute(tool_name, state, args)
+                                        child = tool_name in {"run_node", "run_nodes_parallel"}
+                                        timing.switch("child" if child else "tools")
+                                        try:
+                                            result = await tool_request.execute(
+                                                tool_name, state, args)
+                                        finally:
+                                            timing.switch("other")
                                 except UnconfirmedToolOutcome:
                                     if not research_isolation.active(state):
                                         raise
@@ -2203,7 +2254,11 @@ async def _run_loop_body(
             if getattr(state, "_research_holds", None):
                 # A duplicate request can evict the prior receipt from the working set.
                 research_isolation.restore_pending(state, messages, turn=turn)
-            # The receipt and its lookup must survive the same checkpoint.
+            # Each tool_result is already journalled. Never cross a pause,
+            # unresolved effect or a call outside the pre-executed prefix.
+            if (batch_succeeded and precomputed and _pre_executed
+                    and _executed_for_real and not tool_result_is_unconfirmed(result)):
+                continue
             _persist_messages_checkpoint(state, messages, turn=turn)
             job_wait.acknowledge(state)
             if unknown and harness.node_type != "_orchestrator":
@@ -2410,12 +2465,10 @@ async def _run_loop_body(
             state.append_transcript(
                 "progress_warning", turn=turn,
                 repeat_streak=_progress.repeat_streak,
-                stall_streak=_progress.stall_streak,
+                stall_streak=_progress.stall_streak, cycle_period=_progress.cycle_period,
             )
 
-        # ── (5b) v0.7：messages 持久化（per-turn checkpoint）─────────────
-        # kill 后能从这里 resume。每 turn 末写一次（不是每 tool_result —— 那
-        # 太频繁；turn 末 = LLM 完成一轮思考的自然边界）。
+        # Commit the end-of-turn hook and progress state after tool settlement.
         try:
             _persist_messages_checkpoint(state, messages, turn=turn)
             job_wait.acknowledge(state)
@@ -2515,35 +2568,22 @@ def _checkpoint_path(state):
 
 def _persist_messages_checkpoint(state, messages: list[LLMMessage],
                                    *, turn: int) -> None:
-    """每 turn 末把 messages 序列化写盘。atomic 替换。
-
-    格式：{turn, written_at, messages: [...]}。
-    """
+    """Atomically publish messages, dispatch anchors and their recovery state."""
     path = _checkpoint_path(state)
-    from core.conversation_store import state_snapshot, write_snapshot
+    from core.conversation_store import state_snapshot, tool_call_state, write_snapshot
     payload = {
         **state_snapshot(state),
         "turn": turn,
         "tool_dispatch": state.hook_state.get("_current_tool_call_id_being_executed"),
-        "written_at": datetime.utcnow().isoformat() + "Z",
+        "written_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "messages": [msg_to_jsonable(m) for m in messages],
     }
-    from core.conversation_store import unresolved_tool_calls
-    pending = unresolved_tool_calls(messages)
+    pending, paused_calls = tool_call_state(messages)
     from core.research_isolation import held_names
     pending.update(held_names(state))
     anchors = {key: at for key, at in getattr(state, "_tool_dispatches", {}).items() if key in pending}
     if payload["tool_dispatch"] in pending:
         anchors.setdefault(payload["tool_dispatch"], payload["written_at"])
-    paused_calls = set()
-    for message in messages:
-        if message.role == "tool" and message.tool_call_id:
-            try:
-                result = json.loads(message.content or "null")
-            except (ValueError, TypeError):
-                continue
-            if isinstance(result, dict) and result.get("status") == "pause":
-                paused_calls.add(message.tool_call_id)
     # An approval may return an unknown effect. Keep the original dispatch
     # anchor through the pause so its owner can look up that exact request.
     if paused_calls:
@@ -2710,7 +2750,7 @@ def write_pause_pending(state: State, pause_event: PauseEvent, turn: int) -> Non
                 "asking_node_type": pause_event.asking_node_type,
                 "pending_tool_call_id": pause_event.pending_tool_call_id,
                 "paused_at_turn": turn,
-                "paused_at": datetime.utcnow().isoformat() + "Z",
+                "paused_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             }, ensure_ascii=False, indent=1), encoding="utf-8")
     except Exception as e:
         log.debug("pause_pending.json 写入失败：%s", e)

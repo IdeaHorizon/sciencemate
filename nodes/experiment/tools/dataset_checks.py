@@ -11,8 +11,9 @@ import json
 import hashlib
 import os
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 _ALIASES = {
@@ -79,6 +80,15 @@ def _file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _exclude_shared_paths(bindings: dict[str, str], ambiguous: list[str]) -> None:
+    """One resolved path cannot fill two slots. Different paths may have identical bytes."""
+    counts = Counter(Path(path) for path in bindings.values())
+    for name in list(bindings):
+        if counts[Path(bindings[name])] > 1:
+            ambiguous.append(name)
+            del bindings[name]
+
+
 def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
                            required_assets: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Consume the producer's actual byte inventory, not legacy review paperwork.
@@ -113,6 +123,7 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
             if actual != expected:
                 errors.append(f"files[{index}].sha256_mismatch")
             if isinstance(item.get("bytes"), int) and item["bytes"] != fact["bytes"]:
+                fact["size_mismatch"] = True
                 errors.append(f"files[{index}].size_mismatch")
         except OSError as exc:
             fact["read_error"] = type(exc).__name__
@@ -139,30 +150,34 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
             # be materialized inside Data's delivery package (#1189).
             external_owner_assets.append({"name": name, "materialization_owner": owner})
             continue
-        wanted = tuple(name.replace(chr(92), "/").split("/"))
+        wanted = member_parts(name)
+        if not wanted:
+            errors.append("required_asset_invalid")
+            continue
         matches = [fact for fact, original, actual in candidates
-                   if original[-len(wanted):] == wanted or actual[-len(wanted):] == wanted]
+                   if (original or actual)[-len(wanted):] == wanted]
         if not matches:
             missing_assets.append(name)
             undeclared.append(name)
-        elif len({fact["path"] for fact in matches}) > 1:
+        elif len(matches) > 1:
             ambiguous.append(name)
         elif matches[0].get("hash_matches") and (
             (pin := _request_pin(asset)) and matches[0]["actual_sha256"] != pin
         ):
             errors.append("requested_sha256_mismatch:" + name)
             conflicting.append(name)
-        elif matches[0].get("hash_matches"):
+        elif matches[0].get("hash_matches") and not matches[0].get("size_mismatch"):
             bindings[name] = matches[0]["path"]
         else:
             missing_assets.append(name)
+    _exclude_shared_paths(bindings, ambiguous)
     if not requested:
         # Names are conveniences only; retain the complete inventory when the
         # same basename occurs in different source directories.
         for fact, original, actual in candidates:
             name = (original or actual)[-1]
             matches = [row for row, src, dst in candidates if (src or dst)[-1] == name]
-            if len(matches) == 1 and fact.get("hash_matches"):
+            if len(matches) == 1 and fact.get("hash_matches") and not fact.get("size_mismatch"):
                 bindings[name] = fact["path"]
     manifest_value = view.get("manifest_path")
     manifest = Path(manifest_value).expanduser() if isinstance(manifest_value, str) else None
@@ -199,6 +214,81 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
         limitations=["file_hashes_and_requested_names_only", "scientific_applicability_not_evaluated",
                      "units_and_domain_checks_not_performed", "source_path_names_not_independent_provenance"])
     return result
+
+
+def member_parts(value: Any) -> tuple[str, ...]:
+    """Compare relative components from either producer OS, never glob patterns."""
+    if not isinstance(value, str) or not value or "\0" in value or (os.name == "nt" and ":" in value):
+        return ()
+    if any(part in {"", ".", ".."} for part in value.replace("\\", "/").split("/")):
+        return ()
+    member = PureWindowsPath(value)
+    return () if member.anchor else member.parts
+
+
+def _declared_members(contract: Any) -> dict[str, set[tuple[str, ...]]]:
+    """Match Data's file fields, not free text such as known_limitations."""
+    if isinstance(contract, str):
+        try:
+            contract = json.loads(contract)
+        except json.JSONDecodeError:
+            pass
+    by_leaf: dict[str, set[tuple[str, ...]]] = {}
+    fields = ("files", "expected_files", "required_assets")
+    groups = [contract.get(k) for k in fields] if isinstance(contract, Mapping) else [contract]
+    for group in groups:
+        items = group if isinstance(group, list) else [group]
+        for item in items:
+            if isinstance(item, Mapping):
+                item = item.get("path") or item.get("name")
+            if parts := member_parts(item):
+                by_leaf.setdefault(parts[-1], set()).add(parts)
+    return by_leaf
+
+
+def _locate_members(package: Path, targets: dict[str, tuple[str, ...]],
+                    errors: list[str]) -> dict[str, set[Path]]:
+    """Use an explicit path first. A bare filename can also live in a unique stage."""
+    found: dict[str, set[Path]] = {name: set() for name in targets}
+    staged: dict[str, list[str]] = {}
+    invalid: set[str] = set()
+
+    def observe(name: str, path: Path) -> None:
+        try:
+            resolved = path.resolve()
+            if not resolved.is_relative_to(package):
+                errors.append("requested_file_outside_package:" + name)
+                invalid.add(name)
+            elif resolved.is_file():
+                found[name].add(resolved)
+        except (OSError, RuntimeError, ValueError):
+            errors.append("requested_file_unreadable:" + name)
+            invalid.add(name)
+
+    for name, parts in targets.items():
+        observe(name, package.joinpath(*parts))
+        if not found[name] and name not in invalid and len(parts) == 1:
+            staged.setdefault(parts[0], []).append(name)
+    if staged:
+        # One pass for all bare names. Don't follow linked directories or claim
+        # that a staged match is unique after an incomplete scan.
+        def incomplete(exc: OSError) -> None:
+            raise exc
+
+        try:
+            for folder, dirs, files in os.walk(package, onerror=incomplete):
+                here = Path(folder)
+                dirs[:] = [d for d in dirs if (here / d).resolve() == here / d]
+                for filename in staged.keys() & set(files):
+                    for name in staged[filename]:
+                        observe(name, here / filename)
+        except (OSError, RuntimeError, ValueError):
+            errors.append("requested_file_stage_scan_incomplete")
+            for names in staged.values():
+                invalid.update(names)
+    for name in invalid:
+        del found[name]
+    return found
 
 
 def inspect_dataset_package(
@@ -302,66 +392,60 @@ def inspect_dataset_package(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             missing.append("manifest_not_readable_json")
 
-    contract = view.get("downstream_contract")
-    if isinstance(contract, str):
-        try:
-            contract = json.loads(contract)
-        except json.JSONDecodeError:
-            pass
-    contract_text = (
-        json.dumps(contract, ensure_ascii=False, sort_keys=True)
-        if isinstance(contract, dict | list)
-        else str(contract or "")
-    )
-
-    asset_names: list[str] = []
+    declared = _declared_members(view.get("downstream_contract"))
+    targets: dict[str, tuple[str, ...]] = {}
     pins: dict[str, str] = {}
+    undeclared: list[str] = []
+    ambiguous: list[str] = []
+    external: list[dict[str, str]] = []
     for asset in required_assets:
         name = asset.get("name") if isinstance(asset, Mapping) else None
-        if isinstance(name, str) and name:
-            asset_names.append(name)
-            if pin := _request_pin(asset):
-                pins[name] = pin
-        else:
-            missing.append("required_asset_invalid")
+        parts = member_parts(name)
+        if not parts:
+            missing.append("requested_file_outside_package:" + name if isinstance(name, str) and name
+                           else "required_asset_invalid")
+            continue
+        owner = str(asset.get("materialization_owner") or "data").strip().lower()
+        if owner in {"experiment_runtime", "external_user"}:
+            external.append({"name": name, "materialization_owner": owner})
+            continue
+        matches = [path for path in declared.get(parts[-1], ()) if path[-len(parts):] == parts]
+        if len(matches) > 1:
+            ambiguous.append(name)
+            continue
+        if not matches:
+            undeclared.append(name)
+            continue
+        targets[name] = matches[0]
+        if pin := _request_pin(asset):
+            pins[name] = pin
 
-    undeclared = [name for name in asset_names if name not in contract_text]
-    missing_assets: list[str] = []
+    # Never infer access to an unlisted member from a caller-supplied path.
+    # Keep missing_requested_assets compatible with package-level callers.
+    missing_assets = list(undeclared)
+    observed: dict[str, str] = {}
     conflicting: list[str] = []
-    ambiguous: list[str] = []
     if package_path is not None:
-        for name in asset_names:
-            direct = package_path / name
-            if name in pins:
-                # Legacy staged packages have no byte inventory. Resolve the exact
-                # requested suffix inside this package before comparing a pin.
-                try:
-                    selected = {direct.resolve()} if direct.is_file() else {
-                        path.resolve() for path in package_path.rglob(Path(name).name)
-                        if path.is_file() and path.parts[-len(Path(name).parts):] == Path(name).parts
-                    }
-                    if not selected:
-                        missing_assets.append(name)
-                    elif len(selected) != 1:
-                        ambiguous.append(name)
-                    else:
-                        target = selected.pop()
-                        if not target.is_relative_to(package_path):
-                            missing.append("requested_file_outside_package:" + name)
-                        elif _file_digest(target) != pins[name]:
-                            conflicting.append(name)
-                            missing.append("requested_sha256_mismatch:" + name)
-                except (OSError, RuntimeError, ValueError):
-                    missing.append("requested_file_unreadable:" + name)
-                continue
-            # Preserve the existing consumer's staged-directory compatibility:
-            # a requested basename may live below a declared stage directory.
-            found = direct.is_file() or any(
-                candidate.is_file()
-                for candidate in package_path.rglob(Path(name).name)
-            )
-            if not found:
+        for name, candidates in _locate_members(package_path, targets, missing).items():
+            if not candidates:
                 missing_assets.append(name)
+            elif len(candidates) > 1:
+                ambiguous.append(name)
+            else:
+                observed[name] = str(next(iter(candidates)))
+        _exclude_shared_paths(observed, ambiguous)
+        for name, expected in pins.items():
+            if name not in observed:
+                continue
+            try:
+                if _file_digest(Path(observed[name])) == expected:
+                    continue
+            except OSError:
+                missing.append("requested_file_unreadable:" + name)
+            else:
+                conflicting.append(name)
+                missing.append("requested_sha256_mismatch:" + name)
+            del observed[name]
 
     result = _result(
         passed=not missing and not undeclared and not missing_assets and not ambiguous,
@@ -373,8 +457,14 @@ def inspect_dataset_package(
         artifact_identity=artifact_identity,
     )
     if pins:
-        result.update(conflicting_requested_assets=conflicting, ambiguous_requested_assets=ambiguous)
+        result["conflicting_requested_assets"] = conflicting
         result["limitations"] = [
             item for item in result["limitations"] if item != "file_content_hashes_not_recomputed"
         ] + ["only_requested_pins_checked"]
+    if ambiguous:
+        result["ambiguous_requested_assets"] = ambiguous
+    if targets or undeclared or ambiguous or external:
+        result["declared_member_paths"] = observed
+    if external:
+        result["external_owner_assets"] = external
     return result

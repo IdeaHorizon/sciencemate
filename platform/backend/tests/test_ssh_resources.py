@@ -358,3 +358,67 @@ print('bound')
     )
     assert process.returncode == 0, process.stderr
     assert process.stdout.strip() == "bound"
+
+
+@pytest.mark.asyncio
+async def test_worker_can_manage_disabled_account_only_at_original_binding(
+    db_session, local_ssh, monkeypatch
+):
+    from core import remote_resources
+
+    from app.models.resource import ProjectResource
+
+    user, project = await identities(db_session)
+    connected = await ssh_resources.connect(db_session, user, project.id, host="test-host")
+    row = connected["resource"]
+    rid = row["id"]
+    resource = await db_session.get(ProjectResource, rid)
+    job = await ssh_resources.operate(
+        db_session, user, project.id, rid, "submit", command="sleep 30", idempotency_key="old"
+    )
+    resource.is_enabled = False
+    await db_session.flush()
+
+    async def dispatch(action, **params):
+        return await ssh_resources.dispatch(db_session, user, project.id, action, **params)
+
+    assert (await dispatch("list"))["resources"] == []
+    assert (await dispatch("list", cleanup_resource_id="unrelated"))["resources"] == []
+    (original,) = (await dispatch("list", cleanup_resource_id=rid))["resources"]
+    assert original["id"] == rid and not original["is_enabled"]
+    binding = remote_resources.ssh_binding_sha256(row)
+    bound = dict(resource_id=rid, expected_binding_sha256=binding)
+    for action, params in [
+        ("exec", {"command": "echo no"}),
+        ("submit", {"command": "echo no", "idempotency_key": "new"}),
+        ("get", {"path": "output.txt"}),
+        ("put", {"path": "input.txt", "content_base64": "YQ=="}),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            await dispatch(action, **bound, **params)
+        assert error.value.status_code == 409
+    assert (await dispatch("lookup", command="sleep 30", idempotency_key="old", **bound))[
+        "job_id"
+    ] == job["job_id"]
+    assert (await dispatch("cancel", job_id=job["job_id"], **bound))["state"] == "cancelled"
+
+    # The account can change after the worker's last metadata read.
+    resource.is_enabled = True
+    resource.endpoint = "ssh://replacement"
+    await db_session.flush()
+    monkeypatch.setattr(
+        ssh_resources, "_transport", lambda *_: pytest.fail("opened replacement connection")
+    )
+    for action, params in [
+        ("probe", {}),
+        ("exec", {"command": "echo no"}),
+        ("submit", {"command": "echo no", "idempotency_key": "new"}),
+        ("lookup", {"command": "sleep 30", "idempotency_key": "old"}),
+        ("status", {"job_id": job["job_id"]}),
+        ("cancel", {"job_id": job["job_id"]}),
+        ("get", {"path": "output.txt"}),
+        ("put", {"path": "input.txt", "content_base64": "YQ=="}),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            await dispatch(action, **bound, **params)
+        assert error.value.status_code == 409

@@ -49,10 +49,13 @@ import time
 import threading
 import uuid
 from functools import lru_cache
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
+
+if TYPE_CHECKING:
+    from core.session_driver import TurnOutcome
 
 #: 本文件是 worker 的入口，也会被平台后端**按文件路径**加载（回收测试只想拿真的
 #: `_project_lock`）。文件里所有 `core.*` / `shared.*` import 都是函数内延迟的
@@ -1462,6 +1465,7 @@ def _project_lock(state_root: Path) -> Iterator[None]:
                 "supports_review_pending": True,
                 "supports_continuous_research": True,
                 "supports_science_goal": True,
+                "supports_idle_retirement": True,
                 "events_path": str(session_events_path(state_root)),
                 # 命令面地址。reattach 的新后端靠它接回来（P0-4）——
                 # 空串 = 这个 worker 跑在 stdio 老路上，接不回来。
@@ -1657,13 +1661,21 @@ def _artifact_snapshot(base_dir: Path) -> dict[str, tuple[int, int]]:
 class TranscriptTailer:
     """Stream newly appended native transcript records without rewriting them."""
 
+    # In-process writers wake us immediately. Reconcile missed notifications
+    # and out-of-process writes even under a continuous stream of local appends.
+    ACTIVE_SWEEP_S = 1.0
+    IDLE_SWEEP_S = 30.0
+
     def __init__(
         self,
         base_dir: Path,
         request_id: str | Callable[[], str],
         emit: Callable[..., None],
+        *,
+        active: Callable[[], bool] | None = None,
     ) -> None:
-        self.base_dir = base_dir
+        # State normalizes run roots, including symlinked temporary directories.
+        self.base_dir = base_dir = base_dir.resolve(strict=False)
         self.request_id = request_id
         self.emit = emit
         self.positions: dict[Path, int] = {}
@@ -1673,7 +1685,11 @@ class TranscriptTailer:
                     self.positions[path] = path.stat().st_size
                 except OSError:
                     continue
-        self._stop = asyncio.Event()
+        self._active = active
+        self._stopped = False
+        self._wake = asyncio.Event()
+        self._dirty: set[Path] = set()
+        self._reschedule = False
 
     def _current_request_id(self) -> str:
         return self.request_id() if callable(self.request_id) else self.request_id
@@ -1681,9 +1697,14 @@ class TranscriptTailer:
     def _drain_once(self) -> None:
         if not self.base_dir.exists():
             return
-        for path in sorted(self.base_dir.rglob("transcript.jsonl")):
+        self._read_paths(sorted(self.base_dir.rglob("transcript.jsonl")))
+
+    def _read_paths(self, paths: list[Path]) -> None:
+        for path in paths:
             position = self.positions.get(path, 0)
             try:
+                if path in self.positions and path.stat().st_size == position:
+                    continue
                 with path.open("rb") as fh:
                     fh.seek(position)
                     while True:
@@ -1721,19 +1742,53 @@ class TranscriptTailer:
 
     def drain(self) -> None:
         """Synchronously flush records before a request correlation changes."""
+        self._dirty.clear()
         self._drain_once()
+        # A request boundary can change the sweep interval in either direction.
+        self._reschedule = True
+        self._wake.set()
+
+    def _changed(self, path: Path) -> None:
+        if not self._stopped and path.is_relative_to(self.base_dir):
+            self._dirty.add(path)
+            self._wake.set()
+
+    def _interval(self) -> float:
+        return self.ACTIVE_SWEEP_S if self._active is None or self._active() else self.IDLE_SWEEP_S
 
     async def run(self) -> None:
-        while not self._stop.is_set():
+        from core.transcript_notifications import listen
+
+        loop = asyncio.get_running_loop()
+
+        def notify(path: Path) -> None:
+            loop.call_soon_threadsafe(self._changed, path)
+
+        with listen(notify):
+            deadline = loop.time()
+            while not self._stopped:
+                self._wake.clear()
+                changed, self._dirty = self._dirty, set()
+                # Never accept a new path from a notification alone. Discover
+                # it through the same rooted traversal as at startup.
+                if loop.time() >= deadline or any(path not in self.positions for path in changed):
+                    self._drain_once()
+                    deadline = loop.time() + self._interval()
+                elif changed:
+                    self._read_paths(sorted(changed))
+                if self._reschedule:
+                    self._reschedule = False
+                    deadline = loop.time() + self._interval()
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await self._wake.wait()
+                except TimeoutError:
+                    pass
             self._drain_once()
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=0.05)
-            except TimeoutError:
-                pass
-        self._drain_once()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stopped = True
+        self._wake.set()
 
 
 _KB_ENTITIES = ("concepts", "claims", "chunks", "experiments")
@@ -3709,6 +3764,7 @@ class PlatformSession:
         from core.session_inbox import Inbox
 
         self._inbox = Inbox()
+        self._inbox_consumers = 0
         #: 派活方自报的绑定（App Server 的 user/conversation/run/session）。
         #: 账号必须和 worker 私有目录匹配。原绑定随活动自报供后端恢复。
         self._app_binding: dict[str, Any] = {}
@@ -3749,6 +3805,7 @@ class PlatformSession:
             payload["supports_review_pending"] = True
             payload["supports_continuous_research"] = True
             payload["supports_science_goal"] = True
+            payload["supports_idle_retirement"] = True
         self._event_sink(event_type, **payload)
         # ── 心跳（D10）──────────────────────────────────────────────────────
         #
@@ -3905,7 +3962,11 @@ class PlatformSession:
                 consequences=({"zh": "这一轮的转录写不进磁盘", "en": "This turn's transcript cannot be written to disk"},),
             )
 
-            self._tailer = TranscriptTailer(self.base_dir, lambda: self.request_id, self.emit)
+            self._tailer = TranscriptTailer(
+                self.base_dir, lambda: self.request_id, self.emit,
+                active=lambda: self._operation_active or self._suppress_terminal_result
+                or bool(self.state.execution.pending_tasks),
+            )
             self._tail_task = asyncio.create_task(self._tailer.run())
 
             def child_event_sink(event: dict) -> None:
@@ -4316,6 +4377,62 @@ class PlatformSession:
             )
         return before_artifacts, self.state.tokens_used
 
+    async def _run_operation(
+        self, request_id: str, operation: str, perform: Callable[[], Awaitable[TurnOutcome]],
+    ) -> dict[str, Any]:
+        """Keep a single inbox through all work, then drain it before publishing the result."""
+        from core import cancellation
+        from core.research_deadline import ResearchTimeExpired, finish_session
+        from core.session_driver import TurnOutcome
+
+        before, tokens = self._operation_start(request_id, operation)
+        try:
+            async with self._inbox_consumer():
+                try:
+                    outcome = await perform()
+                    outcome = await self._finish_work(outcome)
+                except ResearchTimeExpired:
+                    outcome = TurnOutcome("incomplete", await finish_session(self.state, self.messages))
+                except cancellation.RunCancelled:
+                    if not self.state.execution.signal:
+                        raise
+                    outcome = TurnOutcome("cancelled", "")
+            return await self._operation_end(
+                operation=operation, status=outcome.status, final_text=outcome.reply,
+                before_artifacts=before, tokens_used_before=tokens,
+                dialogue_only=outcome.dialogue_only,
+            )
+        except BaseException as exc:
+            await self._operation_error(operation, exc)
+            raise
+
+    async def _finish_work(self, outcome: TurnOutcome, *, final_join: bool = False) -> TurnOutcome:
+        """An approval can start child work, which can itself require another decision."""
+        from core.pause import get_deepest_paused
+        from core.research_deadline import ResearchTimeExpired, closing
+        from core.session_driver import TurnOutcome, can_continue_with_background
+
+        if outcome.dialogue_only:
+            return outcome
+        while outcome.status in {"completed", "paused"} and not self.state.execution.signal:
+            if self.state.execution.pending_tasks and (final_join or not can_continue_with_background(self.state)):
+                await self._wait_for_background()
+                if get_deepest_paused() is not None:
+                    outcome = TurnOutcome("paused", "")
+            goal = getattr(self.state, "science_goal", None)
+            if outcome.status != "paused" or (goal and goal.halted):
+                break
+            if closing(self.state):
+                raise ResearchTimeExpired()
+            resumed = await self._auto_resume_pauses()
+            if resumed is None:
+                break
+            status, reply = resumed
+            if self.state.hook_state.get("_unattended_stop"):
+                status = "incomplete"
+            outcome = TurnOutcome(status, reply)
+        return outcome
+
     async def _operation_end(
         self,
         *,
@@ -4328,26 +4445,6 @@ class PlatformSession:
     ) -> dict[str, Any]:
         import chat
 
-        goal = getattr(self.state, "science_goal", None)
-        if status == "paused" and not dialogue_only and not (goal and goal.halted):
-            # **pause 的归宿只在这一个出口判一次**：给人，还是按档位在进程内消化。
-            # 每一种操作（turn / answer / run_unattended / rejoin）都从这里出去，
-            # 所以新增的操作自动带上，不需要各自记得判。从前这个判断散在三处
-            # （等后台子节点、turn 逃逸、answer 逃逸），只接通了第一处：人切了
-            # 「连续」，调度器自己的 post-node 决策卡照样每张停下问人
-            # （2026-09-09 node20，09:38 / 09:47 / 16:04 / 16:07）。
-            from core.research_deadline import closing, finish_session, ResearchTimeExpired
-            try:
-                if closing(self.state):
-                    raise ResearchTimeExpired()
-                resumed = await self._auto_resume_pauses()
-                if resumed is not None:
-                    status, final_text = resumed
-                    if self.state.hook_state.get("_unattended_stop"):
-                        status = "incomplete"
-            except ResearchTimeExpired:
-                status, final_text = "incomplete", await finish_session(self.state, self.messages)
-        # turn and answer share this exit, including automatic pause recovery.
         from core.session_driver import present_reply
         final_text = present_reply(self.state, status, final_text)
         # Only the outward result can certify the assignment. Internal
@@ -4522,11 +4619,9 @@ class PlatformSession:
                 details=self._current_pause_details(),
             )
         self._brief_environment()
-        before, tokens_used_before = self._operation_start(request_id, "turn")
-        # 单轮也要能插话：一个 experiment 节点可能跑几小时，"这一轮"和"无人值守"
-        # 对用户没有区别 —— 区别只在框架内部。
-        try:
-            from core.session_driver import run_turn
+
+        async def perform() -> TurnOutcome:
+            from core.session_driver import TurnOutcome, run_turn
 
             # A project can contain other sessions' papers and unresolved
             # reviews. A greeting does not delegate any of them to this worker.
@@ -4540,72 +4635,39 @@ class PlatformSession:
                         LLMMessage(role="user", content=message),
                         LLMMessage(role="assistant", content=greeting),
                     ])
-                    return await self._operation_end(
-                        operation="turn", status="completed", final_text=greeting,
-                        before_artifacts=before, tokens_used_before=tokens_used_before,
-                        dialogue_only=True,
-                    )
+                    return TurnOutcome("completed", greeting, dialogue_only=True)
 
-            async with self._inbox_consumer():
-                outcome = await run_turn(
-                    self.state,
-                    self.harness,
-                    self.messages,
-                    self.client,
-                    message,
-                    frontend=self._frontend,
-                    **({"framework_continuation": True} if system_continuation else {}),
-                )
-            return await self._operation_end(
-                operation="turn",
-                status=outcome.status,
-                final_text=outcome.reply,
-                before_artifacts=before,
-                tokens_used_before=tokens_used_before,
+            return await run_turn(
+                self.state, self.harness, self.messages, self.client, message,
+                frontend=self._frontend,
+                **({"framework_continuation": True} if system_continuation else {}),
             )
-        except BaseException as exc:
-            await self._operation_error("turn", exc)
-            raise
+
+        return await self._run_operation(request_id, "turn", perform)
 
     #: 收件箱消息轮询间隔。执行中断直达控制面，不经过此轮询。
     INTERRUPT_POLL_S = 1.0
 
     @contextlib.asynccontextmanager
     async def _inbox_consumer(self):
-        """这一段期间，收件箱**有且只有一个**消费者。可嵌套，只有最外层负责。
-
-        为什么必须只有一份实现：`turn` 和 `run_unattended` 各自手写过一遍
-        「加计数 / 建任务 / 取消」，而 `run_unattended` 那份**忘了加计数**。
-        后果是它内层的每个 `turn` 都自认最外层，于是同时跑两个消费者抢同一个
-        收件箱 —— 正是那段注释声称要避免的"同一条话被处理两次"。两份抄件
-        只改对了一份，而分叉时两边都不报错（[[一个问题一个真相源]]）。
-
-        嵌套用计数而不是"看任务在不在"：任务对象活着不等于它是**为这一段**
-        建的，取消的时机也就说不清了。
-        """
-        import asyncio as _asyncio
-
-        self._inbox_consumers = getattr(self, "_inbox_consumers", 0) + 1
+        """Nested turns share the outer reader. Close admission before its final drain."""
+        self._inbox_consumers += 1
+        task = None
         if self._inbox_consumers == 1:
-            self._inbox_consumer_stop = _asyncio.Event()
-        task = (
-            _asyncio.create_task(self._drain_interrupts_forever())
-            if self._inbox_consumers == 1
-            else None
-        )
+            self._inbox_consumer_stop = asyncio.Event()
+            task = asyncio.create_task(self._drain_interrupts_forever())
         try:
             yield
         finally:
-            self._inbox_consumers = max(0, self._inbox_consumers - 1)
-            if self._inbox_consumers == 0 and hasattr(self, "_inbox_consumer_stop"):
-                self._inbox_consumer_stop.set()
+            self._inbox_consumers -= 1
             if task is not None:
+                self._inbox_consumer_stop.set()
                 # Let a claimed handler finish before closing its turn.
                 try:
                     await task
-                except _asyncio.CancelledError:
+                except asyncio.CancelledError:
                     task.cancel()
-                    await _asyncio.gather(task, return_exceptions=True)
+                    await asyncio.gather(task, return_exceptions=True)
                     raise
                 except Exception as exc:  # noqa: BLE001
                     self.state.append_transcript(
@@ -4621,8 +4683,6 @@ class PlatformSession:
 
     async def _drain_interrupts_forever(self) -> None:
         """Service input until the outer operation finishes."""
-        import asyncio
-
         while self._inbox_consumers > 0:
             if not await self.consume_inbox():
                 try:
@@ -5140,8 +5200,10 @@ class PlatformSession:
                     await self._wait_for_background()
                     from core.pause import get_deepest_paused
                     if get_deepest_paused() is not None:
+                        from core.session_driver import TurnOutcome
+                        outcome = await self._finish_work(TurnOutcome("paused", ""), final_join=True)
                         result = await self._operation_end(
-                            operation="run_unattended", status="paused", final_text="",
+                            operation="run_unattended", status=outcome.status, final_text=outcome.reply,
                             before_artifacts=research_start, tokens_used_before=started_tokens,
                         )
                     else:
@@ -5245,13 +5307,7 @@ class PlatformSession:
         才回落到按文案/序号解析。文案回传是兼容层，不是主路径 —— 它正是
         2026-08-19 那次"屏幕印的选项框架已经撤下"能造成静默丢弃的原因。
         """
-        from core import pause_driver
-        from core.executor import finalize_run
         from core.pause import get_deepest_paused
-
-        # 续跑撞上第二个暂停 —— 需要下一次 RPC 才能作答。定义在
-        # session_driver（auto_resume 也用它），这里保留旧名，语义同一份。
-        from core.session_driver import AdditionalPauseRequired as _AdditionalPauseRequired
 
         # 档位在这条请求进门时就已经被 `declare_authorization` 收下并施加了
         # （分发点对**每个** op 都调它）。这里不再设一次进程开关：那会用这个
@@ -5282,127 +5338,108 @@ class PlatformSession:
             )
         if review_pending and (answer or choice is not None):
             raise RequestError("invalid_answer", "A policy recheck cannot include a user answer")
-        before, tokens_used_before = self._operation_start(request_id, "answer")
         self.state.submission_id = request_id
+
+        async def perform() -> TurnOutcome:
+            from core import cancellation
+            from core.pause_dialogue import discuss_pause, exact_pause_answer, permission_reply_hint
+            from core.research_deadline import ResearchTimeExpired, closing
+            from core.session_driver import TurnOutcome
+
+            if closing(self.state):
+                raise ResearchTimeExpired()
+            goal = getattr(self.state, "science_goal", None)
+            if (goal and goal.pending_card == (goal.data["goal_id"], pause_id)
+                    and goal.data["status"] == "paused"):
+                return TurnOutcome(
+                    "paused", "原研究目标已暂停。接续后可继续处理这项待确认的决定。", dialogue_only=True,
+                )
+            if review_pending:
+                return TurnOutcome("paused", "")
+
+            hint = permission_reply_hint(
+                pending.pause_event, answer, choice, text_offer_id, language=interface_language,
+            )
+            if hint:
+                return TurnOutcome("paused", hint, dialogue_only=True)
+            if choice is not None:
+                selection = {
+                    "offer_id": str(choice.get("offer_id") or ""),
+                    "choice_id": str(choice["choice_id"]),
+                    "note": answer.strip(),
+                }
+            else:
+                selection = exact_pause_answer(pending.pause_event, answer)
+                if selection is None:
+                    with cancellation.bind_run(self.state):
+                        selection, reply = await discuss_pause(
+                            self.state, self.harness, self.client, pending.pause_event, answer,
+                        )
+                    if selection is None:
+                        return TurnOutcome("paused", reply, dialogue_only=True)
+            return await self._resume_answer(selection)
+
+        return await self._run_operation(request_id, "answer", perform)
+
+    async def _resume_answer(self, selection: str | dict[str, Any]) -> TurnOutcome:
+        """Apply the submitted choice once. A subsequent offer needs its own decision."""
+        from core import pause, pause_driver
+        from core.executor import finalize_run
+        from core.session_driver import AdditionalPauseRequired, TurnOutcome
+
         consumed = False
 
-        async def one_answer(pause_event) -> str:
+        async def one_answer(event):
             nonlocal consumed
             if consumed:
-                raise _AdditionalPauseRequired
+                raise AdditionalPauseRequired
             consumed = True
-            # An explicit App Server answer is authoritative even if the
-            # process has auto-approve enabled.  Keep the shared driver
-            # ownership bookkeeping without letting auto-approve replace it.
-            from core import pause as pause_registry
-
-            run_id = pause_event.asking_run_id or ""
+            run_id = event.asking_run_id
             if run_id:
-                pause_registry.claim_driver(run_id)
+                pause.claim_driver(run_id)
             try:
-                if isinstance(choice, dict) and choice.get("choice_id"):
-                    return {
-                        "offer_id": str(choice.get("offer_id") or ""),
-                        "choice_id": str(choice["choice_id"]),
-                        "note": answer.strip(),
-                    }
-                return answer.strip()
+                return selection
             finally:
                 if run_id:
-                    pause_registry.release_driver(run_id)
+                    pause.release_driver(run_id)
 
-        from core.research_deadline import closing, finish_session, ResearchTimeExpired
-        from core import cancellation
         try:
-            # `answer` 与 `turn` 一样能跑几小时的长活 —— 人答完一个 pause 之后，
-            # 节点就在**这一次 answer 里面**继续跑（实测：一次 1750 万 token 的
-            # experiment 整段发生在 answer 内）。没有消费者，这段时间里人说的话
-            # 就只是躺在收件箱里：`inbox_item_received=1 / consumed=0 /
-            # superseded=0`，既没被处理也没被作废，后端还如实回「已送达」。
-            #
-            # 这正是 `stop_now` docstring 记的那次事故的形状（19 次停止、0 次消费），
-            # 只不过停止靠"根本不入队"绕开了队列，**消息还留在队列里**，
-            # 于是同一个"谁来取"的洞原样落在消息上。
-            async with self._inbox_consumer():
-                if closing(self.state):
-                    raise ResearchTimeExpired()
-                goal = getattr(self.state, "science_goal", None)
-                if (goal and goal.pending_card == (goal.data["goal_id"], pause_id)
-                        and goal.data["status"] == "paused"):
-                    # A mode recheck or a click on an old card cannot resume a
-                    # suspended study. Keep the original pending offer intact.
-                    return await self._operation_end(
-                        operation="answer", status="paused", dialogue_only=True,
-                        final_text="原研究目标已暂停。接续后可继续处理这项待确认的决定。",
-                        before_artifacts=before, tokens_used_before=tokens_used_before,
-                    )
-                if review_pending:
-                    # Keep the live pause and its original offer. The ordinary
-                    # terminal handler applies the latest policy exactly once.
-                    return await self._operation_end(
-                        operation="answer", status="paused", final_text="",
-                        before_artifacts=before, tokens_used_before=tokens_used_before,
-                    )
-                from core.pause_dialogue import (
-                    discuss_pause,
-                    exact_pause_answer,
-                    permission_reply_hint,
-                )
+            reply = await pause_driver.drive_pause_chain(ask_fn=one_answer, finalize_fn=finalize_run)
+        except AdditionalPauseRequired:
+            reply = ""
+        status = "paused" if pause.get_deepest_paused() is not None else "completed"
+        return TurnOutcome(status, reply)
 
-                hint = permission_reply_hint(
-                    pending.pause_event, answer, choice, text_offer_id, language=interface_language,
-                )
-                if hint:
-                    return await self._operation_end(
-                        operation="answer", status="paused", dialogue_only=True,
-                        final_text=hint, before_artifacts=before,
-                        tokens_used_before=tokens_used_before,
-                    )
-                dialogue_only = False
-                final_text = ""
-                if choice is None:
-                    selection = exact_pause_answer(pending.pause_event, answer)
-                    if selection is None:
-                        with cancellation.bind_run(self.state):
-                            selection, final_text = await discuss_pause(
-                                self.state, self.harness, self.client, pending.pause_event, answer,
-                            )
-                    if selection is None:
-                        dialogue_only = True
-                    elif isinstance(selection, dict):
-                        choice = selection
-                        answer = str(selection.get("note") or "")
-                    else:
-                        answer = selection
-                if not dialogue_only:
-                    try:
-                        final_text = await pause_driver.drive_pause_chain(
-                            ask_fn=one_answer,
-                            finalize_fn=finalize_run,
-                        )
-                    except _AdditionalPauseRequired:
-                        final_text = ""
-            from core.session_driver import can_continue_with_background
-            if not dialogue_only and not can_continue_with_background(self.state):
-                await self._wait_for_background()
-            status = "paused" if get_deepest_paused() is not None else "completed"
-            return await self._operation_end(
-                operation="answer",
-                status=status,
-                final_text=final_text,
-                before_artifacts=before,
-                tokens_used_before=tokens_used_before,
-                dialogue_only=dialogue_only,
-            )
-        except ResearchTimeExpired:
-            return await self._operation_end(
-                operation="answer", status="incomplete",
-                final_text=await finish_session(self.state, self.messages),
-                before_artifacts=before, tokens_used_before=tokens_used_before,
-            )
-        except BaseException as exc:
-            await self._operation_error("answer", exc)
-            raise
+    def prepare_idle_exit(self) -> bool:
+        """Only the worker can prove it has no live work or volatile conversation.
+
+        Called synchronously by the request reader with the conversation queue
+        empty. Keep the worker intact on any failed precondition or disk error.
+        """
+        from core.completion_driver import suspended_runs
+        from core.conversation_store import save_conversation
+        from core.pause import get_deepest_paused
+        from shared.tools import run_node
+
+        execution = self.state.execution
+        if (
+            self._closed or self._operation_active or self._suppress_terminal_result
+            or self._inbox or getattr(self, "_inbox_consumers", 0)
+            or (execution.started and execution.ended is None)
+            or execution.pending_tasks or execution.children
+            or get_deepest_paused() is not None or run_node._BG_PAUSED_CONTINUATIONS
+            or suspended_runs() or (self._last_result or {}).get("status") == "paused"
+        ):
+            return False
+        required = ("state_persistent", "state_bound", "lock_held", "conversation_loaded")
+        if not all(self._report.capabilities.get(key) is True for key in required):
+            return False
+        if not self.state.root.is_dir():
+            return False
+        # Atomic snapshot (flush, fsync, replace) before any teardown. No await
+        # between the last check, this write and committing to exit.
+        save_conversation(self.state, self.messages)
+        return True
 
     async def close(self, *, request_id: str | None = None, reason: str = "eof") -> None:
         if self._closed:
@@ -5439,7 +5476,8 @@ class PlatformSession:
             if background_tasks:
                 await asyncio.gather(*background_tasks, return_exceptions=True)
             run_node_module._BG_PAUSED_CONTINUATIONS.clear()
-            chat._save_conversation(self.state, self.messages)
+            if reason != "idle_timeout":
+                chat._save_conversation(self.state, self.messages)
             self.state.append_transcript(
                 "platform_session_end",
                 request_id=self.request_id,
@@ -5523,7 +5561,9 @@ _CONVERSATION_OPS = frozenset({"turn", "run_unattended", "answer", "reset"})
 #: 这是 P1-1 的全部内容：从前请求循环是严格串行的（读一行 → await 完这一轮 →
 #: 才读下一行），于是一轮跑几小时期间，`status` 问不到、`stop` 送不进、插话
 #: 只能绕道文件收件箱。三个补偿机制都是为这一件事存在的。
-_MANAGEMENT_OPS = frozenset({"init", "terminate", "status", "stop", "interject", "sync", "resume_completion"})
+_MANAGEMENT_OPS = frozenset({
+    "init", "terminate", "retire_idle", "status", "stop", "interject", "sync", "resume_completion",
+})
 
 
 #: 没有任何 App Server 连着、超过这么久，就认定"没人在看这份工作"。
@@ -5546,7 +5586,7 @@ async def serve_jsonl(
 ) -> str:
     """Serve one project-bound session over request-correlated JSON Lines.
 
-    返回收摊的理由（`"eof"` / `"terminate"` / `"no_watcher"` / `"no_backend"` /
+    返回收摊的理由（`"eof"` / `"terminate"` / `"idle_timeout"` / `"no_watcher"` / `"no_backend"` /
     `"runtime_error"`）—— `main` 据此选退出码。
 
     `stream` 可以是 stdin（老路：管道 EOF = 会话结束）或一个 `RequestSource`
@@ -5629,9 +5669,17 @@ async def serve_jsonl(
             if op in {"turn", "run_unattended"}:
                 session.state.background_curation = raw.get("background_curation") is True
                 session.state.hook_state.pop("_research_context", None)
-                session.state._turn_research_sources = tuple(
-                    (binding.get("research_context") or {}).get("sources", ())
-                )
+                research = binding.get("research_context") or {}
+                if research.get("version") == 2 and (
+                    not research.get("destination")
+                    or research["destination"] != session.state.hook_state.get(
+                        "_conversation_workspace"
+                    )
+                ):
+                    raise RequestError(
+                        "invalid_request", "Research turn targets a different workspace"
+                    )
+                session.state._turn_research_sources = tuple(research.get("sources", ()))
                 if binding.get("research_context"):
                     session.state.hook_state["_research_context"] = binding["research_context"]
             # Queue admission cannot update the deadline of the turn still running.
@@ -5921,6 +5969,26 @@ async def serve_jsonl(
                     await candidate.start()
                     session = candidate
                     continue
+                if op == "retire_idle":
+                    # Unlike explicit termination, never drain, stop or cancel
+                    # outstanding work. In particular a parked RPC is in flight.
+                    if session is None or conversation_in_flight or not conversation_queue.empty():
+                        emit("retained", request_id=request_id, reason="busy")
+                        continue
+                    try:
+                        prepared = session.prepare_idle_exit()
+                    except Exception as exc:
+                        session.emit("retained", request_id=request_id, reason=type(exc).__name__)
+                        continue
+                    if not prepared:
+                        session.emit(
+                            "retained", request_id=request_id, reason="not_idle_or_volatile"
+                        )
+                        continue
+                    close_reason = "idle_timeout"
+                    await session.close(request_id=request_id, reason=close_reason)
+                    session.emit("terminated", request_id=request_id, reason=close_reason)
+                    return close_reason
                 if op == "terminate":
                     close_reason = "terminate"
                     # 收摊前把队列里的跑完 —— 与 EOF 同一条理由。
@@ -6327,10 +6395,21 @@ async def _handle_management_op(
         )
         return
 
-    if target and (target != current_run
-                   or session.state.execution.signal or session.state.execution.ended
-                   or not getattr(session, "_inbox_consumers", 0)):
-        raise RequestError("execution_conflict", "The target turn no longer accepts input")
+    if target:
+        reason = None
+        if target != current_run:
+            reason = "run_mismatch"
+        elif session.state.execution.signal:
+            reason = "stopping"
+        elif session.state.execution.ended:
+            reason = "ended"
+        elif not session._inbox_consumers:
+            reason = "inbox_closed"
+        if reason:
+            raise RequestError(
+                "execution_conflict", "The target turn no longer accepts input",
+                details={"reason": reason},
+            )
     try:
         item = session_inbox.make(
             session_inbox.KIND_MESSAGE,

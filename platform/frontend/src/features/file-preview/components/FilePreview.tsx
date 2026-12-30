@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Download, RefreshCw } from "lucide-react";
 
+import { delimitedPreview, likelyHeader } from "../lib/delimited-preview";
 import { qk } from "@/lib/query/keys";
 import { RichText } from "@/features/chat/components/RichText";
 
@@ -65,8 +66,50 @@ export function FilePreview({
   );
 }
 
+function DataPreview({ rows, path, source }: { rows: string[][]; path: string; source: string }) {
+  const t = useT();
+  const [raw, setRaw] = useState(false);
+  const [header, setHeader] = useState<boolean | null>(null);
+  const useHeader = header ?? likelyHeader(rows[0]);
+  const data = useHeader ? rows.slice(1) : rows;
+  const numeric = rows[0].map((_, i) => data.every(row => !row[i].trim() || Number.isFinite(Number(row[i]))));
+  return (
+    <div className="data-grid-preview">
+      <div className="data-grid-tools">
+        <span>{t({ zh: "{rows} 行 · {cols} 列", en: "{rows} rows · {cols} columns" },
+          { rows: data.length, cols: rows[0].length })}</span>
+        <label><input type="checkbox" checked={useHeader} disabled={raw}
+          onChange={event => setHeader(event.target.checked)} />
+          {t({ zh: "首行为表头", en: "First row as header" })}</label>
+        <button type="button" onClick={() => setRaw(!raw)}>
+          {raw ? t({ zh: "查看表格", en: "Show table" }) : t({ zh: "查看原文", en: "Show source" })}
+        </button>
+      </div>
+      {raw ? <div className="file-preview-text"><pre><code>{source}</code></pre></div> : (
+        <div className="data-grid-scroll" tabIndex={0} role="region" aria-label={path}>
+          <table aria-label={path}>
+            <thead><tr>
+              <th scope="col">#</th>
+              {rows[0].map((name, i) => <th scope="col" className={numeric[i] ? "numeric" : undefined} key={i}>
+                {useHeader ? name : t({ zh: "列 {n}", en: "Column {n}" }, { n: i + 1 })}
+              </th>)}
+            </tr></thead>
+            <tbody>{data.map((row, index) => <tr key={index}>
+              <th scope="row">{index + 1}</th>
+              {row.map((value, i) => <td className={numeric[i] ? "numeric" : undefined} key={i}>{value}</td>)}
+            </tr>)}</tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PreviewBody({ payload }: { payload: FilePreviewPayload }) {
   const t = useT();
+  const table = useMemo(() => payload.mode === "text"
+    ? delimitedPreview(payload.mediaType, payload.text ?? "", payload.textTruncated)
+    : null, [payload]);
   // object URL 的生命周期绑在组件上，不绑在 React Query 的缓存里：缓存被清掉
   // 的时机是库说了算的，而 revoke 晚了就是内存泄漏、早了图就变成裂图。
   // 缓存里放的是 blob（惰性数据），URL 在这里现造现销。
@@ -84,6 +127,8 @@ function PreviewBody({ payload }: { payload: FilePreviewPayload }) {
       </div>
     );
   }
+
+  if (table) return <DataPreview key={payload.path} rows={table} path={payload.path} source={payload.text ?? ""} />;
 
   if (payload.mode === "text") {
     return (

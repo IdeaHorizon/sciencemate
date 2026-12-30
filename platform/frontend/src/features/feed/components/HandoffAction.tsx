@@ -56,7 +56,7 @@ export function HandoffAction({
     return (
       <button
         type="button"
-        className="feed-action"
+        className="feed-action feed-discuss"
         title={fc("handoff.action.hint", lang)}
         onClick={() => setPicking(true)}
       >

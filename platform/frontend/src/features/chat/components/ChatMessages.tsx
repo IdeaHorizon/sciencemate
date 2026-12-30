@@ -230,7 +230,7 @@ export function ChatMessages({
                     </div>
                   ) : m.role !== "system" ? (
                     <>
-                      <span>{m.role === "assistant" ? t({ zh: "助手", en: "Assistant" }) : t({ zh: "你", en: "You" })}</span>
+                      {m.role === "user" && <span>{t({ zh: "你", en: "You" })}</span>}
                       <div className="message-body">
                         {/* 空 assistant 消息**不再**画三个跳动的点。
                             状态行（chat-transcript-status：Thinking / Analyzing tool

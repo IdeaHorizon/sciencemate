@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  Crosshair,
   CornerDownRight,
   FileText,
   GitBranch,
@@ -78,6 +79,7 @@ function StepNodeCard({
   const [findingExpanded, setFindingExpanded] = useState(false);
   const longFinding = (item.outcome?.length ?? 0) > 360;
   const title = nodeDisplayName(item.nodeType, lang);
+  const started = item.at ? new Date(item.at) : null;
   const isLive = item.status === "running" || Boolean(item.reviewingNow);
   const statusTone = isLive
     ? "is-live"
@@ -101,7 +103,7 @@ function StepNodeCard({
           ) : item.hasIssue ? (
             <AlertTriangle size={10} />
           ) : item.status === "completed" ? (
-            <Check size={10} strokeWidth={2.5} />
+            <Check size={12} strokeWidth={2.5} />
           ) : null}
         </span>
       </div>
@@ -140,6 +142,11 @@ function StepNodeCard({
               )}
             </div>
             <div className="rf-card-badges">
+              {started && Number.isFinite(started.getTime()) && (
+                <time dateTime={started.toISOString()} title={started.toLocaleString(lang === "zh" ? "zh-CN" : "en-US")}>
+                  {started.toLocaleTimeString(lang === "zh" ? "zh-CN" : "en-US", { hourCycle: "h23", hour: "2-digit", minute: "2-digit" })}
+                </time>
+              )}
               {item.review && item.review.tone === "pass" && (
                 <span className="rf-pill is-pass">{item.review.verdictLabel}</span>
               )}
@@ -321,6 +328,7 @@ function StepNodeCard({
 function DecisionNodeCard({ item }: { item: FlowDecisionItem }) {
   const t = useT();
   const isPending = item.status === "pending";
+  const showChoice = !isPending && item.source === "human_decision" && Boolean(item.chosenLabel);
   const toneClass = isPending
     ? "is-pending"
     : item.isAdjustment
@@ -351,13 +359,13 @@ function DecisionNodeCard({ item }: { item: FlowDecisionItem }) {
             <span className={`rf-pill ${toneClass}`}>
               {isPending
                 ? t({ zh: "等你拍板", en: "Needs decision" })
-                : item.chosenLabel ?? t({ zh: "已确认", en: "Decided" })}
+                : !showChoice && item.chosenLabel ? item.chosenLabel : t({ zh: "已确认", en: "Decided" })}
             </span>
           </div>
 
           <p className="rf-decision-question">{item.question}</p>
 
-          {item.chosenLabel && !isPending && item.source === "human_decision" && (
+          {showChoice && (
             <div className="rf-decision-outcome">
               <span className="rf-decision-choice-label">{t({ zh: "决定", en: "Choice" })}</span>
               <strong>{item.chosenLabel}</strong>
@@ -466,6 +474,7 @@ export function ResearchFlowView({
                 className="rf-focus-jump"
                 onClick={() => onJumpToId(liveFocus.activeStepId!)}
               >
+                <Crosshair size={13} aria-hidden />
                 {t({ zh: "定位", en: "Locate" })}
               </button>
             )}
@@ -571,7 +580,7 @@ export function ResearchFlowView({
             onClick={() => setFilter("all")}
           >
             {t({ zh: "完整流程", en: "Full flow" })}
-            {counts.totalSteps > 0 && <span>{counts.totalSteps}</span>}
+            {model.items.length > 0 && <span>{model.items.length}</span>}
           </button>
           <button
             type="button"

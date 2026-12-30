@@ -1605,8 +1605,9 @@ export function SessionWorkspace({
         enabled={mode === "api"}
         mainClassName="session-document-canvas"
         filesTab={{
-          render: () => (
+          render: (active) => (
             <SessionFilesPanel
+              active={active}
               projectId={projectId}
               sessionId={sessionId}
               onOpenFile={openWorkspaceFile}
@@ -1735,7 +1736,7 @@ export function SessionWorkspace({
           composer={<DraftComposer source={draftSource}>{renderComposer}</DraftComposer>}
           bodyOwnedByAccessory={(message) => message.id === pauseAnchorMessageId || message.id === localDraft?.id}
           renderMessageAction={mode === "api" ? message => (
-            <FeedbackButton target={messageTarget(projectId, sessionId, message, savedMessages.get(message.id))} />
+            <FeedbackButton compact target={messageTarget(projectId, sessionId, message, savedMessages.get(message.id))} />
           ) : undefined}
           renderMessageAccessory={(message) => {
             // 卡片只有**一个**渲染表达式（下面 `answerPrompt`），锚定与兜底
@@ -1775,8 +1776,8 @@ export function SessionWorkspace({
                   })}
                 >
                   <Route size={13} aria-hidden />
-                  {expanded ? t({ zh: "收起执行过程", en: "Hide execution" })
-                    : t({ zh: "查看执行过程", en: "Show execution" })}
+                  {expanded ? t({ zh: "收起执行记录", en: "Hide run log" })
+                    : t({ zh: "展开执行记录", en: "Show run log" })}
                 </button>
               ) : null;
               if (policy === "fold" && !expanded) return control;

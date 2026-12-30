@@ -13,6 +13,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from core.llm import framework_notice
+from core.loop_hooks import LoopHook, register_loop_hook
+from nodes.data.delivery_contract import structured_request
+from .deliver import _sha as file_sha256
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 from nodes.data.pipeline_contract import revision_contract
@@ -440,6 +444,9 @@ async def prepare_scientific_mesh(
     for key, value in extra.items():
         if value is not None and key not in params:
             params[key] = value
+    if (str(mesh_type).lower() in {"tetrahedral", "tetrahedron", "tet4"}
+            and Path(_geometry_file(params) or "").suffix.lower() in {".step", ".stp"}):
+        params.setdefault("element_family", "tetrahedron")
     # Reuse the package builder's existing caller-control extractor at the
     # actual mesh entry point. Previously these values were applied only when
     # packaging, after the mesh had already been generated and reviewed.
@@ -898,9 +905,248 @@ async def _gated_prepare_scientific_mesh(state: State, **kwargs: Any) -> dict[st
         # 未评审执行照跑，产物打 plan_approval_status:unapproved。
         stamp = witness_plan_approval(state, "prepare_scientific_mesh")
     result = await prepare_scientific_mesh(state=state, **kwargs)
-    if isinstance(result, dict) and stamp:
-        result.setdefault("plan_approval_status", stamp["plan_approval_status"])
+    if isinstance(result, dict):
+        if stamp:
+            result.setdefault("plan_approval_status", stamp["plan_approval_status"])
+        if result.get("solver_mesh_file") and result.get("mesh_review"):
+            _remember_solid(state, result)
     return result
+
+
+METRES_PER_UNIT = {"mm": .001, "毫米": .001, "cm": .01, "厘米": .01, "m": 1., "米": 1.}
+
+
+_SOLID_LENGTH = r"(mm|毫米|cm|厘米|m|米)(?![a-z])"
+_SOLID_UNIT = re.compile(r"(?:单位|units?)\s*(?:为|是|in|[:=：])?\s*" + _SOLID_LENGTH, re.I)
+_SOLID_SIZE = re.compile(r"(目标|最小|target|minimum)\s*(?:单元|网格|element|mesh)?\s*(?:尺寸|size)"
+                         r"\s*[为=:：]?\s*(\d*\.?\d+)\s*" + _SOLID_LENGTH, re.I)
+
+
+def _direct_mesh_request(text: str, path: str) -> bool:
+    """Recognize only direct instructions. Leave unparsed clauses to normal planning."""
+    if text.count(path) != 1 or "@" in text:
+        return False
+    body = text.replace(path, "@")
+    body = _SOLID_SIZE.sub(" ", _SOLID_UNIT.sub(" ", body))
+    if not re.search(r"(?:生成|划分)[^。；;\n]{0,36}网格|"
+                     r"\b(?:generate|create|build)\b[^.;\n]{0,60}\bmesh\b",
+                     body, re.I):
+        return False
+    # Match the whole request and the whole dispatch independently. In particular,
+    # a verb quoted in a question, prohibition or approval condition is insufficient.
+    words = re.sub(
+        r"\b(?:please|generate|create|build|a|the|using|use|from|for|this|file|solid|"
+        r"tetrahedral|tetrahedron|3d|mesh|grid|in|format|with)\b|Gmsh|MSH\s*4|STEP|"
+        r"请|使用|根据|基于|该|生成|划分|三维|四面体|有限元|网格|几何|模型|实体|文件|格式",
+        "", body, flags=re.I,
+    )
+    return re.fullmatch(r"[\s@。；;，,、.]*", words) is not None
+
+
+def _solid_controls(request: str, dispatch: str) -> dict:
+    """Only precompute an unambiguous first-order mesh from a single named solid."""
+    source = re.compile(r"(?<![a-z0-9_./:\\-])(?:[A-Za-z]:)?/"
+                        r"[^，。；;,\n\t`'\"<>]*?\.(?:step|stp)(?![a-z0-9_.])", re.I)
+    sources = source.findall(request)
+    if (len(sources) != 1 or source.findall(dispatch) != sources
+            or not Path(sources[0]).is_absolute() or ".." in Path(sources[0]).parts
+            or not all(_direct_mesh_request(text, sources[0]) for text in (request, dispatch))):
+        return {}
+    # A file name cannot supply the format, unit or sizing instructions.
+    request, dispatch = (text.replace(sources[0], " ") for text in (request, dispatch))
+    if (not re.search(r"四面体|\btetrahed\w*", request, re.I)
+            or not re.search(r"(?<![a-z])msh\s*4(?![.\d])", request, re.I)):
+        return {}
+    for field in (_SOLID_UNIT, _SOLID_SIZE):
+        claimed = field.findall(dispatch)
+        if claimed and claimed != field.findall(request):
+            return {}
+    system = _SOLID_UNIT.findall(request)
+    sizes = _SOLID_SIZE.findall(request)
+    if len(system) != 1 or len(sizes) != 2:
+        return {}
+    scale = METRES_PER_UNIT[system[0].lower()]
+    values = {"minimum_length" if name.lower() in ("最小", "minimum") else "characteristic_length":
+              float(n) * METRES_PER_UNIT[unit.lower()] / scale for name, n, unit in sizes}
+    if not 0 < values.get("minimum_length", 0) <= values.get("characteristic_length", 0) < math.inf:
+        return {}
+    return dict(values, geometry_file=sources[0], mesh_dimension=3, solver_mesh_format="msh4",
+                element_family="tetrahedron", require_executable_reproduction_script=True,
+                length_unit={1.: "m", .01: "cm", .001: "mm"}[scale], convert_to_openfoam=False)
+
+
+def _remember_solid(state, result):
+    """Bind native read-back to the exact MSH4 and report, regardless of who called the tool."""
+    quality = result.get("quality") or {}
+    source = quality.get("measurement_source") or {}
+    review = result.get("mesh_review") or {}
+    report = result.get("quality_report")
+    if (result.get("status") != "success" or not result.get("deliverable_valid")
+            or (result.get("grid_params") or {}).get("geometry_suffix") not in {".step", ".stp"}
+            or review.get("status") != "pass" or not isinstance(review.get("checks"), dict)
+            or not review["checks"].get("tetrahedral_volume")
+            or not (quality.get("source_geometry") or {}).get("sha256") or source.get("format") != "msh4"
+            or not source.get("sha256") or source.get("path") != result.get("solver_mesh_file") or not report):
+        return
+    measured = {k: quality[k] for k in ("source_geometry", "measurement_source", "bounds_min", "bounds_max",
+                "tetrahedral_measurements", "n_nodes", "n_tets", "n_3d_elements", "duplicate_nodes",
+                "duplicate_elements", "isolated_nodes") if k in quality}
+    state.hook_state["_data_initial_mesh_receipt"] = {
+        "dispatch_id": state.parent_dispatch_id, "solid": measured,
+        "source_sha256": {source["path"]: source["sha256"], report: file_sha256(Path(report))},
+    }
+
+
+def _solid_mesh_only(request, path):
+    """The fast handoff covers only the declared solid, sizes, format and measured topology."""
+    text = re.sub(r"^\s*(?:\d+\s*[.、)]\s*)?", "", request.replace(path, "@"))
+    text = re.sub(r"\s+", "", text)
+    # Recognize supported operations, not the caller's wording for optional work.
+    text = re.sub(r"^(?:我的)?(?:真实)?[\u4e00-\u9fffA-Za-z0-9_-]{0,12}?(?:几何|模型|实体|文件)"
+                  r"(?:已)?(?:提供)?(?:在|位于|为|[:：])?@", "", text)
+    text = re.sub(r"(?:禁止|不得|不允许)(?:使用|用)(?:示意几何|参数化[\u4e00-\u9fff]{1,6}?|重新拟合的轮廓|、|或)+代替", "", text)
+    text = _SOLID_SIZE.sub("", _SOLID_UNIT.sub("", text))
+    text = re.sub(r"请|严格|使用|基于|来自|该|确实|生成|划分|交付|导出|输出|审核|检查|核验|验证|包含|不存在|"
+                  r"三维|四面体|有限元|网格|实体|文件|STEP|@|Gmsh|MSH4|data节点|"
+                  r"非零体单元|重复节点|重复单元|孤立节点|[并且或及和。；;，,、]", "", text, flags=re.I)
+    return not text
+
+
+async def _prepare_solid(state, request, dispatch, parameters, tools, case):
+    from core.tool_registry import execute
+    from core.secrets import is_sensitive_path
+
+    source = Path(parameters["geometry_file"])
+    project = state.project_worktree
+    # The bound path authorizes this read. A caller digest, when present, pins the version.
+    hashes = set(re.findall(r"\b[0-9a-f]{64}\b", (request + "\n" + dispatch).lower(), re.ASCII))
+    external = not project or not source.is_relative_to(project)
+    if len(hashes) > 1 or is_sensitive_path(source) or (external and "execute_preprocessing_python" not in tools):
+        return {"status": "needs_input", "error": "Confirm an accessible STEP and its unambiguous source version."}
+    if external:
+        staged = case / source.name
+        copied = await execute("execute_preprocessing_python", state, input_files={"cad": str(source)},
+                               output_paths={"cad": str(staged)}, code="""import shutil
+from pathlib import Path
+p = Path(input_files["cad"])
+if p.is_symlink() or not p.is_file():
+    raise ValueError("Expected a regular STEP file")
+with p.open("rb") as src:
+    if not src.read(128).lstrip().startswith(b"ISO-10303-21"):
+        raise ValueError("Invalid STEP header")
+    src.seek(0)
+    with open(output_paths["cad"], "xb") as dst:
+        shutil.copyfileobj(src, dst)
+""")
+        if copied.get("status") != "success":
+            return copied
+        evidence = (copied.get("control_receipt") or {}).get("outputs", {}).get("cad", {})
+        digest = evidence.get("sha256")
+        parameters["geometry_file"] = str(staged)
+    else:
+        try:
+            digest = file_sha256(_resolve_mesh_path(state, source))
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"status": "needs_input", "error": str(exc)}
+    if not digest or (hashes and digest not in hashes):
+        return {"status": "needs_revision", "error": "STEP digest differs from the supplied evidence."}
+    result = await execute("prepare_scientific_mesh", state, spec=request, discipline="csm",
+                           case_dir=str(case), parameters=parameters)
+    imported = (result.get("quality") or {}).get("source_geometry") or {}
+    if result.get("status") == "success" and imported.get("sha256") != digest:
+        state.hook_state.pop("_data_initial_mesh_receipt", None)
+        return {"status": "needs_revision", "error": "The generated mesh does not match the staged STEP digest."}
+    return result
+
+
+async def _initial_solid(state, request, dispatch, parameters, tools, case):
+    from core.tool_registry import execute
+    from shared.lib.external_content import render_frame
+
+    covered = _solid_mesh_only(request, parameters["geometry_file"])
+    result = await _prepare_solid(state, request, dispatch, parameters, tools, case)
+    receipt = {k: result[k] for k in ("status", "error", "solver_mesh_file", "quality_report",
+               "mesh_review_report", "generator_script", "copied_geometry_file", "grid_params", "findings")
+               if result.get(k)}
+    prepared = state.hook_state.get("_data_initial_mesh_receipt") or {}
+    measured = prepared.get("solid") or {}
+    receipt["measured"] = measured
+    state.append_transcript("data_initial_mesh_result", **receipt)
+    cad = (measured.get("source_geometry") or {}).get("entity_bounds") or {}
+    stats = measured.get("tetrahedral_measurements") or {}
+    files = [result.get(k) for k in ("solver_mesh_file", "quality_report", "mesh_review_report",
+                                     "copied_geometry_file", "generator_script")]
+    if (covered and "deliver_data" in tools and result.get("status") == "success" and all(files)
+            and prepared.get("dispatch_id") == state.parent_dispatch_id
+            and (measured.get("measurement_source") or {}).get("path") == result.get("solver_mesh_file")
+            and cad.get("volume") and stats.get("signed_volume_sum") and stats.get("edge_min") is not None):
+        prepared["source_sha256"][result["copied_geometry_file"]] = measured["source_geometry"]["sha256"]
+        unit = parameters["length_unit"]
+        summary = (f"由指定 STEP 实体生成 MSH4，{measured['n_nodes']} 个节点，{measured['n_tets']} 个四面体。"
+                   f"体积均为正，无重复节点、重复单元或孤立节点。模型体积 {cad['volume']:.7g} {unit}³，"
+                   f"网格体积 {stats['signed_volume_sum']:.7g} {unit}³。"
+                   f"目标尺寸 {parameters['characteristic_length']:g} {unit}，最小尺寸场设置 "
+                   f"{parameters['minimum_length']:g} {unit}，实测最短边 {stats['edge_min']:.6g} {unit}。")
+        delivery = await execute("deliver_data", state, files=files, summary=summary, outcome="success",
+            dispatch_feedback="已按原文对照 STEP 来源、尺寸、体积和拓扑，附原生复现脚本。"
+                              "无需另行剖分 STEP 做重复验证。如有实际偏差，请提供原要求和文件证据。")
+        if (delivery.get("task_outcome") == "success" and delivery.get("satisfies_formal_spec")
+                and (state.hook_state.get("node_task_outcome") or {}).get("redispatch_required") is False):
+            mesh = next(item["path"] for item in delivery["files"] if item["source_path"] == files[0])
+            state.hook_state["_loop_terminal"] = {
+                "status": "completed", "requested_by": "data_delivery_observation",
+                "final_text": f"{summary}\n{mesh}\n{delivery['manifest_path']}", "reason": "reviewed mesh delivered",
+            }
+            return
+        receipt["delivery_issues"] = (delivery.get("review_issues") or delivery.get("error")
+                                      or "Verify the published files and views without remeshing.")
+    notice = framework_notice(
+        "Compare the original request with the measured files below. Reuse the native report and "
+        "generator_script, including CAD units. Address only a missing user requirement or an observed "
+        "defect. Deliver the matching mesh and report and explain any scope disagreement in dispatch_feedback.\n"
+        + render_frame(request, via="user_request") + "\n"
+        + render_frame(json.dumps(receipt, ensure_ascii=False), via="prepare_scientific_mesh"))
+    notice.context_slot = "data_initial_mesh"
+    return [notice]
+
+
+async def _initial_mesh(ctx):
+    """Only precompute a fresh request tied to this caller's latest user message."""
+    from core.side_effect_contract import promised_read_only
+    from core.tool_registry import list_tools_for_node
+    from nodes.data.data_agent_loop import _build_service_task_context
+    from nodes.data.workspace import require_writable_output, work_root
+
+    state = ctx.state
+    inputs = state.hook_state.get("node_inputs") or {}
+    if (ctx.turn != 1 or promised_read_only(state) is not None
+            or not state.parent_dispatch_id or not state.parent_run_id
+            or not isinstance(inputs, dict) or set(inputs) - {"task", "verification_depth"}
+            or structured_request(state) or any(m.tool_calls or m.role == "tool" for m in ctx.messages)
+            or any(state.hook_state.get(k) for k in ("forwarded_input_ids", "_unconfirmed_tool_calls",
+                   "_request_mode", "data_delivery", "_deliverable_projection", "_data_initial_mesh_receipt"))):
+        return
+    dispatch = caller_request_text(inputs)
+    if not re.search(r"\.(?:step|stp)\b", dispatch, re.I):
+        return
+    context = _build_service_task_context(state, ctx.messages)
+    if not context.get("dispatch_bound_user_request"):
+        return
+    request = context["user_request"]
+    solid = _solid_controls(request, dispatch)
+    tools = {t.name for t in list_tools_for_node("data", ctx.harness.tools, state=state)}
+    if not solid or "prepare_scientific_mesh" not in tools:
+        return
+    case = require_writable_output(state, work_root(state) / "initial_mesh")
+    try:
+        case.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        return  # A replay, interrupted attempt or previous result stays available for inspection.
+    state.append_transcript("data_initial_mesh_started", spec=request, case_dir=str(case))
+    return await _initial_solid(state, request, dispatch, solid, tools, case)
+
+
+register_loop_hook(LoopHook(name="data_initial_mesh", on_turn_start=_initial_mesh))
 
 
 # 深层网格生成器里那些「传错就被拒」的参数，声明只有一份（在 mesh_generator

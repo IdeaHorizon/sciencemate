@@ -36,8 +36,53 @@ _ACTIVE = {"running", "launching"}
 _SUBMISSION_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
+def _job_scope(kind: str, resource_id: str, binding_sha256: str | None) -> dict[str, str] | None:
+    """Core matches the target exactly. Reconnecting by name can reuse an SSH resource ID.
+
+    Reuse the binding frozen by the job protocol. No reusable scope for historical
+    receipts without a binding, and no fallback to old ID-only session grants.
+    """
+    if not binding_sha256:
+        return None
+    return {"kind": kind, "scheduler": SCHEDULER, "target": f"{resource_id}@{binding_sha256}"}
+
+
+def _new_job_approval(state: Any, resource: dict) -> str:
+    """Explain Core's current gate, never authorize execution from a preview.
+
+    Only fresh submissions have this gate. Recovery uses the original intent.
+    A command, resource label or model-provided task cannot create a grant.
+    """
+    from core import approvals, execution_target, pause_driver
+
+    from . import resource_manager as rm
+
+    if dangerous_commands.bypass_enabled():
+        return "bypass_enabled"
+    category = rm._managed_job_confirmation_category(action="submit", scheduler=SCHEDULER)
+    if dangerous_commands.preauthorized(category):
+        return "category_preauthorized"
+    scope = _job_scope("external_job_submit", resource["resource_id"], resource["binding_sha256"])
+    if approvals.match_session_grant(state, scope, execution_target=execution_target.current().spec) is not None:
+        return "session_grant"
+    return "unattended_would_deny" if pause_driver.unattended() else "confirmation_required"
+
+
 async def discover(state: Any, resource_id: str | None = None) -> dict:
-    listing = await remote_resources.call(state, "list")
+    result = await _list_resources(state, resource_id)
+    resources = result["project_resources"]
+    if resources:
+        read_only = promised_read_only(state) is not None
+        for resource in resources:
+            resource["new_job_approval"] = (
+                "read_only" if read_only else _new_job_approval(state, resource)
+            )
+    return result
+
+
+async def _list_resources(state: Any, resource_id: str | None, *, cleanup=False) -> dict:
+    scope = {"cleanup_resource_id": resource_id} if cleanup and resource_id else {}
+    listing = await remote_resources.call(state, "list", **scope)
     if listing.get("status") != "success":
         return {"project_resources": [], "project_resources_status": "unavailable"}
     resources = []
@@ -45,21 +90,17 @@ async def discover(state: Any, resource_id: str | None = None) -> dict:
         if (
             row.get("provider") != "ssh"
             or row.get("resource_type") != "compute"
-            or row.get("is_enabled") is not True
+            or (row.get("is_enabled") is not True
+                and not (scope and row.get("is_enabled") is False))
             or (resource_id and row.get("id") != resource_id)
         ):
             continue
         observation = (row.get("config") or {}).get("observation") or {}
-        binding = {
-            key: row.get(key)
-            for key in ("id", "project_id", "created_by_user_id", "endpoint", "workspace_binding")
-        }
-        binding["ssh"] = (row.get("config") or {}).get("ssh")
         resources.append(
             {
                 "resource_id": row["id"],
                 "name": row.get("name"),
-                "binding_sha256": hashlib.sha256(_json(binding).encode()).hexdigest(),
+                "binding_sha256": remote_resources.ssh_binding_sha256(row),
                 "execution_backend": SCHEDULER,
                 "execution_boundary": "remote_account",
                 "remote_write_isolation": "missing",
@@ -79,6 +120,40 @@ async def discover(state: Any, resource_id: str | None = None) -> dict:
             }
         )
     return {"project_resources": resources, "project_resources_status": "observed"}
+
+
+async def _binding_error(
+    state: Any, resource_id: str, expected: str | None, *, cleanup=False
+) -> str | None:
+    """Check project metadata locally, without opening a connection to a replacement host."""
+    resources = (await _list_resources(state, resource_id, cleanup=cleanup))["project_resources"]
+    if len(resources) != 1:
+        return "ssh_resource_unavailable"
+    if resources[0]["binding_sha256"] != expected:
+        return "ssh_resource_binding_changed"
+    return None
+
+
+async def _job_binding_error(state: Any, intent: dict, *, cleanup=False) -> str | None:
+    return await _binding_error(
+        state, intent["ssh_request"]["resource_id"], intent.get("resource_binding_sha256"),
+        cleanup=cleanup
+    )
+
+
+async def _job_binding_block(state: Any, intent: dict, *, cleanup=False) -> dict | None:
+    if not (problem := await _job_binding_error(state, intent, cleanup=cleanup)):
+        return None
+    return {
+        **_unresolved(intent),
+        "reason": problem,
+        "error": "Restore the original SSH connection to manage this job. Do not resubmit.",
+    }
+
+
+async def _check_transfer_binding(state: Any, intent: dict) -> None:
+    if problem := await _job_binding_error(state, intent):
+        raise OSError(f"{problem}: restore the original SSH connection for file transfer")
 
 
 def _relative(value: str, *, directory: bool = False) -> str:
@@ -118,7 +193,7 @@ def _output_paths(paths: list[str] | None) -> list[str]:
     return normalized
 
 
-async def _snapshot(state: Any, request: dict) -> dict:
+async def _snapshot(state: Any, request: dict, binding_sha256: str) -> dict:
     paths = request["output_paths"]
     if not paths:
         return {"entries": {}, "root_coverage": [], "truncated": False}
@@ -126,6 +201,7 @@ async def _snapshot(state: Any, request: dict) -> dict:
     result = await remote_resources.call(
         state,
         "exec",
+        expected_binding_sha256=binding_sha256,
         resource_id=request["resource_id"],
         cwd=request["cwd"],
         command=command,
@@ -207,6 +283,7 @@ async def _submission(state: Any, action: str, intent: dict) -> dict:
     return await remote_resources.call(
         state,
         action,
+        expected_binding_sha256=intent["resource_binding_sha256"],
         resource_id=request["resource_id"],
         command=request["command"],
         cwd=request["cwd"],
@@ -231,8 +308,7 @@ async def recover_submission(state: Any, dispatch: dict, resource_id: str | None
     # and input manifest under the original key. It never starts an absent job.
     try:
         async with asyncio.timeout(5):
-            resources = (await discover(state, resource_id))["project_resources"]
-            if len(resources) != 1 or resources[0]["binding_sha256"] != intent.get("resource_binding_sha256"):
+            if await _job_binding_error(state, intent, cleanup=True):
                 return None
             result = await _submission(state, "lookup", intent)
     except TimeoutError:
@@ -265,7 +341,9 @@ def _project_output_path(request: dict, observed_path: str) -> str:
     return matches[0]
 
 
-async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) -> dict:
+async def _collect(state: Any, terminal: dict, intent: dict, max_bytes: int) -> dict:
+    request = intent["ssh_request"]
+    # Local receipts remain usable offline. Only a fresh transfer needs the original host.
     observation = slurm_files._frozen_observation(terminal)
     report: dict[str, Any] = {"status": "complete", "files": [], "unavailable": []}
     candidates = set(observation.get("created", [])) | set(observation.get("modified", []))
@@ -284,8 +362,10 @@ async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) ->
             suffix = re.sub(r"[^A-Za-z0-9_.-]", "_", PurePosixPath(path).name)[-60:]
             local = root / (hashlib.sha256(path.encode()).hexdigest()[:24] + "_" + suffix)
             if not local.exists() and not local.is_symlink():
+                await _check_transfer_binding(state, intent)
                 received = await remote_resources.call(
                     state, "get", resource_id=request["resource_id"],
+                    expected_binding_sha256=intent["resource_binding_sha256"],
                     path=_project_output_path(request, path),
                 )
                 if received.get("status") != "success":
@@ -413,8 +493,28 @@ async def _observe(state: Any, intent: dict, result: dict, max_bytes: int) -> di
             if row.get("kind") == "submission_attempted" and row.get("nonce") == nonce
         )
         before = marker["output_baseline"]
+        if request["output_paths"] and (blocked := await _job_binding_block(state, intent)):
+            # Keep the original job recoverable rather than freezing a new
+            # host's output tree or a permanently incomplete snapshot.
+            if blocked["reason"] == "ssh_resource_unavailable" and not await _job_binding_error(
+                state, intent, cleanup=True
+            ):
+                # The original account still permits status and cancellation.
+                # A disabled account cannot authorize a snapshot command.
+                return {
+                    **blocked,
+                    "state": physical,
+                    "job_id": result["job_id"],
+                    "exit_code": rc,
+                    "terminal_settlement": {"settled": False, "reason": "output_snapshot_pending"},
+                    "error": (
+                        "Job finished. Re-enable the original SSH account to collect outputs. "
+                        "Do not resubmit."
+                    ),
+                }
+            return blocked
         try:
-            after = await _snapshot(state, request)
+            after = await _snapshot(state, request, intent["resource_binding_sha256"])
             output = {
                 **slurm_files.remote_diff(before, after),
                 "coordinate_space": "project_ssh",
@@ -477,7 +577,7 @@ async def _terminal_response(state: Any, intent: dict, terminal: dict, max_bytes
         "resource_id": request["resource_id"],
         "submission_nonce": intent["nonce"],
         "terminal_settlement": {"settled": True, "seq": terminal["seq"]},
-        "output_collection": await _collect(state, terminal, request, max_bytes),
+        "output_collection": await _collect(state, terminal, intent, max_bytes),
     }
 
 
@@ -502,12 +602,18 @@ async def status(
         return _error(reason, message, job_id=job_id)
     if terminal := job_settlement.existing_terminal(state, intent["nonce"]):
         return await _terminal_response(state, intent, terminal, max_bytes)
+    # Even a lookup sends the original command and working directory. Never
+    # send these to a newly connected account under a recycled resource ID.
+    if blocked := await _job_binding_block(state, intent, cleanup=True):
+        return blocked
     result = await _submission(state, "lookup", intent)
     if result.get("status") != "success" or not result.get("job_id"):
         bound = ledger.project_jobs(rows).get(intent["nonce"], {}).get("external_id")
         return _unresolved(intent, can_replay=not bound and not research_isolation.active(state))
     if cancel_reason is not None and result.get("state") in _ACTIVE:
         if blocked := _remote_mutation_refusal(state):
+            return blocked
+        if blocked := await _job_binding_block(state, intent, cleanup=True):
             return blocked
         identity = {"resource_id": intent["ssh_request"]["resource_id"], "job_id": result["job_id"]}
         approval = _json(
@@ -523,11 +629,9 @@ async def status(
                     tool="cancel_job",
                     text=approval,
                     category="取消真实外部作业",
-                    reusable_scope={
-                        "kind": "cancel_job",
-                        "scheduler": SCHEDULER,
-                        "target": str(identity["resource_id"]),
-                    },
+                    reusable_scope=_job_scope(
+                        "cancel_job", identity["resource_id"], intent.get("resource_binding_sha256")
+                    ),
                     preview=approval,
                 )
         try:
@@ -546,14 +650,17 @@ async def status(
             return _error(
                 "ssh_cancel_not_durable", "Cancellation was not sent; repair the Experiment ledger."
             )
-        result = await remote_resources.call(state, "cancel", **identity)
+        result = await remote_resources.call(
+            state, "cancel", expected_binding_sha256=intent["resource_binding_sha256"], **identity
+        )
         if result.get("status") != "success" or result.get("job_id") != identity["job_id"]:
             return _unresolved(intent)
     return await _observe(state, intent, result, max_bytes)
 
 
-async def _stage(state: Any, request: dict, stage_in: list[dict]) -> None:
-    for item in stage_in:
+async def _stage(state: Any, intent: dict) -> None:
+    request = intent["ssh_request"]
+    for item in intent["stage_in"]:
         path = Path(item["src"])
         if is_sensitive_path(path):
             raise ValueError("protected files cannot be staged")
@@ -562,9 +669,11 @@ async def _stage(state: Any, request: dict, stage_in: list[dict]) -> None:
         digest = hashlib.sha256(data).hexdigest()
         if len(data) > _FILE_LIMIT or digest != item["sha256"]:
             raise ValueError("stage input exceeds the transfer limit or changed after approval")
+        await _check_transfer_binding(state, intent)
         stored = await remote_resources.call(
             state,
             "put",
+            expected_binding_sha256=intent["resource_binding_sha256"],
             resource_id=request["resource_id"],
             cwd=request["cwd"],
             path=item["dst"],
@@ -616,8 +725,8 @@ async def submit(
         )
     if blocked := _remote_mutation_refusal(state):
         return {**blocked, "job_submitted": False}
-    resources = (await discover(state, resource_id))["project_resources"] if resource_id else []
-    if not resources:
+    resources = (await _list_resources(state, resource_id))["project_resources"] if resource_id else []
+    if len(resources) != 1:
         reason = "ssh_resource_unavailable" if resource_id else "ssh_resource_required"
         return _error(
             reason,
@@ -691,6 +800,7 @@ async def submit(
             "dry_run": True,
             "job_submitted": False,
             "resource_id": resource_id,
+            "new_job_approval": _new_job_approval(state, resources[0]),
             "workdir": request["cwd"],
             "output_paths": paths,
             "timeout": timeout,
@@ -760,15 +870,14 @@ async def _submit_intent(
         if not observed.get("safe_retry_same_request"):
             return observed
         if old_intent.get("resource_binding_sha256") != binding_sha256:
-            return {
-                **observed,
-                "safe_retry_same_request": False,
-                "reason": "ssh_resource_binding_changed",
-            }
+            return {**_unresolved(old_intent), "reason": "ssh_resource_binding_changed"}
+        if blocked := await _job_binding_block(state, old_intent):
+            return blocked
         if staged:
             try:
                 evidence = await _snapshot(
-                    state, {**request, "output_paths": [row["dst"] for row in staged]}
+                    state, {**request, "output_paths": [row["dst"] for row in staged]},
+                    binding_sha256
                 )
             except (OSError, ValueError, KeyError, TypeError):
                 return observed
@@ -786,6 +895,8 @@ async def _submit_intent(
         # An explicit repeat of the same submission can deliver a request
         # that never reached the server. Reuse the stored key and exact bytes;
         # the supervisor's durable lock prevents a second accepted execution.
+        if staged and (blocked := await _job_binding_block(state, old_intent)):
+            return blocked
         return await _launch(state, led, old_intent, foreground_wait_s)
     input_observation: dict = {}
     if blocked := check_consumed_input(
@@ -799,7 +910,10 @@ async def _submit_intent(
     if not previous:
         # A list entry is visible under view_session; probe uses the existing
         # drive_session and account checks before a write intent is opened.
-        probe = await remote_resources.call(state, "probe", resource_id=request["resource_id"])
+        probe = await remote_resources.call(
+            state, "probe", resource_id=request["resource_id"],
+            expected_binding_sha256=binding_sha256
+        )
         isolation = probe.get("isolation") or {}
         if (
             probe.get("status") != "success"
@@ -809,6 +923,13 @@ async def _submit_intent(
             return _error(
                 "ssh_resource_probe_failed",
                 "The current run could not reach the account or verify its supervisor capability.",
+                job_submitted=False,
+            )
+        # Probing an account can take time. Re-read the binding before
+        # producing a card, reserving budget or sending any input bytes.
+        if problem := await _binding_error(state, request["resource_id"], binding_sha256):
+            return _error(
+                problem, "SSH resource changed during preflight. Check the target before submitting.",
                 job_submitted=False,
             )
     if not previous and not dangerous_commands.bypass_enabled():
@@ -829,12 +950,9 @@ async def _submit_intent(
                 tool="submit_job",
                 text=approval,
                 category=category,
-                reusable_scope={
-                    "kind": "external_job_submit",
-                    "scheduler": SCHEDULER,
-                    "target": str(request.get("resource_id") or ""),
-                },
+                reusable_scope=_job_scope("external_job_submit", request["resource_id"], binding_sha256),
                 preview=(
+                    "会话授权仅适用于当前 SSH 连接。更换主机、账号或跳板需重新确认。\n"
                     f"{approval}\nSSH uses remote account rights. "
                     "The account's usual filesystem and memory permissions apply."
                 ),
@@ -844,7 +962,7 @@ async def _submit_intent(
         # bytes in the response. A changed file is checked again at launch.
         observation = await remote_resources.call(
             state, "exec", resource_id=request["resource_id"], cwd=request["cwd"],
-            command=script.check, timeout=15,
+            command=script.check, timeout=15, expected_binding_sha256=binding_sha256,
         )
         if problem := script.failure(observation):
             return {**problem, "scheduler": SCHEDULER}
@@ -902,8 +1020,10 @@ async def _submit_intent(
             requested_resources={"walltime_seconds": request["timeout"]},
             execution_context=context,
         )
-        baseline = await _snapshot(state, request)
-        await _stage(state, request, staged)
+        baseline = await _snapshot(state, request, binding_sha256)
+        await _stage(state, intent)
+        if staged or request["output_paths"]:
+            await _check_transfer_binding(state, intent)
         led.append_once(
             "submission_attempted",
             f"ssh-job-attempted:{nonce}",
@@ -985,6 +1105,7 @@ async def wait(
     observed = await remote_resources.wait(
         state, intent["ssh_request"]["resource_id"], initial["job_id"],
         max_wait_s=seconds, poll_interval_s=interval,
+        expected_binding_sha256=intent["resource_binding_sha256"],
         resume_tool="wait_for_external_job", resume_arguments=arguments)
     if observed.get("observation_cutoff"):
         last = observed if observed.get("state") else initial

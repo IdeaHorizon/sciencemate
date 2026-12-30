@@ -78,13 +78,18 @@ def iter_located(worktree: Path | str | None) -> Iterator[tuple[dict[str, Any], 
     路径一起给出，是因为消费方普遍需要它（简报要给用户一个能直接打开的坐标）。
     历史版本也指向 head：那才是当前版本，"详读哪份"永远是它。
     """
+    for record, read, path in _located_headers(worktree):
+        yield {**record, "content": read() or ""}, path
+
+
+def _located_headers(worktree):
     if not worktree:
         return
     from core.ledger import workspace_store
 
     root = Path(worktree)
     store = workspace_store(root)
-    head = store.head(HEAD_STEM)
+    head = store.head(HEAD_STEM, include_saves=False)
     if head is None or head.artifact_type != "research_state":
         return
     if (head.produced_by_node_type
@@ -94,8 +99,8 @@ def iter_located(worktree: Path | str | None) -> Iterator[tuple[dict[str, Any], 
         # 是因为读的一侧不该信任写的一侧永远守规矩。
         return
     head_path = store.abs_path(head)
-    for record in store.versions(HEAD_STEM):
-        yield record, head_path
+    for record, read in store.version_headers(HEAD_STEM):
+        yield record, read, head_path
 
 
 def iter_records(worktree: Path | str | None) -> Iterator[dict[str, Any]]:
@@ -118,14 +123,40 @@ def latest_located(
     from core.study_history import working_study_scope
 
     scope = working_study_scope(state) if research_issues.enabled(state) else None
-    best: tuple[int, dict[str, Any], Path] | None = None
-    for record, path in iter_located(worktree):
-        if scope and metadata_of(record).get("working_study_scope") != scope:
-            continue
-        version = version_of(record)
-        if version >= 1 and (best is None or version >= best[0]):
-            best = (version, record, path)
-    return best
+
+    from core.ledger import indexed_ledger_reads
+
+    best = None
+    with indexed_ledger_reads():
+        for record, read, path in _located_headers(worktree):
+            if scope and metadata_of(record).get("working_study_scope") != scope:
+                continue
+            version = version_of(record)
+            if version >= 1 and (best is None or version >= best[0]):
+                best = version, record, read, path
+    if best is None:
+        return None
+    version, record, read, path = best
+    return version, {**record, "content": read() or ""}, path
+
+
+def _state_headers(state):
+    """Deduplicate by logical version before applying the tool's study filter."""
+    from core.ledger import indexed_ledger_reads
+
+    worktree = getattr(state, "project_worktree", None)
+    if not worktree:
+        return versions_for_state(state), {}
+    with indexed_ledger_reads():
+        selected = {version_of(record): (record, read)
+                    for record, read, _ in _located_headers(worktree) if version_of(record) >= 1}
+    headers = sorted((v, record) for v, (record, _) in selected.items())
+    return headers, {v: read for v, (_, read) in selected.items()}
+
+
+def metadata_versions(state):
+    """For consumers of version identity and structured fields only."""
+    return _state_headers(state)[0]
 
 
 def versions_for_state(state: Any) -> list[tuple[int, dict[str, Any]]]:
@@ -140,7 +171,7 @@ def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
     """Read-only projection shared by the node tool and context renderer."""
     from core import research_issues
 
-    versions = versions_for_state(state)
+    versions, readers = _state_headers(state)
     ongoing = research_issues.enabled(state)
     if ongoing:
         versions = research_issues.scoped_versions(state, versions)
@@ -171,7 +202,7 @@ def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
         "verdict":meta.get("verdict"), "hypotheses":meta.get("hypotheses") or [],
         "gaps":meta.get("gaps") or [], "next_steps":meta.get("next_steps") or [],
         "completed_experiments":meta.get("completed_experiments") or [],
-        "content":str(record.get("content") or ""),
+        "content":str((readers[picked_version]() if readers else record.get("content")) or ""),
     }
 
 

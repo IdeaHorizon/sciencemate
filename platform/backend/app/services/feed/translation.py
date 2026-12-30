@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.database import get_session_factory
 from app.models.user import User
-from app.services.feed import bridge, curation
+from app.services.feed import bridge, curation, pool_cache
 from app.services.model_backends import credential_is_optional, resolved_api_key, select_effective_backend
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,15 @@ def _permitted(card, user):
 
 
 class FeedTranslationWorker:
+    # External catalog edits (e.g. changes to the local translation index)
+    # can bypass ORM hooks. Recheck periodically even without a new revision.
+    RECONCILE_SECONDS = 600
+    RETRY_SECONDS = 300
+
     def __init__(self):
+        # Only retain the revision and deadline for exhausted queues. No stale
+        # paper text, permission decision or model credential survives a tick.
+        self._idle: dict[str, tuple[str, float]] = {}
         self.retry_after: dict[tuple[str, str], float] = {}
         self.semaphore = asyncio.Semaphore(max(1, min(settings.feed_translation_concurrency, 8)))
 
@@ -57,30 +65,60 @@ class FeedTranslationWorker:
         attempted = 0
         now = time.monotonic()
         self.retry_after = {key: until for key, until in self.retry_after.items() if until > now}
+        active = {str(uid) for uid in user_ids}
+        self._idle = {uid: state for uid, state in self._idle.items() if uid in active}
         for user_id in user_ids:
+            owner = str(user_id)
             async with factory() as db:
                 user = await db.get(User, user_id)
+                if not user or not user.is_active:
+                    continue
+                # Check BEFORE building either pool. A change during the build
+                # cannot be acknowledged until the next pass observes it.
+                revision, _ = await pool_cache.input_keys(db, user, "translation-work")
+                now = time.monotonic()
+                previous = self._idle.get(owner)
+                if previous and previous[0] == revision and now < previous[1]:
+                    continue
+                self._idle.pop(owner, None)
                 backend = await select_effective_backend(db, user, role=bridge.REASONING_ROLE)
                 # 自建端点（填了 base_url）不鉴权是正常形态，和 bridge 同一个判据（credential_is_optional）。
                 if backend is None or not (resolved_api_key(backend) or credential_is_optional(backend)):
                     continue
                 pool = await feed_today(limit=1000000, offset=0, ready_only=False, user=user, db=db)
-                def candidates(view):
-                    return [
-                        card for card in view.feed
-                        if _permitted(card, user) and not translation_ready(card.item)
-                        and self.retry_after.get((str(user_id), source_key(card.item)), 0) <= now
-                    ]
-
                 preparing = await preparing_translation_pool(user, db)
-                early = candidates(preparing)[:3]
+                next_check = now + self.RECONCILE_SECONDS
+                seen = set()
+
+                def candidates(view, limit):
+                    nonlocal next_check
+                    result = []
+                    for card in view.feed:
+                        if not _permitted(card, user) or translation_ready(card.item):
+                            continue
+                        key = source_key(card.item)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        retry = self.retry_after.get((owner, key), 0)
+                        if retry > now:
+                            next_check = min(next_check, retry)
+                            continue
+                        result.append(card)
+                        if len(result) == limit:
+                            break
+                    return result
+
                 capacity = 3 * max(1, min(settings.feed_translation_concurrency, 8))
-                batch = candidates(pool)[:capacity]
-                if early and (capacity > 3 or not batch):
-                    batch = batch[:max(0, capacity - len(early))] + early
+                batch = candidates(pool, capacity)
+                if capacity > 3 or not batch:
+                    early = candidates(preparing, 3)
+                    batch = batch[:capacity - len(early)] + early
                 await db.commit()
             if not batch:
+                self._idle[owner] = revision, next_check
                 continue
+
             async def translate_batch(cards):
                 async with self.semaphore:
                     part = []
@@ -93,8 +131,9 @@ class FeedTranslationWorker:
                             part = [card.item for card in cards if _permitted(card, current_user)]
                             if not part:
                                 return 0
+                            retry_at = started + self.RETRY_SECONDS
                             for item in part:
-                                self.retry_after[(str(user_id), source_key(item))] = started + 300
+                                self.retry_after[(owner, source_key(item))] = retry_at
                             payload = LiteratureTranslateIn(papers=[{
                                 "key": str(item.id), "title": item.title[:1000],
                                 "abstract": (item.summary or "")[:50000] or None,

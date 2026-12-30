@@ -25,6 +25,7 @@ from app.models.feed import FeedSource, FeedSourceKind
 from app.models.user import User
 from app.services.feed import collectors, discovery, ingest
 from app.services.feed.collectors import CollectorError
+from app.services.feed.desktop import DesktopQueue, queue_path
 from app.services.harness_contract import HarnessContractUnavailable
 from app.services.say import in_both_languages
 
@@ -63,6 +64,7 @@ class FeedCollector:
         self._translation_task: asyncio.Task[None] | None = None
         self._journal_cover_task: asyncio.Task[None] | None = None
         self._journal_browser_task: asyncio.Task[None] | None = None
+        self._desktop: DesktopQueue | None = None
         self._stop = asyncio.Event()
         self._subscription_wakeup = asyncio.Event()
         self._project_wakeup = asyncio.Event()
@@ -115,6 +117,10 @@ class FeedCollector:
 
     def request_subscription_refresh(self) -> bool:
         """Wake the worker after preferences commit; saved follows are its queue."""
+        if not settings.feed_collector_enabled or not settings.feed_external_fetch_enabled:
+            return False
+        if self._desktop and self._desktop.handle is None:
+            return self._desktop.forward("subscriptions")
         if not self.start_subscriptions():
             return False
         self._subscription_wakeup.set()
@@ -124,6 +130,8 @@ class FeedCollector:
         """Resume opted-in project work without starting general public crawls."""
         if not settings.feed_collector_enabled or not settings.feed_external_fetch_enabled:
             return False
+        if self._desktop and self._desktop.handle is None:
+            return self._desktop.forward("projects")
         self._stop.clear()
         for attribute, run, name in (
             ("_project_task", self._run_projects, "feed-project-collector"),
@@ -135,6 +143,19 @@ class FeedCollector:
                 setattr(self, attribute, asyncio.create_task(run(), name=name))
         self._project_wakeup.set()
         return True
+
+    async def start_desktop(self) -> bool:
+        if self._desktop is not None:
+            return self._desktop.handle is not None
+        path = queue_path()
+        if path is None:
+            return await self.resume_saved_subscriptions()
+        self._desktop = DesktopQueue(self, path)
+        try:
+            return await self._desktop.start()
+        except BaseException:
+            await self.stop()
+            raise
 
     async def resume_saved_subscriptions(self) -> bool:
         """On desktop restart, resume only work the user has explicitly requested."""
@@ -161,6 +182,8 @@ class FeedCollector:
         退出，而那条 DB 事务的收尾要么没跑要么跑了一半 —— 关机路径上的错误
         最难查，因为它们只在关机时出现。
         """
+        if self._desktop is not None:
+            await self._desktop.stop_monitor()
         self._stop.set()
         self._subscription_wakeup.set()
         self._project_wakeup.set()
@@ -184,6 +207,9 @@ class FeedCollector:
                 if not worker.cancelling():
                     worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+        if self._desktop is not None:
+            self._desktop.release()
+            self._desktop = None
 
     async def _run(self) -> None:
         while not self._stop.is_set():

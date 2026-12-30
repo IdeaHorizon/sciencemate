@@ -8,6 +8,7 @@ from app.services.model_backends import (
     resolve_session_role_bindings,
     role_delivery_payload,
 )
+from app.services.research_recovery import apply_worker_standby
 from app.services.sessions import get_session
 
 
@@ -33,6 +34,7 @@ def install_worker_model_resolver(context, *, user_id, project_id, session_id):
                 raise HTTPException(403, "Model account owner no longer exists")
             _, session = await get_session(db, user, project_id, session_id)
             bindings = await resolve_session_role_bindings(db, user, session)
+            await apply_worker_standby(db, user, session, bindings)
             return role_delivery_payload(bindings)
 
     model_roles.set_resolver(resolve)

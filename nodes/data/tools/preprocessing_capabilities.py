@@ -409,6 +409,72 @@ sys.addaudithook(_data_gmsh_batch)
 """
 
 
+def _mesh_script_attempt(state, code, cwd, inputs, context):
+    """Identify one local mesh script launch, independent of wrapper logging and timeout."""
+    from core.project_workspace import working_directory
+    from core.secrets import is_sensitive_path
+
+    if "subprocess.run" not in code or ".py" not in code:
+        return None
+    try:
+        tree = ast.parse(code)
+        if any(not isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Assign, ast.Expr)) for stmt in tree.body):
+            return None
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) not in {"print", "os.path.join"}]
+        if (len(calls) != 1 or len(calls[0].args) != 1 or ast.unparse(calls[0].func) != "subprocess.run"
+                or not any(getattr(stmt, "value", None) is calls[0] for stmt in tree.body)):
+            return None
+        call = calls[0]
+        literals = {}
+
+        def literal(node):
+            if isinstance(node, ast.Name):
+                return literals[node.id]
+            if isinstance(node, ast.Attribute) and ast.unparse(node) == "sys.executable":
+                return "sys.executable"
+            if isinstance(node, (ast.List, ast.Tuple)):
+                return [literal(item) for item in node.elts]
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "os.path.join" and not node.keywords:
+                return os.path.join(*(literal(part) for part in node.args))
+            return ast.literal_eval(node)
+
+        for stmt in tree.body:
+            if getattr(stmt, "value", None) is call:
+                break
+            if isinstance(stmt, ast.Assign):
+                if not all(isinstance(target, ast.Name) for target in stmt.targets):
+                    return None
+                value = literal(stmt.value)
+                literals.update((target.id, value) for target in stmt.targets)
+        argv = literal(call.args[0])
+        if (not isinstance(argv, (list, tuple)) or len(argv) < 2
+                or not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?|sys\.executable", Path(argv[0]).name)
+                or Path(argv[1]).suffix != ".py"):
+            return None
+        options = {k.arg: literal(k.value) for k in call.keywords if k.arg != "timeout"}
+        if None in options or options.get("shell"):
+            return None
+        case = cwd / options.get("cwd", "")
+        meshes = [case / arg for arg in argv[2:] if Path(arg).suffix.lower() in {".msh", ".step", ".stp"}]
+        if not meshes:
+            return None
+        meshes.extend(case / arg for arg in argv[2:] if Path(arg).suffix.lower() == ".geo")
+        files = [case / argv[1], *meshes, *(cwd / path for path in inputs.values())]
+        workspace = working_directory(state, create=False).resolve()
+        stamps = []
+        for path in files:
+            path = path.resolve()
+            if not path.is_relative_to(workspace) or is_sensitive_path(path) or not path.is_file():
+                return None
+            info = path.stat()
+            stamps.append((str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        evidence = [argv, options, str(cwd), stamps, inputs, context]
+        return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    except (KeyError, OSError, TypeError, ValueError, SyntaxError, ProjectWorkspaceError, RecursionError):
+        return None
+
+
 async def execute_preprocessing_python(
     state: State,
     code: str = "",
@@ -417,6 +483,7 @@ async def execute_preprocessing_python(
     output_paths: dict[str, str] | None = None,
     input_files: dict[str, str] | None = None,
     script_asset: str = "",
+    retry_evidence: str = "",
     input_metadata: dict[str, dict[str, Any]] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
@@ -491,6 +558,15 @@ async def execute_preprocessing_python(
     execution_id = hashlib.sha256(json.dumps({"code": code, "runtime": runtime_reference,
         "inputs": input_files or {}, "metadata": input_metadata or {}, "outputs": output_paths or {}},
         sort_keys=True).encode()).hexdigest()
+    attempt = _mesh_script_attempt(state, code, effective_cwd, input_files or {},
+                                   (runtime_reference, input_metadata, output_paths))
+    last_timeout = state.hook_state.get("_data_mesh_script_timeout") or {}
+    if (attempt and last_timeout.get("signature") == attempt
+            and (not retry_evidence.strip() or retry_evidence == last_timeout.get("evidence"))):
+        return {"status": "needs_revision", "error_code": "unchanged_mesh_script_timeout",
+                "error": "The same Python script already timed out on these mesh files. Inspect its traversal "
+                         "and progress, and reuse the existing mesh. Supply retry_evidence for a verified change "
+                         "in execution conditions or measured progress that warrants a longer run."}
     try:
         # A writable cwd does not authorize replacing a protected child file.
         # Validate the resolved target, but unlink only this receipt entry: an
@@ -579,6 +655,7 @@ async def execute_preprocessing_python(
             result["runtime_environment_ref"] = runtime_reference
         if source_file:
             result["source_file"] = source_file
+    timed_out = result.get("status") == "timeout"
     if result.get("status") == "error" and environment_path.is_file():
         try:
             environment = json.loads(environment_path.read_text(encoding="utf-8"))
@@ -588,6 +665,7 @@ async def execute_preprocessing_python(
                                             "input_files": input_files or {}, "output_paths": output_paths or {}}
                 state.hook_state["_data_python_environment"] = environment
                 failure = environment.get("exception") or {}
+                timed_out = environment.get("phase") == "processing" and failure.get("type") == "TimeoutExpired"
                 module = str(failure.get("missing_module") or "").split(".", 1)[0]
                 dependency = _RUNTIME_IMPORT_TO_PACKAGE.get(module.casefold()) or next((
                     name for name in runtime_dependencies
@@ -611,6 +689,11 @@ async def execute_preprocessing_python(
                     ))
         except (OSError, ValueError):
             pass
+    if attempt and timed_out:
+        state.hook_state["_data_mesh_script_timeout"] = {"signature": attempt, "evidence": retry_evidence}
+    elif (attempt and result.get("status") == "success" and last_timeout.get("signature") == attempt
+          and state.hook_state.get("_data_mesh_script_timeout") == last_timeout):
+        state.hook_state.pop("_data_mesh_script_timeout", None)
     if result.get("status") != "success" or output_paths is None:
         if result.get("status") != "success":
             state.append_transcript("preprocessing_python_failure", error=result.get("error"),
@@ -1377,6 +1460,8 @@ register_tool(
                 "code": {"type": "string"},
                 "script_asset": {"type": "string", "minLength": 1,
                                  "description": "Logical ID of a Python script in step inputs, generated by an upstream text writer or provided locally. Use instead of inline code."},
+                "retry_evidence": {"type": "string",
+                    "description": "For a timed-out mesh script only: observed progress or a verified change in runtime conditions. A larger timeout alone is insufficient."},
                 "timeout": {"type": "integer", "default": 300, "minimum": 1, "maximum": 7200},
                 "cwd": {"type": "string"},
                 "input_files": {

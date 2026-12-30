@@ -29,12 +29,32 @@ Core 字段缺席在 A 投影中记录 `prereg_status=omitted`，并保留 `task
 
 没有 active 请求且无强制 fallback 政策时，普通已有 dataset 在同一次执行调用中自动做结构检查：读取显式 ID 的当前 record、记录版本/内容身份与 producer，检查包目录、manifest JSON 对象及 lineage/downstream contract 字段。它不是 Core 的派发精确绑定，也不证明 manifest 每项、payload 全字节或科学适用性；记录 `structure_checked`、`formal_verification=not_performed`、`task_fit=not_evaluated`，限制随 B 与 C 保留。不存在或结构损坏的显式包只阻止该次消费，修复后可重试；不要求补登记请求或重跑 Data。已有 active/formal/fallback 请求仍按原来源和验收规则处理，不回落普通包路径。包能被宿主检查不等于执行器具备读取权限，Core 的真实路径边界仍适用。
 
+接单先区分独立的数据交付和实验所需的中间输入。前者由调用方交 Data，后者由
+Experiment 对照已有材料，只委托确实缺少的专业获取或制备工作。调用方已交接的
+补缺任务沿原来源、授权和预算继续。原动作未明先对账。调查可用性、运行样例和
+正式取数按各自目标验收，不能用渠道、索引或代码包证明取得了要求的观测。
+
+两条路线共用 `inspect_dataset_package` 的逐项事实。已有包范围不明时，
+`verify_dataset_consumption(dataset_artifact_id=..., inspect_files=[...])` 只读比较相对名，
+不创建请求、不写入验收、不改变实际消费时的检查。已登记请求仍用 `spec_id` 全单核验，
+不能传短名单缩小原请求。上游的普通资产不能凭名称相同冒认为本轮直属 Data 交付。
+交付和复核回执里的 `asset_review` 只统计本次比对中归 Data 的成员，另列外部负责项；
+未匹配可能源于缺件、声明不符或无法核实。旧包检查声明与实际相对路径，允许唯一的
+分阶段布局；逐文件交付核对文件名与已记录的字节摘要。两者都不替代实际读入、
+单位、时空覆盖和用途核验，也不将模型提供的观察清单升格为研究契约。
+
 已登记 Data 请求的历史 `verified` 也不是永久有效的文件快照。消费前复用首次验收的
 同一只读检查：沿原来源规则选择 record；有 managed receipt 时仍核对原 child/producer
 与请求/派发 payload 身份，再检查当前结构与所请求资产。
 历史验收不被清账；当前检查随该 action/intent 保存，损坏只阻止本次消费，修复后直接重试。
 不新增模型验收手续，不重跑 Data，不替 Data 重建 manifest 成员文件 hash 或领域 schema 协议；
 当前 artifact record 身份不等于 payload 字节不变，包修复后也不因此声明科学适用性已重验。
+
+验收成功落账后，回执提供可直接传给执行工具的 `input_package_bindings`。从首次计算起
+只选该动作实际需要的映射。不从最近一次验收推断未声明的输入，也不为补绑定重算。
+收尾从当前交付物的内容生产动作投影所选数据包的身份和检查级别，单列为输入引用。
+后续仅改变文件身份的动作不能补写原生产动作的绑定。引用不证明程序实际读取，也不抵扣
+既定输出要求。历史交付缺少此项时保留原记录，不能用当前账本补造。
 
 **纠正与换任务分开**：同一合同绑定的同一 artifact@version@hash 从不可用变可用，框架自动重评并追加观察，不要求模型办修复手续、不重跑动作。新合同 digest 则必须由 Core 正式选择；当前 Core resume 只接受原身份，因此现有合法出口是父编排器按新版合同 fresh 派发。节点不得扫描后继合同代替授权，不把 mutable scope/cache 当任务 owner。节点账本中的 A 是对已选任务的持久索引，不是替代 Core 合同的第二本授权账。旧 acceptance receipt 在迁移期只作下层接口适配，必须与同一精确合同一致；S1d 撤除旧消费者后同时删除适配，不能长期双权威。
 

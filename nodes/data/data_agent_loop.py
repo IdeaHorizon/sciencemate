@@ -34,7 +34,9 @@ from nodes.data.review.gate_registry import quality_gates_complete as _quality_g
 # Match only a whole control message. A message such as "继续，但改成翼型"
 # contains a new requirement and must retain the normal amendment precedence.
 _CONTINUATION_ONLY_RE = re.compile(
-    r"(?:请\s*)?(?:继续|重试|接着)(?:\s*(?:执行|运行|完成))?"
+    r"继续上次任务，先核对已有成果和已提交作业"
+    r"|Continue the previous task\. Check existing results and submitted jobs first"
+    r"|(?:请\s*)?(?:继续|重试|接着)(?:\s*(?:执行|运行|完成))?"
     r"(?:\s*(?:之前|刚才|上次|原来|原先|当前|这个|该)(?:的)?)?"
     r"(?:\s*(?:任务|工作|测试))?(?:\s*(?:吧|一下))?"
     r"|(?:please\s+)?(?:continue|resume|retry)"
@@ -754,9 +756,12 @@ def _build_service_task_context(state, messages: list[LLMMessage], *, use_bound_
     recorded_texts = {str(item["text"]).strip() for item in entries}
     # Intake deduplicates earlier text: A -> B -> A does not append A again.
     # Use this caller's chronological messages, not the project's last amendment.
-    authoritative_request = next((str(m.content).strip() for m in reversed(parent_messages)
-                                  if m.role == "user" and not is_framework_notice(m)
-                                  and str(m.content or "").strip() in recorded_texts), "")
+    caller_turns = [str(m.content).strip() for m in reversed(parent_messages)
+                    if m.role == "user" and not is_framework_notice(m) and str(m.content or "").strip()]
+    authoritative_request = next((turn for turn in caller_turns if turn in recorded_texts), "")
+    # A continuation retains the original requirements but never authorizes a fresh build.
+    dispatch_bound = bool(getattr(state, "parent_dispatch_id", None) and caller_turns
+                          and caller_turns[0] == authoritative_request)
     if structured is not None:
         from shared.lib.data_handoff_contract import is_structured_caller_data_request
 
@@ -803,6 +808,7 @@ def _build_service_task_context(state, messages: list[LLMMessage], *, use_bound_
         "user_request": authoritative_request,
         "inspected_inputs": _compact_inspected_inputs(state),
         "request_source": "caller_or_experiment_node",
+        "dispatch_bound_user_request": dispatch_bound and not clarifications,
     }
 
 

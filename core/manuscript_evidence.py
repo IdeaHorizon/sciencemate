@@ -46,6 +46,9 @@ def review_assignment(state, inputs):
     if enabled(state):
         if guidance := research_claims.check(state)[1]:
             question += "\n" + guidance
+        if state.hook_state.get("_scoped_evidence_reviews"):
+            from core.scoped_review import analysis_context
+            question += analysis_context(state)
         resolved, pending = issue_review.coverage(state)
         if resolved or pending:
             question += (
@@ -214,6 +217,10 @@ def before_manuscript(state, inputs, *, resume_run_id=None, read_only=False):
         return dict(status="error", error_code="pending_research_evidence", child_started=False,
                     active=busy, error="关键取证或分析仍在进行。先核查其结果，同时可推进独立研究。")
     if pin := _current_review(state, attempts):
+        if state.hook_state.get("_scoped_evidence_reviews"):
+            from core.scoped_review import apply_to_article
+            if hold := apply_to_article(state, pin, inputs):
+                return hold
         refs = inputs.get("scientific_assessment_refs") or []
         if isinstance(refs, list):
             selected = list(refs)

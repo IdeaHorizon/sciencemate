@@ -55,6 +55,33 @@ def _worktree(tmp_path: Path) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_shared_file_activity_excludes_peer_writes_between_calls(tmp_path):
+    project = _worktree(tmp_path)
+    state = State.new("literature", tmp_path / "runtime", project_id="project-1",
+                      project_worktree=project)
+    state.hook_state["_conversation_workspace"] = "shared"
+    events = []
+    original = state.append_transcript
+
+    def capture(event, **kwargs):
+        if event == "workspace_changed":
+            events.append(kwargs)
+        return original(event, **kwargs)
+
+    state.append_transcript = capture
+    folder = project / "literature"
+    (folder / "peer.md").write_text("another session")
+    assert (await execute("write_file", state, path="mine.md", content="first"))["status"] == "success"
+    (folder / "peer.md").write_text("new revision")
+    assert (await execute("read_file", state, path="mine.md"))["status"] == "success"
+    (folder / "more.md").write_text("more peer work")
+    result = await execute("edit_file", state, path="mine.md", old_string="first", new_string="last")
+    assert result["status"] == "success"
+    assert [e["paths"] for e in events] == [["literature/mine.md"], ["literature/mine.md"]]
+    assert "-first" in events[1]["patch"] and "+last" in events[1]["patch"]
+
+
+@pytest.mark.asyncio
 async def test_shared_tool_writes_small_scripts_into_project_workspace(tmp_path: Path) -> None:
     project = _worktree(tmp_path)
     state = State.new(
@@ -938,3 +965,56 @@ async def test_process_can_start_in_existing_input_directory_without_granting_wr
     missing = materials / "absent"
     assert (await execute(tool, state, cwd=str(missing), **read))["status"] == "error"
     assert not missing.exists()
+
+
+def test_one_git_observation_sees_head_and_both_rename_paths(tmp_path, monkeypatch):
+    from core import project_workspace as pw
+
+    project = _worktree(tmp_path)
+    state = State.new("data", tmp_path / "runtime", project_worktree=project)
+    head = _git(project, "rev-parse", "HEAD")
+    real = pw._git
+    commands = []
+
+    def counted(root, *args, **kwargs):
+        commands.append(args[0])
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(pw, "_git", counted)
+    before = pw.capture_before_tool(state)
+    assert before.head == head
+    _git(project, "mv", "paper/README.md", "paper/new name.md")
+    (project / "data-copy").write_text("outside")
+    (project / "data" / "mine").write_text("inside")
+    observed = pw.enforce_after_tool(state, "probe", before)
+    assert observed["paths"] == ["data-copy", "paper/README.md", "paper/new name.md"]
+    assert commands == ["status", "status"]
+
+
+def test_oversized_blobs_are_batched_and_match_the_original_format(tmp_path, monkeypatch):
+    from core import project_workspace as pw
+
+    project = _worktree(tmp_path)
+    state = State.new("experiment", tmp_path / "runtime", project_worktree=project)
+    monkeypatch.setattr(pw, "_MAX_OBSERVED_BLOB_BYTES", 100)
+    paths = [f"experiments/测量 {i},v1.dat" for i in range(8)]
+    for path in paths:
+        (project / path).write_bytes(b"x" * 500)
+    real = pw._git
+    commands = []
+
+    def counted(root, *args, **kwargs):
+        commands.append(args[0])
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(pw, "_git", counted)
+    tree = pw.workspace_delta(state)["fingerprint"]
+    assert commands.count("hash-object") == 1
+    assert commands.count("update-index") == 2  # tracked README and one batch
+    for path in paths:
+        info = (project / path).stat()
+        placeholder = pw._oversized_placeholder(path, info.st_size, info.st_mtime_ns)
+        assert _git(project, "show", f"{tree}:{path}") == placeholder.strip()
+    (project / paths[1]).unlink()
+    delta = pw.workspace_delta(state)
+    assert delta["paths"] == [paths[1]]

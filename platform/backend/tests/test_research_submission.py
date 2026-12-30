@@ -49,6 +49,185 @@ async def command(runtime_client, sid, key):
         ).one()
 
 
+def offline(_):
+    raise ConnectionResetError("private transport failure")
+
+
+@pytest.fixture
+def exhausted(monkeypatch):
+    """Exercise terminal recovery after all deferred attempts are spent."""
+    monkeypatch.setattr(routing.recovery, "DELAYS", ())
+
+
+async def test_retry_selection_keeps_attachments_and_creates_once(
+    project_chat, runtime_client, monkeypatch
+):
+    *_, pid, new, send = project_chat
+    sid = (await new())["id"]
+    seen = scripted(monkeypatch, offline, {"action": "create", "title": "Q72"})
+    uid = await upload(project_chat, sid, b"new")
+    for _ in range(2):
+        await send(sid, "独立新建 Q72，只使用新附件", "create", upload_ids=[uid])
+    first, repeat = seen
+    assert first == repeat and repeat["attachments"] == [NAME]
+    payload = (await command(runtime_client, sid, "create")).payload
+    assert payload["routeRetries"] == ["selection"]
+    assert payload["researchSelection"]["uploads"] == [uid]
+    repo = get_project_repository()
+    assert (repo.session_path(pid, sid) / "sources" / NAME).read_bytes() == b"new"
+    assert len(repo.workspace_catalogue(pid).read()["workspaces"]) == 1
+
+
+async def test_evidence_retry_uses_same_bytes_and_never_reselects(
+    project_chat, runtime_client, monkeypatch
+):
+    *_, pid, new, send = project_chat
+    sid = (await new())["id"]
+    repo = get_project_repository()
+    primary = (await new(researchWorkspaceId="primary"))["id"]
+    file = repo.session_path(pid, primary) / "notes/protocol.md"
+    file.write_text("seed=173")
+
+    def lost(_):
+        file.write_text("newer version")
+        raise TimeoutError()
+
+    def read(brief):
+        return {
+            "action": "read",
+            "references": [
+                {"workspace_id": brief["candidates"][0]["id"], "name": "notes/protocol.md"}
+            ],
+        }
+
+    seen = scripted(monkeypatch, read, lost, {"action": "reply", "text": "seed=173"})
+    await send(sid, "只查 notes/protocol.md，告诉我种子，不要切换", "read")
+    request, first, retry = seen
+    assert request["current"] is None
+    assert first == retry and retry["excerpts"][0]["content"] == "seed=173"
+    cmd = await command(runtime_client, sid, "read")
+    assert cmd.payload["routeRetries"] == ["evidence"]
+    assert cmd.payload["routeTokens"] == 14
+    assert cmd.kind == "turn.closed" and cmd.result["status"] == "completed"
+    assert sid not in repo.workspace_catalogue(pid).read()["sessions"]
+
+
+async def test_outage_is_not_a_clarification_and_never_consumes_new_files(
+    project_chat, runtime_client, monkeypatch, exhausted
+):
+    *_, pid, new, send = project_chat
+    sid = (await new())["id"]
+    uid = await upload(project_chat, sid)
+    seen = scripted(monkeypatch, offline, offline, {"action": "reply", "text": "hi"})
+    result = await send(sid, "带附件另建 Q72", "outage", upload_ids=[uid])
+    assert "private transport" not in result.text
+    cmd = await command(runtime_client, sid, "outage")
+    assert cmd.kind == "turn.closed" and cmd.result["status"] == "incomplete"
+    assert cmd.payload["routeFailureStage"] == "selection"
+    assert cmd.payload["routeRetries"] == ["selection"]
+    assert "researchDecision" not in cmd.payload and "researchSelection" not in cmd.payload
+    assert (await materials(project_chat, sid))[0]["retryOf"] == "outage"
+    await send(sid, "其他话题", "next")
+    assert len(seen) == 3 and seen[-1]["pending_request"] is None
+    assert not seen[-1]["attachments"]
+    assert sid not in get_project_repository().workspace_catalogue(pid).read()["sessions"]
+
+
+@pytest.mark.parametrize("followup", ["重试", "继续"])
+async def test_failed_switch_never_runs_a_short_followup_in_the_old_study(
+    project_chat, runtime_client, monkeypatch, followup, exhausted
+):
+    *_, pid, new, send = project_chat
+    sid = (await new())["id"]
+    repo = get_project_repository()
+
+    def choose_q71(brief):
+        target = next(row for row in brief["candidates"] if row["title"] == "Q71")
+        return {"action": "use", "workspace_id": target["id"]}
+
+    seen = scripted(
+        monkeypatch,
+        {"action": "create", "title": "Q71"},
+        {"action": "create", "title": "Q72"},
+        offline,
+        offline,
+        choose_q71,
+    )
+    await send(sid, "新建 Q71", "first")
+    first = repo.session_path(pid, sid)
+    await send(sid, "另建 Q72", "second")
+    second = repo.session_path(pid, sid)
+    text = "回到 Q71，仅增加 RMSE 对照，不要修改 Q72"
+    await send(sid, text, "switch")
+    assert first != second == repo.session_path(pid, sid)
+    await send(sid, followup, "again")
+    cmd = await command(runtime_client, sid, "again")
+    if followup == "重试":
+        assert len(seen) == 5 and seen[-1]["message"] == text
+        assert cmd.kind == "run.start" and cmd.payload["message"] == text
+        assert repo.session_path(pid, sid) == first
+    else:
+        assert len(seen) == 4 and cmd.kind == "turn.closed"
+        assert repo.session_path(pid, sid) == second
+
+
+@pytest.mark.parametrize("select_again", [False, True])
+async def test_retry_requires_the_same_upload_receipts(
+    project_chat, runtime_client, monkeypatch, select_again, exhausted
+):
+    *_, pid, new, send = project_chat
+    sid = (await new())["id"]
+    uid = await upload(project_chat, sid, b"original")
+    seen = scripted(monkeypatch, offline, offline, {"action": "create", "title": "Q73"})
+    original = "只用这次上传的文件独立新建 Q73"
+    await send(sid, original, "first", upload_ids=[uid])
+    await send(sid, "重试", "retry", upload_ids=[], retry_of="first" if select_again else None)
+    repo = get_project_repository()
+    cmd = await command(runtime_client, sid, "retry")
+    if select_again:
+        assert seen[-1]["message"] == original and seen[-1]["attachments"] == [NAME]
+        assert cmd.payload["researchSelection"]["uploads"] == [uid]
+        assert (repo.session_path(pid, sid) / "sources" / NAME).read_bytes() == b"original"
+    else:
+        assert len(seen) == 2 and cmd.kind == "turn.closed"
+        assert sid not in repo.workspace_catalogue(pid).read()["sessions"]
+
+
+async def test_no_extra_attempt_when_claim_budget_is_spent(
+    project_chat, runtime_client, monkeypatch, exhausted
+):
+    *_, new, send = project_chat
+    sid = (await new())["id"]
+    monkeypatch.setattr(routing, "_CLAIM_SECONDS", routing._COMMIT_SECONDS + 0.8)
+    seen = scripted(monkeypatch, offline)
+    await send(sid, "新建独立研究", "budget")
+    cmd = await command(runtime_client, sid, "budget")
+    assert len(seen) == 1 and "routeRetries" not in cmd.payload
+    assert cmd.kind == "turn.closed" and cmd.result["status"] == "incomplete"
+
+
+async def test_automatic_retry_stops_on_withdrawal(project_chat, runtime_client, monkeypatch):
+    import asyncio
+
+    client, headers, url, pid, new, send = project_chat
+    sid = (await new())["id"]
+    entered = asyncio.Event()
+
+    def lost(request):
+        entered.set()
+        offline(request)
+
+    seen = scripted(monkeypatch, lost, {"action": "create", "title": "wrong"})
+    pending = asyncio.create_task(send(sid, "独立新建", "withdraw"))
+    await asyncio.wait_for(entered.wait(), 10)
+    cmd = await command(runtime_client, sid, "withdraw")
+    result = await client.delete(f"{url}/{sid}/queued-inputs/{cmd.id}", headers=headers)
+    assert result.is_success
+    await asyncio.wait_for(pending, 10)
+    assert len(seen) == 1
+    assert sid not in get_project_repository().workspace_catalogue(pid).read()["sessions"]
+
+
 async def test_three_clarifications_preserve_first_turn_and_each_receipt(
     project_chat, runtime_client, monkeypatch
 ):

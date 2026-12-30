@@ -17,6 +17,7 @@ export function TurnQueue({ items, actorId, onWithdraw, withdrawing, onInsert, i
   if (!items.length) return null;
   const busy = Boolean(inserting || withdrawing);
   const status = stopping ? t({ zh: "停止后执行", en: "After stopping" })
+    : items[0].routeRetry ? t({ zh: "模型暂不可用，自动重试中（第 {count} 次）", en: "Model unavailable. Retrying (attempt {count})" }, { count: items[0].routeRetry })
     : waitingForInput ? t({ zh: "等待你回答", en: "Waiting for your reply" })
     : running ? t({ zh: "本轮结束后依次执行", en: "After this turn" })
     : t({ zh: "等待启动", en: "Waiting to start" });
@@ -35,7 +36,7 @@ export function TurnQueue({ items, actorId, onWithdraw, withdrawing, onInsert, i
             <span className="turn-queue-text" title={item.content}>{item.content}</span>
             {actorId && item.actorUserId === actorId && item.commandId && (
               <>
-                {onInsert && (
+                {onInsert && !item.routeRetry && (
                   <button type="button" disabled={busy} onClick={() => onInsert(item)}>
                     {inserting === item.id ? t({ zh: "插入中", en: "Sending" }) : t({ zh: "插入本轮", en: "Send now" })}
                   </button>

@@ -17,7 +17,7 @@ CLARIFY = {"action": "clarify", "text": "Which version?"}
 
 @pytest.fixture
 def route(monkeypatch):
-    async def run(*replies, truncated=(), **fields):
+    async def run(*replies, truncated=(), refused=(), **fields):
         calls = []
 
         class ScriptedClient:
@@ -27,10 +27,13 @@ def route(monkeypatch):
                 assert n < len(replies), "Unexpected additional routing pass"
                 calls.append((messages[0].content, json.loads(messages[1].content)))
                 reply = replies[n]
+                if isinstance(reply, Exception):
+                    raise reply
                 return llm.LLMResponse(
                     content=reply if isinstance(reply, str) else json.dumps(reply),
                     tool_calls=[],
                     finish_reason="length" if n in truncated else "stop",
+                    refusal="refused" if n in refused else None,
                     usage={"total_tokens": (7, 11, 13)[n]},
                 )
 
@@ -60,6 +63,42 @@ def route(monkeypatch):
         return result, calls
 
     return run
+
+
+async def test_transport_loss_during_review_only_repeats_the_frozen_effects(route):
+    choice = {"action": "use", "workspace_id": "w1"}
+    result, calls = await route(
+        choice,
+        llm.LLMHTTPError(503, "offline"),
+        ALLOW,
+        attachments=[],
+        review_destination=True,
+        message="Switch back to A1",
+    )
+    assert calls[1] == calls[2]
+    assert calls[1][1]["effects"] == choice
+    assert result == {"decision": choice, "tokens": 20, "recovered": ["authorization"]}
+
+
+@pytest.mark.parametrize(
+    "status,code", [(400, "MODEL_REQUEST_REJECTED"), (429, "MODEL_RATE_LIMITED")]
+)
+async def test_rejected_request_does_not_restart_the_review(route, status, code):
+    choice = {"action": "read", "references": [NOTE]}
+    result, _ = await route(choice, llm.LLMHTTPError(status, "private provider body"))
+    assert result == {"route_error": code, "tokens": 7, "failed_stage": "authorization"}
+
+
+async def test_empty_evidence_answer_retries_without_a_new_scope(route):
+    result, calls = await route("", "seed 173", excerpts=[{"content": "seed 173"}])
+    assert result == {"decision": {"action": "reply", "text": "seed 173"}, "tokens": 18}
+    assert calls[0] == calls[1]
+
+
+async def test_refused_review_never_retries_or_applies_an_apparent_allow(route):
+    choice = {"action": "read", "references": [NOTE]}
+    result, _ = await route(choice, ALLOW, refused={1})
+    assert result == {"route_error": "MODEL_REFUSED", "tokens": 18, "failed_stage": "authorization"}
 
 
 @pytest.mark.parametrize(

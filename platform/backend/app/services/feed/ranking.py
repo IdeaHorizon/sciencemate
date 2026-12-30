@@ -109,14 +109,64 @@ _MLIP_CONTEXT = re.compile(
 )
 
 
-def _particle_settling_topic(topic: str) -> bool:
-    return bool(re.search(r"\b(?:lbm|boltzmann)\b|格子玻尔兹曼", topic, re.I)
-                and re.search(r"sedimentation|settling|沉降", topic, re.I))
+@dataclass(frozen=True, slots=True)
+class _Subject:
+    """Computed once per project for this ranking, never shared between users."""
+
+    name: str
+    sodium: bool
+    mlip: bool
+    settling: bool
+
+    @classmethod
+    def parse(cls, name: str, terms: frozenset[str] = frozenset()) -> _Subject:
+        topic = name + " " + " ".join(terms) if terms else name
+        return cls(
+            name,
+            bool(re.search(r"sodium[\s-]*ion|钠离子|钠电池", topic, re.I)),
+            bool(_MLIP_TOPIC.search(topic)),
+            bool(re.search(r"\b(?:lbm|boltzmann)\b|格子玻尔兹曼", topic, re.I)
+                 and re.search(r"sedimentation|settling|沉降", topic, re.I)),
+        )
 
 
-def _particle_physics_evidence(topic: str, title: str, summary: str | None) -> tuple[str, ...]:
+class _ProjectIndex:
+    """Shortlist projects sharing at least two terms, in original tie-break order."""
+
+    def __init__(self, profile: Profile):
+        self.projects = profile.projects
+        self.subjects = tuple(_Subject.parse(p.name, p.terms) for p in self.projects)
+        # Each bit denotes one project. On small profiles the direct loop is cheaper.
+        self.postings: dict[str, int] = {}
+        # Bound integer width for very large imported profiles.
+        if 16 <= len(self.projects) <= 1024 and MIN_PROJECT_TERM_HITS >= 2:
+            for i, project in enumerate(self.projects):
+                bit = 1 << i
+                for term in project.terms:
+                    self.postings[term] = self.postings.get(term, 0) | bit
+
+    def matching(self, terms: frozenset[str]):
+        if not self.postings:
+            yield from zip(self.projects, self.subjects, strict=True)
+            return
+        once = twice = 0
+        for term in terms:
+            mask = self.postings.get(term, 0)
+            twice |= once & mask
+            once |= mask
+        while twice:
+            bit = twice & -twice
+            i = bit.bit_length() - 1
+            yield self.projects[i], self.subjects[i]
+            twice ^= bit
+
+
+def _particle_physics_evidence(
+    topic: str | _Subject, title: str, summary: str | None
+) -> tuple[str, ...]:
     """Precise physical concepts supplement token rarity for this project only."""
-    if not _particle_settling_topic(topic):
+    subject = _Subject.parse(topic) if isinstance(topic, str) else topic
+    if not subject.settling:
         return ()
     normalize = lambda text: re.sub(r"[‐‑‒–—−]", "-", text).casefold()
     heading = normalize(title)
@@ -153,21 +203,23 @@ def _particle_physics_evidence(topic: str, title: str, summary: str | None) -> t
     return ()
 
 
-def _project_subject_matches(topic: str, title: str, summary: str | None) -> bool:
-    text = re.sub(r"[‐‑‒–—−]", "-", f"{title} {summary or ''}")
+def _project_subject_matches(topic: str | _Subject, title: str, summary: str | None) -> bool:
+    subject = _Subject.parse(topic) if isinstance(topic, str) else topic
     # For a named battery chemistry, a passing mention in the abstract must
     # not turn a different ion system into this project's result. The study's
     # title must identify the target chemistry (including common Na notation).
-    if re.search(r"sodium[\s-]*ion|钠离子|钠电池", topic, re.I) and not re.search(
+    if subject.sodium and not re.search(
         r"\bsodium\b|\bna[\s-]*ion\b|\bna\+|\bna storage\b|钠", title, re.I
     ):
         return False
-    if _MLIP_TOPIC.search(topic):
+    if not subject.mlip and not subject.settling:
+        return True
+    text = re.sub(r"[‐‑‒–—−]", "-", f"{title} {summary or ''}")
+    if subject.mlip:
         return _MLIP_CONTEXT.search(text) is not None
     # Crystal lattices and phonon Boltzmann transport share words with LBM,
     # but do not establish a connection to fluid–particle sedimentation.
-    if (re.search(r"\b(?:lbm|boltzmann)\b|格子玻尔兹曼", topic, re.I)
-            and re.search(r"sedimentation|settling|沉降", topic, re.I)):
+    if subject.settling:
         particle = re.search(r"\b(?:particles?|spheres?|spheroids?|colloids?)\b|颗粒|粒子|球体", text, re.I)
         settling = re.search(r"sediment|settling|terminal[\s-]+velocity|沉降|沉速", text, re.I)
         method = re.search(r"lattice[\s-]+boltzmann|immersed[\s-]+boundary|\b(?:lbm|ibm)\b|格子玻尔兹曼|浸入边界", text, re.I)
@@ -471,6 +523,7 @@ def score_item(
     now: datetime,
     discrimination: TermDiscrimination,
     item_terms: frozenset[str] | None = None,
+    project_index: _ProjectIndex | None = None,
 ) -> ScoredItem:
     """给一条内容打分，并记下**为什么**。
 
@@ -480,7 +533,8 @@ def score_item(
     terms = item_terms if item_terms is not None else extract_terms(item.title, item.summary)
 
     best: tuple[float, str, str, tuple[str, ...]] | None = None
-    for signal in profile.projects:
+    index = project_index or _ProjectIndex(profile)
+    for signal, subject in index.matching(terms):
         if not signal.terms:
             continue
         overlap = terms & signal.terms
@@ -498,9 +552,7 @@ def score_item(
             # 是在编一个用户一眼就能证伪的理由。
             continue
         if best is None or strength > best[0]:
-            # 只有可能胜出的项目才需要拼接全部术语并核对文章主题。
-            topic = signal.name + " " + " ".join(signal.terms)
-            if not _project_subject_matches(topic, item.title, item.summary):
+            if not _project_subject_matches(subject, item.title, item.summary):
                 continue
             best = (
                 strength,
@@ -536,9 +588,9 @@ def score_item(
         and bool(routes & {"project_profile", "web"})
     )
     if can_use_query and any(
-        (_project_subject_matches(signal.name + " " + " ".join(signal.terms), item.title, item.summary)
-         or _particle_physics_evidence(signal.name + " " + " ".join(signal.terms), item.title, item.summary))
-        for signal in profile.projects
+        (_project_subject_matches(subject, item.title, item.summary)
+         or _particle_physics_evidence(subject, item.title, item.summary))
+        for subject in index.subjects
     ):
         query_subject_matches = _project_subject_matches(query, item.title, item.summary)
         try:
@@ -566,9 +618,9 @@ def score_item(
         if query_subject_matches and not matched_query_terms and "project_profile" in routes:
             matched_query_terms = _vehicle_dynamics_title_evidence(query, item.title)
         if not matched_query_terms and "project_profile" in routes:
-            for signal in profile.projects:
+            for subject in index.subjects:
                 evidence = _particle_physics_evidence(
-                    signal.name + " " + " ".join(signal.terms), item.title, item.summary,
+                    subject, item.title, item.summary,
                 )
                 if evidence:
                     matched_query_terms = evidence
@@ -960,8 +1012,12 @@ def rank(
     moment = now or datetime.now(UTC)
     tokenized = [extract_terms(item.title, item.summary) for item in items]
     discrimination = TermDiscrimination(tokenized)
+    index = _ProjectIndex(profile)
     scored = [
-        score_item(item, profile, now=moment, discrimination=discrimination, item_terms=terms)
+        score_item(
+            item, profile, now=moment, discrimination=discrimination,
+            item_terms=terms, project_index=index,
+        )
         for item, terms in zip(items, tokenized, strict=True)
     ]
     scored.sort(key=lambda s: (-s.score, -(_aware(_effective_date(s.item)) or moment).timestamp()))

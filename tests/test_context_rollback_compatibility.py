@@ -124,3 +124,45 @@ async def test_catalogue_write_failure_keeps_the_direct_archive_readable(tmp_pat
     assert read_all(deployed_reader()(state), reference)
     assert any(reference in (m.content or "") for m in result)
     assert not any('result_ref="None"' in (m.content or "") for m in result)
+
+
+def test_catalogue_indexes_own_appends_and_rebuilds_on_replacement(tmp_path, monkeypatch):
+    state = State.new("literature", tmp_path)
+    view = cv.ContextView(state)
+    first = view.archive_history(history("first"), turn=1)
+    old_index = view.history_index_ref()
+    assert view.history_index_ref() == old_index
+    log = state.root / "tool_results.jsonl"
+    initial = log.read_bytes()
+    with monkeypatch.context() as patch:
+        original = Path.open
+
+        def guard(path, mode="r", *args, **kwargs):
+            assert path != log or mode == "a+b", "re-read log for an in-process append"
+            return original(path, mode, *args, **kwargs)
+
+        patch.setattr(Path, "open", guard)
+        second = view.fork().archive_history(history("next"), turn=2)
+        current = view.history_index_ref()
+    assert [r["result_ref"] for r in json.loads(read_all(view, current))] == [first, second]
+    assert cv.ContextView(state).history_index_ref() == current
+    log.write_bytes(initial)
+    assert view.history_index_ref() == old_index
+    log.unlink()
+    third = view.archive_history(history("third"), turn=3)
+    assert [r["result_ref"] for r in json.loads(read_all(view, view.history_index_ref()))] == [third]
+
+
+def test_partial_and_external_receipts_do_not_corrupt_the_index(tmp_path):
+    state = State.new("literature", tmp_path)
+    view = cv.ContextView(state)
+    first = view.archive_history(history("a"), turn=1)
+    external = cv.ContextView(state)
+    assert view.history_index_ref()
+    second = external.archive_history(history("b"), turn=2)
+    with (state.root / "tool_results.jsonl").open("ab") as stream:
+        stream.write(b'{"partial":')
+    third = view.archive_history(history("c"), turn=3)
+    current = view.history_index_ref()
+    assert [r["result_ref"] for r in json.loads(read_all(view, current))] == [first, second, third]
+    assert cv.ContextView(state).history_index_ref() == current

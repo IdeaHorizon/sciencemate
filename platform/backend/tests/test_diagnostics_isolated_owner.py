@@ -59,7 +59,6 @@ while True: pass
         return process
 
     monkeypatch.setattr(owner.subprocess, 'Popen', start)
-    monkeypatch.setattr(owner, 'WORKER_DEADLINE_SECONDS', .45)
     monkeypatch.setattr(owner, 'CLEANUP_GRACE_SECONDS', 1)
 
     async def started():
@@ -124,7 +123,7 @@ async def test_normal_worker_returns_only_finished_redacted_zip(tmp_path):
 
 @pytest.mark.parametrize('windows_kill_branch', [False, True])
 @pytest.mark.asyncio
-async def test_deadline_kills_and_reaps_the_original_process_and_partial_zip(
+async def test_explicit_disconnect_reaps_the_original_process_and_partial_zip(
     cpu_worker, monkeypatch, windows_kill_branch,
 ):
     # Exercise the real shared Group Windows branch with host children and a
@@ -132,9 +131,17 @@ async def test_deadline_kills_and_reaps_the_original_process_and_partial_zip(
     _shared_windows_branch(monkeypatch, windows_kill_branch)
     processes, calls, started = cpu_worker
     assert owner.SLOT.acquire(blocking=False)
-    task = asyncio.create_task(owner.build_isolated({'secrets': ['private-value-42']}))
+    stop = asyncio.Event()
+
+    async def disconnected():
+        return stop.is_set()
+
+    task = asyncio.create_task(owner.build_isolated(
+        {'secrets': ['private-value-42']}, is_disconnected=disconnected,
+    ))
     directory = await started()
-    with pytest.raises(owner.DiagnosticsUnavailable, match='diagnostics_deadline'):
+    stop.set()
+    with pytest.raises(owner.DiagnosticsUnavailable, match='diagnostics_client_disconnected'):
         await task
     assert processes[0].poll() is not None and not directory.exists()
     assert 'private-value-42' not in str(calls[0][0])

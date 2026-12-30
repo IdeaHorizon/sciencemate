@@ -129,6 +129,12 @@ class _BudgetLedger:
         self._used_disk_bytes: int = 0
         self._completed_jobs: int = 0
 
+    def narrow(self, requested: RunBudget) -> RunBudget:
+        # A policy refresh and a child's reservation can arrive concurrently.
+        with self._lock:
+            self.budget = self.budget.narrowed(requested)
+            return self.budget
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -271,8 +277,7 @@ def declare(
         return None
     existing = _ledger(state)
     if existing is not None:
-        merged = existing.budget.narrowed(parsed)
-        existing.budget = merged
+        merged = existing.narrow(parsed)
         _append_transcript(
             state,
             "budget_declared",
@@ -303,8 +308,7 @@ def inherit(
     if parent_ledger is not None:
         setattr(child_state, _BUDGET_ATTR, parent_ledger)
         if parsed_override is not None:
-            narrowed = parent_ledger.budget.narrowed(parsed_override)
-            parent_ledger.budget = narrowed
+            parent_ledger.narrow(parsed_override)
         _append_transcript(
             child_state,
             "budget_declared",

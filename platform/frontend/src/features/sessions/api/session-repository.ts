@@ -26,6 +26,9 @@ import type {
 import { say, type Language } from "@/shared/i18n";
 import { resultCode } from "@/features/feedback/report";
 import { ContractViolation } from "@/shared/contract-violation";
+import {
+  DIAGNOSTICS_STREAM, DiagnosticsStreamError, readDiagnosticsStream, type ExportProgress,
+} from "../lib/diagnostics-stream";
 import { diagnosticsFailureMessage, diagnosticsFilename, looksLikeDiagnosticsZip, type DiagnosticsScope } from "../lib/diagnostics";
 import type { EnvironmentRepairResult, SessionEnvironment } from "../lib/environment";
 
@@ -243,26 +246,13 @@ export async function fetchSessionDiagnostics(
   sessionId: string,
   lang: Language,
   scope: DiagnosticsScope,
+  signal: AbortSignal,
+  onProgress: (progress: ExportProgress) => void,
 ): Promise<{ blob: Blob; filename: string; requestId: string | null }> {
-  const cancel = new AbortController();
-  // The server's worker has 45 s. A disconnected proxy may never send any response.
-  const timer = setTimeout(() => cancel.abort(), 55000);
-  try {
-    return await readDiagnostics(projectId, sessionId, lang, scope, cancel.signal);
-  } catch (error) {
-    if (cancel.signal.aborted) throw new DiagnosticsError(say({
-      zh: "等待诊断包超时。可以直接下载本机报告。", en: "The server timed out. Download the local report instead.",
-    }, lang), 0, "client_timeout", error instanceof DiagnosticsError ? error.requestId : null);
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function readDiagnostics(projectId: string, sessionId: string, lang: Language, scope: DiagnosticsScope, signal: AbortSignal) {
   const suffix = scope === "summary" ? "/summary" : "";
   const response = await api.fetchWithAuth(
-    `${API_BASE_URL}/projects/${projectId}/sessions/${sessionId}/diagnostics${suffix}`, { signal },
+    `${API_BASE_URL}/projects/${projectId}/sessions/${sessionId}/diagnostics${suffix}`,
+    { signal, headers: { Accept: DIAGNOSTICS_STREAM } },
   ).catch(() => {
     throw new DiagnosticsError(say({
       zh: "诊断请求未收到响应。请检查应用与服务器的连接后重试。",
@@ -277,7 +267,26 @@ async function readDiagnostics(projectId: string, sessionId: string, lang: Langu
       response.status, typeof code === "string" && code.startsWith("diagnostics_") ? code : null,
       typeof body?.detail?.request_id === "string" ? body.detail.request_id : requestId);
   }
-  const blob = await response.blob().catch(() => null);
+  let blob: Blob | undefined;
+  let filename = diagnosticsFilename(response.headers.get("Content-Disposition"), sessionId, scope);
+  try {
+    if (response.headers.get("content-type")?.split(";")[0] === DIAGNOSTICS_STREAM) {
+      ({ blob, filename } = await readDiagnosticsStream(response, sessionId, scope, signal, onProgress));
+    } else {
+      // Older servers return a plain ZIP. Keep the same scope and cancellation.
+      blob = await response.blob();
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof DiagnosticsStreamError) {
+      const detail = error.detail as { code?: unknown; request_id?: unknown } | null;
+      throw new DiagnosticsError(
+        diagnosticsFailureMessage(error.status, detail, lang, requestId, scope),
+        error.status, detail?.code, typeof detail?.request_id === "string" ? detail.request_id : requestId,
+      );
+    }
+  }
+  signal.throwIfAborted();
   if (!blob || !await looksLikeDiagnosticsZip(blob)) {
     throw new DiagnosticsError(say({
       zh: "未收到完整的诊断 ZIP 文件，请重新下载。{id}",
@@ -286,7 +295,7 @@ async function readDiagnostics(projectId: string, sessionId: string, lang: Langu
   }
   return {
     blob,
-    filename: diagnosticsFilename(response.headers.get("Content-Disposition"), sessionId, scope),
+    filename,
     requestId,
   };
 }

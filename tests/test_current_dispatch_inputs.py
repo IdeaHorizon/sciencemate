@@ -171,3 +171,42 @@ def test_a_failed_current_receipt_is_reported_without_rewriting_the_first(tmp_pa
     events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
     failed = [e for e in events if e.get("event") == "resumed_node_inputs_receipt_failed"]
     assert failed and "simulated receipt write failure" in failed[-1]["error"]
+
+
+def test_resume_reads_only_new_records_and_recovers_after_rotation(tmp_path, monkeypatch):
+    from core import node_events
+    from core.agent_loop import _persist_messages_checkpoint, load_messages_checkpoint
+    from core.session_inbox import restore_forwarded_messages
+
+    state = State.new("literature", tmp_path)
+    state.session_id = "s"
+    state.parent_dispatch_id = "d"
+    state.append_transcript("resumed_node_inputs", keys=["task"], digest="original")
+    state.append_transcript("research_message_forwarded", dispatch_id="d",
+                            notice={"user_message_id": "u", "injected_at": "now"})
+    assert node_events.previous_input_digest(state) == "original"
+    _persist_messages_checkpoint(state, [LLMMessage("user", "go")], turn=1)
+    state.hook_state.clear()
+    load_messages_checkpoint(state)
+    state.append_transcript("resumed_node_inputs", keys=["task"], digest="new")
+    calls = []
+    decode = node_events._event
+
+    def observe(line):
+        calls.append(line)
+        return decode(line)
+
+    monkeypatch.setattr(node_events, "_event", observe)
+    assert node_events.previous_input_digest(state) == "new"
+    restore_forwarded_messages(state)
+    assert [n["user_message_id"] for n in state.hook_state["injected_messages"]] == ["u"]
+    assert not any(b"original" in line for line in calls)
+    with state.transcript_path.open("ab") as log:
+        log.write(b'{"event":"resumed_node_inputs","keys":["task"],"digest":"partial"')
+    assert node_events.previous_input_digest(state) == "new"
+    with state.transcript_path.open("ab") as log:
+        log.write(b'}\n')
+    assert node_events.previous_input_digest(state) == "partial"
+    state.transcript_path.write_bytes(b"")
+    assert node_events.previous_input_digest(state) is None
+    assert list(node_events.forwarded_messages(state)) == []

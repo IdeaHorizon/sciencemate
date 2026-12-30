@@ -54,16 +54,21 @@ def _decode(raw: bytes) -> str:
 
 
 def list_distros(timeout: float = 30.0) -> list[str]:
-    """本机注册了哪些 WSL 发行版（``wsl.exe -l -q``）。不是 Windows / 没装 WSL → 空。"""
+    """Compatibility view for callers that only need selectable names."""
+    return registered_distros(timeout) or []
+
+
+def registered_distros(timeout: float = 30.0) -> list[str] | None:
+    """None means enumeration failed. Do not start a distribution to check it."""
     if sys.platform != "win32" or not Path(wsl_exe()).exists():
         return []
     try:
         out = subprocess.run([wsl_exe(), "-l", "-q"], capture_output=True, timeout=timeout,
                              check=False, **background_spawn_kwargs())
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return None
     if out.returncode != 0:
-        return []
+        return None
     names = [line.strip().strip("\x00") for line in _decode(out.stdout).splitlines()]
     return [name for name in names if name]
 
@@ -345,4 +350,4 @@ class WslBackend:
         )
 
 
-__all__ = ["WslBackend", "WslLaunch", "list_distros", "wsl_exe"]
+__all__ = ["WslBackend", "WslLaunch", "list_distros", "registered_distros", "wsl_exe"]

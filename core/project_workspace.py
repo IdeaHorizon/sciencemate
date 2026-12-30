@@ -26,6 +26,7 @@ orchestrator 自己的三份产物）。根因是它判"文件系统上出现了
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -1023,8 +1024,8 @@ def capture_before_tool(state: Any) -> WorkspaceBaseline | None:
     if not root_value or not owned:
         return None
     root = Path(root_value)
-    head = _git(root, "rev-parse", "HEAD").strip()
-    outside = _outside_paths(root, [Path(owned)])
+    head, dirty = _workspace_status(root)
+    outside = _outside_paths(root, dirty, [Path(owned)])
     if sys.platform == "linux" and outside:
         _separate_timestamp_tick(getattr(state, "root", None), outside)
     return WorkspaceBaseline(state, head, outside)
@@ -1055,7 +1056,7 @@ _LEGACY_QUARANTINE = Path(".research/quarantine")
 
 
 def _outside_paths(
-    root: Path, permitted: list[Path], previous: Iterable[str] = (),
+    root: Path, dirty: set[str], permitted: list[Path], previous: Iterable[str] = (),
 ) -> dict[str, tuple[int, ...]]:
     """Observe directory entries, never the payloads of unrelated research files.
 
@@ -1063,14 +1064,17 @@ def _outside_paths(
     a modified file can become clean. A checkpoint alone changes neither entry.
     Metadata changes are signals only. Publication requires an independent digest.
     """
-    dirty = _status_paths(_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
+    # Git emits canonical relative names. Compare complete path components
+    # without allocating a Path per dirty file on both sides of every tool.
+    excluded = {os.path.normcase(str(p)) for p in (*permitted, _LEGACY_QUARANTINE)}
+    prefixes = tuple(name + os.sep for name in excluded)
     out = {}
-    for item in set(dirty).union(previous):
-        relative = Path(item)
-        if relative.is_relative_to(_LEGACY_QUARANTINE) or any(relative.is_relative_to(p) for p in permitted):
+    for item in dirty.union(previous):
+        name = os.path.normcase(item)
+        if name in excluded or name.startswith(prefixes):
             continue
         try:
-            entry = (root / relative).lstat()
+            entry = os.lstat(os.path.join(root, item))
         except (FileNotFoundError, NotADirectoryError):
             out[item] = ()
         else:
@@ -1228,7 +1232,7 @@ def enforce_after_tool(
     # 在不在我派发过的子树里"那套 run 级委派记账（它曾经是误删实验数据的
     # 推断链条的一环）。
     expected_head = baseline.head if baseline else state.hook_state.get("_project_workspace_expected_head")
-    actual_head = _git(root, "rev-parse", "HEAD").strip()
+    actual_head, dirty = _workspace_status(root)
     if expected_head and actual_head != expected_head:
         committed = _committed_paths_between(root, expected_head, actual_head)
         state.hook_state["_project_workspace_expected_head"] = actual_head
@@ -1261,7 +1265,7 @@ def enforce_after_tool(
                 "「这次有没有在作用域外写东西」算不出来 —— 不是「没有越界」。"
             ),
         }
-    outside_now = _outside_paths(root, [Path(owned_value), *baseline.delegated], baseline.outside)
+    outside_now = _outside_paths(root, dirty, [Path(owned_value), *baseline.delegated], baseline.outside)
     fresh = sorted(item for item, version in outside_now.items() if baseline.outside.get(item) != version)
     # Host lifecycle tools legitimately update runtime bookkeeping outside a
     # node's research directory. Preserve those observed signatures for platform
@@ -1305,22 +1309,28 @@ def enforce_after_tool(
     return {"paths": fresh, "note": note}
 
 
-def _status_paths(raw: str) -> list[str]:
-    paths: list[str] = []
-    records = raw.split("\0")
-    index = 0
-    while index < len(records):
-        record = records[index]
-        index += 1
-        if not record:
-            continue
-        path = record[3:] if len(record) >= 4 else ""
-        if record[:2] in {"R ", "C ", "RM", "CM"} and index < len(records):
-            path = records[index]
-            index += 1
-        if path:
-            paths.append(path)
-    return sorted(set(paths))
+def _workspace_status(root: Path, *paths: str) -> tuple[str, set[str]]:
+    """Read HEAD and dirty paths together. Report both sides of a move.
+
+    With renames disabled porcelain v2 has one NUL-terminated record per
+    path. Split only the fixed fields so spaces and newlines are literal.
+    """
+    options = ("--literal-pathspecs",) if paths else ()
+    raw = _git(root, *options, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+               "--no-renames", "--untracked-files=all", "-z", "--", *paths)
+    head = None
+    dirty = set()
+    for record in raw.split("\0"):
+        if record.startswith("# branch.oid "):
+            head = record.removeprefix("# branch.oid ")
+        elif record and not record.startswith("# "):
+            fields = {"1": 8, "u": 10, "?": 1}.get(record[0])
+            if fields is None:
+                raise ProjectWorkspaceError("Unrecognized Git status record")
+            dirty.add(record.split(" ", fields)[fields])
+    if not head or head == "(initial)":
+        raise ProjectWorkspaceError("Missing workspace HEAD")
+    return head, dirty
 
 
 def _oversized_placeholder(path: str, size: int, mtime_ns: int) -> str:
@@ -1333,6 +1343,22 @@ def _oversized_placeholder(path: str, size: int, mtime_ns: int) -> str:
         f"[未观测内容：{size} 字节，超过 {_MAX_OBSERVED_BLOB_BYTES} 字节的观测上限]\n"
         f"path={path}\nsize={size}\nmtime_ns={mtime_ns}\n"
     )
+
+
+def _index_placeholders(root: Path, env: dict[str, str], files: list[tuple[str, int, int]]) -> None:
+    """Batch synthetic blobs without reading large files or applying Git filters."""
+    with tempfile.TemporaryDirectory() as directory:
+        inputs = []
+        for index, (path, size, mtime_ns) in enumerate(files):
+            source = Path(directory) / str(index)
+            source.write_bytes(_oversized_placeholder(path, size, mtime_ns).encode("utf-8"))
+            # --stdin-paths reads one optionally C-quoted filename per line.
+            inputs.append(json.dumps(source.as_posix(), ensure_ascii=False) + "\n")
+        blobs = _git(root, "hash-object", "-w", "--no-filters", "--stdin-paths",
+                     stdin="".join(inputs)).splitlines()
+    entries = "".join(f"100644 {oid}\t{path}\0"
+                      for oid, (path, _, _) in zip(blobs, files, strict=True))
+    _git(root, "update-index", "-z", "--index-info", stdin=entries, env=env)
 
 
 def _workspace_tree(state: Any, root: Path, *paths: str) -> str:
@@ -1394,12 +1420,8 @@ def _workspace_tree(state: Any, root: Path, *paths: str) -> str:
             root, "update-index", "--add", "-z", "--stdin",
             stdin="\0".join(tracked) + "\0", env=env,
         )
-    for path, size, mtime_ns in oversized:
-        oid = _git(
-            root, "hash-object", "-w", "--stdin",
-            stdin=_oversized_placeholder(path, size, mtime_ns),
-        ).strip()
-        _git(root, "update-index", "--add", "--cacheinfo", f"100644,{oid},{path}", env=env)
+    if oversized:
+        _index_placeholders(root, env, oversized)
     return _git(root, "write-tree", env=env).strip()
 
 
@@ -1557,9 +1579,8 @@ def workspace_snapshot(state: Any) -> dict[str, Any] | None:
         if (ordinary_workspace_file(root, target) and target.is_file()
                 and _content_signature(target) == digest):
             selected.append(name)
-    paths = _status_paths(_git(
-        root, "--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *selected
-    ))
+    _, dirty = _workspace_status(root, *selected)
+    paths = sorted(dirty)
     if not paths:
         return None
     tree = _workspace_tree(state, root, *selected)
@@ -1666,6 +1687,35 @@ def classify_project_path(path: str) -> str:
     if node_prefix_of(rel) is not None:
         return NODE_EVIDENCE
     return USER_SOURCE
+
+
+@contextmanager
+def observe_shared_file_write(state: Any, tool_name: str):
+    """Witness one file-tool invocation inside its existing workspace write lease.
+
+    Another session can have edited the same folder since the last observation.
+    Using that old tree as this tool's baseline attributes its edits to us.
+    """
+    root = getattr(state, "project_worktree", None)
+    relative = getattr(state, "workspace_relative_path", None)
+    if not root or not relative:
+        yield
+        return
+    try:
+        before = _workspace_tree(state, Path(root), str(relative))
+    except Exception as exc:
+        before = None
+        try:
+            state.append_transcript("workspace_observation_failed", tool_name=tool_name,
+                                    error=type(exc).__name__)
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        if before:
+            state.hook_state[_BASELINE_TREE_KEY] = before
+            observe_after_tool(state, tool_name)
 
 
 def observe_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:

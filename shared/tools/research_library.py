@@ -46,6 +46,12 @@ def _verified_text(catalogue, source):
     return body.decode("utf-8")
 
 
+def _display(item, number):
+    if "label_at_selection" not in item:
+        return item
+    return {"source": number, "name": item["name"], "study": item["label_at_selection"]}
+
+
 async def research_library(state, action="list", source=None, query="", offset=0, **_):
     """Only the orchestrator receives a transient grant for the active turn."""
     try:
@@ -56,7 +62,7 @@ async def research_library(state, action="list", source=None, query="", offset=0
         if action == "list":
             return {
                 "status": "success",
-                "sources": [dict(item, source=i) for i, item in enumerate(sources, 1)],
+                "sources": [dict(_display(item, i), source=i) for i, item in enumerate(sources, 1)],
             }
         if type(source) is not int or not 1 <= source <= len(sources):
             raise ValueError("Invalid source")
@@ -64,6 +70,7 @@ async def research_library(state, action="list", source=None, query="", offset=0
             raise ValueError("Invalid offset")
         item = sources[source - 1]
         text = _verified_text(catalogue, item)
+        item = _display(item, source)
         if action == "search" and isinstance(query, str) and query.strip():
             return {
                 "status": "success",

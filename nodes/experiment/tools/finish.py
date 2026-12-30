@@ -40,6 +40,7 @@ try:
     from . import delivery_transaction as _delivery_transaction
     from . import ledger as _ledger
     from . import finish_findings
+    from .network_observations import network_note
     from . import obligations as _obligations
     from . import run_bootstrap as _run_bootstrap
     from .run_contract import run_manifest_reference
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import delivery_transaction as _delivery_transaction  # type: ignore
     from tools import ledger as _ledger  # type: ignore
     from tools import finish_findings  # type: ignore
+    from tools.network_observations import network_note  # type: ignore
     from tools import obligations as _obligations  # type: ignore
     from tools import run_bootstrap as _run_bootstrap  # type: ignore
     from tools.run_contract import run_manifest_reference  # type: ignore
@@ -1732,6 +1734,8 @@ def _delivery_and_evaluation(
     # specific affected input ahead of the generic failed-job history.
     input_limitations = [item["reason"] for item in merged["contradictions"]
                          if item["name"] == "study_input_integrity"]
+    if note := network_note(records):
+        relevance_limitations.insert(0, note)
     execution_status = _execution_status(records, evaluation)
     delivery = {
         "schema": _delivery_transaction.DELIVERY_SCHEMA,
@@ -1771,6 +1775,45 @@ def _finish_dispatch(state):
         return None
     return {"call": operation["tool_call_id"], "anchor": operation["dispatch_anchor"],
             "arguments_sha256": approvals.invocation_arguments_digest(operation["arguments"])}
+
+
+def _dataset_input_references(lineage: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project dataset selections from content producers, without claiming file reads."""
+    references = []
+    for action in lineage:
+        if action.get("relationship") != "content_producer" or not action.get("action_id"):
+            continue
+        observation = action.get("input_verification") or {}
+        audit = observation.get("audit") or {}
+        if observation.get("source") != "tool_entry_preflight" or audit.get("passed") is not True:
+            continue
+        level = observation.get("status")
+        # Ordinary packages are keyed by artifact, registered ones by request.
+        # A fallback receipt without a dataset check is not a Data artifact.
+        for key, check in (audit.get("package_checks") or {}).items():
+            if check.get("passed") is not True:
+                continue
+            if level == "verified" and audit.get("inspection_kind") == "registered_dataset_current_structure":
+                aid = (audit.get("input_package_bindings") or {}).get(key)
+                if check.get("spec_id") != key or check.get("dataset_artifact_id") != aid:
+                    continue
+            elif level == "structure_checked" and audit.get("inspection_kind") == "ordinary_dataset_structure":
+                aid = key
+                if check.get("artifact_id") != aid:
+                    continue
+            else:
+                continue
+            identity = check.get("artifact_identity") or {}
+            # read_artifact may omit the lookup key. Reject any conflicting echo.
+            if not aid or any(identity[k] != aid for k in ("id", "artifact_id") if k in identity):
+                continue
+            references.append({
+                "action_id": action["action_id"], "dataset_artifact_id": aid,
+                **({"spec_id": key} if level == "verified" else {}),
+                "verification": level, "version": identity.get("version"),
+                "content_hash": identity.get("content_hash"),
+            })
+    return references
 
 
 def _triplet_contents(
@@ -1834,6 +1877,9 @@ def _triplet_contents(
         "jobs": _external_job_refs(records),
         "actions": _ledger.project_actions(records),
     }
+    references = _dataset_input_references(evaluation.get("execution_lineage") or [])
+    if references:
+        clean["evaluation"]["dataset_input_references"] = references
     claims = evaluation.get("claim_evidence")
     if claims:
         clean["evaluation"]["claim_evidence"] = claims
@@ -2556,6 +2602,13 @@ def _model_finish_receipt(result: dict[str, Any], *, state: Any | None = None) -
                 return receipt
             ref = result["artifact_identities"]["clean_results"]
             evaluation = clean.get('evaluation') or {}
+            references = evaluation.get("dataset_input_references")
+            if references:
+                receipt["dataset_inputs"] = {
+                    "count": len(references), "examples": references[:2],
+                    "details_artifact": clean_id, "details_version": ref["version"],
+                    "details_sha256": ref["content_hash"],
+                }
             methods = evaluation.get('task_verification') or {}
             names = {c['id'] for c in methods.get('checks', [])}
             receipt['verification_observations'] = {
@@ -2680,7 +2733,10 @@ register_tool(
                 },
                 "verification": _task_verification.SCHEMA,
                 "comparisons": _comparison_attribution.SCHEMA,
-                "deliverables": {"type": "array", "items": {"type": "object", "properties": {
+                "deliverables": {"type": "array",
+                    "description": "列出本轮生成的交付物。上游数据文件及制备清单在 summary 说明来源，"
+                                   "无需再列入此处。已选数据包按产出动作自动引用，不能替代要求的输出。",
+                    "items": {"type": "object", "properties": {
                     "path": {"type": "string"}, "obligation_id": {"type": "string"},
                     "note": {"type": "string", "description": "注明对应问题、用途、原表字段或复现入口。"},
                     "preserve_source": {"type": "boolean", "description": (

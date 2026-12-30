@@ -224,6 +224,7 @@ export interface SessionMessage {
   content: string;
   commandId: string | null;
   inputStatus?: string | null;
+  routeRetry?: number;
   runId: string | null;
   /** 这条消息**就是**哪一次呈递。有值时，待答卡片渲染在它的位置上。 */
   offerId: string | null;

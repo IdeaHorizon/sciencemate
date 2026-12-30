@@ -17,14 +17,14 @@ function ProjectOutputsContent() {
   const projectId = useProjectId();
   return (
     // page-fills-height：右栏要能撑满窗口高度，否则一份 11 页的 PDF 只露一条。
-    <div className="page page-fills-height">
+    <div className="page page-fills-height project-outputs-page">
       <header className="page-header">
         <div>
           <h1 className="page-title">{t({ zh: "研究成果", en: "Research outputs" })}</h1>
           <p className="page-subtitle">
             {t({
-              zh: "当前工作区的交付物排在最前。点击可在右侧预览，完整目录见「文件」。",
-              en: "Deliverables from this workspace appear first. Open one to preview it, or see Files for the full directory.",
+              zh: "点击成果名称或文件预览内容。日志和快照收在「过程文件」中。",
+              en: "Open an output or file to preview it. Find logs and snapshots under Working files.",
             })}
           </p>
         </div>

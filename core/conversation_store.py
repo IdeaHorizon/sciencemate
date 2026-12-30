@@ -50,22 +50,38 @@ def tool_result_is_unconfirmed(value) -> bool:
         or value.get("paused_jobs"))
 
 
-def unresolved_tool_calls(messages, *, include_unconfirmed=True) -> dict[str, str]:
+def tool_call_state(messages, *, include_unconfirmed=True) -> tuple[dict[str, str], set[str]]:
+    """Collect unresolved calls and approval anchors in one pass over the receipts."""
     pending = {}
+    paused = set()
     for message in messages:
         if message.role == "assistant":
             for call in message.tool_calls or []:
-                pending[str(call.get("id"))] = (call.get("function") or {}).get("name", "unknown")
+                call_id = str(call.get("id"))
+                paused.discard(call_id)  # A provider can reuse an already settled ID.
+                pending[call_id] = (call.get("function") or {}).get("name", "unknown")
         elif message.role == "tool" and message.tool_call_id:
             if include_unconfirmed:
                 try:
                     value = json.loads(message.content or "null")
                 except (ValueError, TypeError):
                     value = None
+                if isinstance(value, dict) and value.get("status") == "pause":
+                    paused.add(message.tool_call_id)
                 if tool_result_is_unconfirmed(value):
                     continue
             pending.pop(message.tool_call_id, None)
-    return pending
+    return pending, paused
+
+
+def unresolved_tool_calls(messages, *, include_unconfirmed=True) -> dict[str, str]:
+    return tool_call_state(messages, include_unconfirmed=include_unconfirmed)[0]
+
+
+def _planned_ids(checkpoint: dict) -> set[str]:
+    latest = next((message for message in reversed(checkpoint.get("messages") or [])
+                   if message.get("role") == "assistant"), {})
+    return {call["id"] for call in latest.get("tool_calls") or () if call.get("id")}
 
 
 def dispatch_anchors(checkpoint: dict | None) -> dict[str, str]:
@@ -129,6 +145,11 @@ def restore_recorded_tool_results(state, messages, *, turn: int,
         return
     results = {}
     anchors = dispatch_anchors(checkpoint)
+    # A parallel read has a persisted plan but no individual effect dispatch.
+    # Only receipts from this batch can finish it after an interrupted commit.
+    if checkpoint and "tool_dispatches" in checkpoint and checkpoint.get("written_at"):
+        for call_id in _planned_ids(checkpoint):
+            anchors.setdefault(call_id, checkpoint["written_at"])
     workspace = conversation_workspace(state)
     with state.transcript_path.open(encoding="utf-8") as stream:
         for line in stream:
@@ -175,10 +196,7 @@ def retire_undispatched_calls(state, messages, *, checkpoint: dict | None,
     pending = unresolved_tool_calls(messages)
     planned = set()
     if isinstance(checkpoint, dict) and "tool_dispatch" in checkpoint:
-        latest = next((message for message in reversed(checkpoint.get("messages") or [])
-                       if message.get("role") == "assistant"), {})
-        ids = {call.get("id") for call in latest.get("tool_calls") or []}
-        planned = (ids & set(pending)) - set(dispatch_anchors(checkpoint))
+        planned = (_planned_ids(checkpoint) & set(pending)) - set(dispatch_anchors(checkpoint))
     elif selected_wait and not selected_wait.get("finished"):
         wait_id = selected_wait.get("tool_call_id")
         for message in messages:

@@ -23,6 +23,7 @@ const THIS_MACHINE: ModelsClient = {
   setEnabled: (id, isEnabled) => api.setModelBackendEnabled(id, isEnabled),
   setConcurrency: (id, capacity) => api.setModelConcurrency(id, capacity),
   roles: () => api.listModelRoles(),
+  setResearchFallback: (id) => api.setResearchFallback(id),
   setRoleDefault: (id, role) => api.setRoleDefaultBackend(id, role),
 };
 

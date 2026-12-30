@@ -22,14 +22,16 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
-from core.project_workspace import checked_output_path
+from core.project_workspace import ProjectWorkspaceError, checked_output_path
 from core.state import State
+from shared.lib.filelock import exclusive
 from shared.tools.web import _web_search as _shared_web_search
 from nodes.data.planning.schemas import canonical_filename_identity
 from nodes.data.planning.store import PlanningStore, approved_plan
 from nodes.data.progress import emit_progress
 
-from .lazy_domain_tools import DEFAULT_DOWNLOAD_MAX_BYTES, DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+from .deliver import _sha as file_sha256
+from .lazy_domain_tools import DEFAULT_DISCOVERY_TIMEOUT_SECONDS, DEFAULT_DOWNLOAD_MAX_BYTES, DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
 from .scientific_assets import (
     ARCHIVE_SUFFIXES,
     DATASET_SUFFIXES,
@@ -810,7 +812,6 @@ async def data_web_search(
                 download_first_matching_link=False,
                 allow_reference_documents=asset_kind in {"reference", "parameters"},
                 asset_kind=asset_kind,
-                timeout_seconds=15.0,
                 _authorized_by_approved_search=True,
                 _discovery_only=True,
             )
@@ -908,7 +909,7 @@ async def data_web_download(
     asset_kind: str = "geometry_or_mesh",
     expected_filename: str = "",
     expected_revision: str = "",
-    timeout_seconds: float = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
+    timeout_seconds: float | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     """Download a public file into the current run state root.
@@ -922,6 +923,8 @@ async def data_web_download(
     asset_kind = str(asset_kind or "geometry_or_mesh").strip().lower()
     _authorized_by_approved_search = bool(_.get("_authorized_by_approved_search"))
     discovery_only = discovery_only or bool(_.get("_discovery_only"))
+    if asset_kind == "reference" and not discovery_only:
+        asset_kind = "official_file"
     # Plans record scientific intent; public acquisition is not gated by an AI plan.
     # The URL, transfer and filesystem boundaries below still apply.
     _witness_reference_plan_context(state, "data_web_download")
@@ -963,7 +966,8 @@ async def data_web_download(
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept-Encoding": "identity",
     }
-    timeout_seconds = max(5.0, float(timeout_seconds or DEFAULT_DOWNLOAD_TIMEOUT_SECONDS))
+    default_timeout = DEFAULT_DISCOVERY_TIMEOUT_SECONDS if discovery_only else DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+    timeout_seconds = max(5.0, float(timeout_seconds or default_timeout))
     async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as client:
         github_result = await _github_download_or_discover(
             client=client,
@@ -1232,18 +1236,16 @@ async def data_web_download(
             or approved_text_parameter
             or approved_official_file
         )
+        sha256 = hashlib.sha256(data).hexdigest()
         if not allow_non_mesh_file and not recognized_for_kind:
-            # 判决拆除 O11（ws:2402 降格，2026-08-31）：丢弃已下载字节让 agent
-            # 无法诊断 —— 落 quarantine（字节保留、可检视），不计交付物、
-            # 不进 download index、不注册为科学资产。
-            quarantine_dir = checked_output_path(download_dir / "quarantine")
-            quarantine_dir.mkdir(parents=True, exist_ok=True)
-            quarantine_path = quarantine_dir / filename
-            if quarantine_path.exists():
-                digest8 = hashlib.sha256(str(response.url).encode()).hexdigest()[:8]
-                quarantine_path = quarantine_path.with_name(
-                    f"{quarantine_path.stem}_{digest8}{quarantine_path.suffix}")
-            checked_output_path(quarantine_path).write_bytes(data)
+            # Keep distinct responses to a mutable URL separate and outside the asset index.
+            quarantine_path = checked_output_path(download_dir / "quarantine" / sha256 / filename)
+            with exclusive(checked_output_path(download_dir / ".download.lock")):
+                quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+                if not quarantine_path.exists():
+                    quarantine_path.write_bytes(data)
+                elif file_sha256(quarantine_path) != sha256:
+                    raise ProjectWorkspaceError("Stored quarantine file differs from its digest")
             try:
                 state.append_transcript(
                     "web_download_quarantined",
@@ -1255,12 +1257,13 @@ async def data_web_download(
                 "status": "quarantined",
                 "status_class": "unrecognized_scientific_asset",
                 "message": (
-                    "download target is not a recognized file for the approved scientific asset kind; "
-                    "bytes were preserved under quarantine for diagnosis and are not counted as a deliverable"
+                    "The file does not match the requested asset kind. Quarantined for diagnosis only. "
+                    "Do not install, import, execute or deliver it."
                 ),
                 "url": str(response.url),
                 "filename": filename,
                 "quarantine_path": str(quarantine_path),
+                "sha256": sha256,
                 "bytes": len(data),
                 "content_type": response.headers.get("content-type", ""),
                 "asset_kind": asset_kind,
@@ -1275,7 +1278,6 @@ async def data_web_download(
             suffix = destination.suffix
             digest = hashlib.sha256(str(response.url).encode()).hexdigest()[:8]
             destination = destination.with_name(f"{stem}_{digest}{suffix}")
-        sha256 = hashlib.sha256(data).hexdigest()
         for existing in download_dir.iterdir():
             if existing.is_symlink() or not existing.is_file() or existing == index_path or existing.stat().st_size != len(data):
                 continue

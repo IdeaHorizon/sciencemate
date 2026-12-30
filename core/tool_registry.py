@@ -535,6 +535,10 @@ async def _await_owned(tool_name: str, executor, state, kwargs: dict):
                 return await executor(state=state, **kwargs)
             from core.workspace_runtime import mutation
             async with mutation(state):
+                if _shared_file_write(state, tool_name):
+                    from core.project_workspace import observe_shared_file_write
+                    with observe_shared_file_write(state, tool_name):
+                        return await executor(state=state, **kwargs)
                 return await executor(state=state, **kwargs)
         return await cancellable(state, invoke())
     except (RunCancelled, asyncio.CancelledError):
@@ -551,6 +555,12 @@ async def _await_owned(tool_name: str, executor, state, kwargs: dict):
     finally:
         watch.cancel()
         await asyncio.gather(watch, return_exceptions=True)
+
+
+def _shared_file_write(state, tool_name):
+    return tool_name in {"write_file", "edit_file"} and bool(
+        getattr(state, "hook_state", {}).get("_conversation_workspace")
+    )
 
 
 def _dumps_for_scan(result: Any) -> str:
@@ -709,7 +719,15 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
                     "workspace_scope_warning": report["note"],
                     "out_of_scope_paths": report["paths"][:50],
                 }
-        observe_after_tool(state, tool_name)
+        # A shared file edit was observed while the write lease was held.
+        # Reads have no author changes to report, even if another session wrote.
+        shared = getattr(state, "hook_state", {}).get("_conversation_workspace")
+        definition = get_tool(tool_name)
+        if not _shared_file_write(state, tool_name) and not (
+            shared and (is_read_only(tool_name, kwargs)
+                        or definition and definition.workspace_access == "none")
+        ):
+            observe_after_tool(state, tool_name)
     except Exception as exc:
         # 工具已经跑完、副作用已经发生；见证器在事后崩了不能把真实结果换成
         # error（模型会重试已成功的副作用）。同一条规则：如实附注。

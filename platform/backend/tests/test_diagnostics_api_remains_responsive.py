@@ -14,7 +14,6 @@ from .test_session_diagnostics_bundle import _open_session
 
 @pytest.mark.asyncio
 async def test_cpu_worker_does_not_block_real_health_stop_or_single_capacity(runtime_client, cpu_worker, monkeypatch):
-    monkeypatch.setattr(owner, 'WORKER_DEADLINE_SECONDS', 2)
     client, _ = runtime_client
     token = await _token(client, 'researcher@atrium.local')
     project, session = await _open_session(client, token)
@@ -35,14 +34,21 @@ async def test_cpu_worker_does_not_block_real_health_stop_or_single_capacity(run
     # fact, rather than manufacturing a successful scientific cancellation.
     assert stop.status_code == 404
     assert busy.status_code == 429
-    result = await diagnostic
-    assert result.status_code == 503 and result.json()['detail']['code'] == 'diagnostics_deadline'
+    # ASGI cancellation can return before the owner's shielded cleanup.
+    active = owner._ACTIVE
+    diagnostic.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await diagnostic
+    await asyncio.wait_for(active.settled.wait(), 3)
     assert processes[0].poll() is not None and not directory.exists()
 
 
 @pytest.mark.asyncio
-async def test_actual_asgi_http_disconnect_reaps_original_worker_without_task_cancel(runtime_client, cpu_worker, monkeypatch):
-    monkeypatch.setattr(owner, 'WORKER_DEADLINE_SECONDS', 5)
+@pytest.mark.parametrize("progress", [False, True])
+async def test_actual_asgi_http_disconnect_reaps_original_worker_without_task_cancel(
+    runtime_client, cpu_worker, progress,
+):
+    from app.services.diagnostics_progress import MEDIA_TYPE
     client, _ = runtime_client
     token = await _token(client, 'researcher@atrium.local')
     project, session = await _open_session(client, token)
@@ -61,9 +67,13 @@ async def test_actual_asgi_http_disconnect_reaps_original_worker_without_task_ca
              'method': 'GET', 'scheme': 'http', 'path': path, 'raw_path': path.encode(),
              'query_string': b'', 'root_path': '', 'server': ('qa', 80), 'client': ('qa', 1),
              'headers': [(key.lower().encode(), value.encode()) for key, value in _headers(token).items()]}
+    if progress:
+        scope['headers'].append((b'accept', MEDIA_TYPE.encode()))
     request = asyncio.create_task(app(scope, receive, send))
     processes, _, started = cpu_worker
     directory = await started()
+    if progress:
+        assert any(b'"type":"progress"' in item.get("body", b"") for item in sent)
     await incoming.put({'type': 'http.disconnect'})
     # Only the ASGI transport message was delivered; nobody cancelled request.
     await asyncio.wait_for(request, 2)
@@ -109,7 +119,6 @@ async def test_restart_never_claims_cleanup_when_original_owner_is_unconfirmed(r
     monkeypatch.setattr(settings, 'profile', 'personal')
     monkeypatch.setattr(owner, '_RESTARTING', False)
     monkeypatch.setattr(owner, 'CLEANUP_GRACE_SECONDS', .01)
-    monkeypatch.setattr(owner, 'WORKER_DEADLINE_SECONDS', 5)
     original_settle = owner._settle
     allow_cleanup = asyncio.Event()
 

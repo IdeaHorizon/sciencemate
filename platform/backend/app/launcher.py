@@ -409,8 +409,9 @@ def pick_a_free_port(preferred: int | None = None, host: str = "127.0.0.1") -> i
 def describe_environment() -> list[tuple[str, str]]:
     """`doctor` 打印的那几行：数据在哪、界面在哪、这台机器守得住什么。"""
     from app import assembly
-    from app.config import settings
+    from app.config import settings, the_data_root
     from app.data_root_default import default_data_root
+    from app.launcher_supervisor import last_failure
 
     facts = [
         # 名字只用来显示；经装配层取，别处不许自己读档位（那道扫盘闸拦得对，
@@ -420,6 +421,8 @@ def describe_environment() -> list[tuple[str, str]]:
         ("database", settings.database_url.split("://", 1)[0]),
         ("static UI", str(find_static_ui() or "(not built — run: npm run build in platform/frontend)")),
     ]
+    if failure := last_failure(the_data_root()):
+        facts.append(("last launcher failure", failure))
     try:
         # harness 可能是同一个 wheel 里的包，也可能是仓库里的一个目录（开发时）。
         # 后一种情况下它不在 sys.path 上 —— doctor 的职责是**如实报告**，所以
@@ -600,6 +603,8 @@ def main(argv: list[str] | None = None) -> int:
         help="绑哪个地址。桌面默认只听本机；组织服务器要让同事连上，给 0.0.0.0",
     )
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--supervise", action="store_true",
+                        help="Linux 源码启动时记录日志并在异常退出后重启服务")
     parser.add_argument(
         "--exit-with-parent", action="store_true",
         help="父进程（桌面壳）没了就自己收摊 —— 否则强制退出会留下一个孤儿后端",
@@ -645,6 +650,21 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     url = f"http://127.0.0.1:{port}/"
+    if args.supervise:
+        if sys.platform != "linux":
+            parser.error("--supervise requires Linux")
+        from app.launcher_supervisor import supervise
+
+        if args.exit_with_parent:
+            die_when_the_parent_does()
+        print(f"打开 {url}", flush=True)
+        print(f"Launcher log: {root / 'logs' / 'launcher.log'}", flush=True)
+        if not args.no_browser:
+            _open_when_ready(url)
+        return supervise(root, [
+            sys.executable, "-B", "-u", "-m", "app.launcher", "start", "--port", str(port),
+            "--host", args.host, "--no-browser", "--exit-with-parent",
+        ])
     print(f"数据在 {root}")
     if harness is None:
         print("没有找到 harness（core/agent_loop.py）—— 发消息不会有回复。"

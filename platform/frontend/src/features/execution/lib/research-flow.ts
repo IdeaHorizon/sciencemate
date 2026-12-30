@@ -1100,6 +1100,7 @@ export function projectResearchFlow(
   const latestStep = stepItems.at(-1);
   const hypothesisSummary = buildHypothesisSummary(stateRecords, lang);
 
+  const allDecisionsCount = items.filter((item) => item.kind === "decision").length;
   let liveFocus: FlowLiveFocus;
   if (pendingDecision) {
     liveFocus = {
@@ -1156,7 +1157,8 @@ export function projectResearchFlow(
         : say({ zh: "最近的研究步骤已结束", en: "Latest research step ended" }, lang),
       detail: compactText(nextHint, 160)
         ?? latestStep?.outcome
-        ?? say({ zh: "共推进 {n} 个研究步骤。", en: "Completed {n} research steps." }, lang, { n: stepItems.length }),
+        ?? say({ zh: "{n} 个研究步骤 · {d} 项决策", en: "Research steps {n} · Decisions {d}" },
+          lang, { n: stepItems.length, d: allDecisionsCount }),
       activeNodeType: latestStep?.nodeType,
       activeStepId: latestStep?.stepId,
     };
@@ -1168,7 +1170,6 @@ export function projectResearchFlow(
     };
   }
 
-  const allDecisionsCount = items.filter((item) => item.kind === "decision").length;
   const issuesAndAdjustmentsCount = items.filter(
     (item) => (item.kind === "step" && item.hasIssue) || (item.kind === "decision" && item.isAdjustment),
   ).length;

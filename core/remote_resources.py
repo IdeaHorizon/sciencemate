@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 _handler = None
@@ -11,6 +12,16 @@ _bindings = None
 
 TERMINAL_STATES = frozenset({"succeeded", "completed", "failed", "cancelled", "timed_out"})
 ACTIVE_STATES = frozenset({"launching", "running"})
+
+
+def ssh_binding_sha256(row: dict) -> str:
+    """Stable identity shared by the Experiment ledger and authenticated SSH service."""
+    binding = {key: row.get(key) for key in (
+        "id", "project_id", "created_by_user_id", "endpoint", "workspace_binding"
+    )}
+    binding["ssh"] = (row.get("config") or {}).get("ssh")
+    encoded = json.dumps(binding, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def submission_id(resource_id, params):
@@ -98,6 +109,7 @@ async def wait(
     max_wait_s=None,
     resume_tool="remote_job",
     resume_arguments=None,
+    expected_binding_sha256=None,
 ) -> dict:
     """Yield to the harness for one exact SSH job, not a command/pgrep loop.
 
@@ -125,9 +137,13 @@ async def wait(
     registered = False
     failures = 0
 
+    binding = (
+        {} if expected_binding_sha256 is None else {"expected_binding_sha256": expected_binding_sha256}
+    )
+
     async def observe():
         nonlocal expected, failures, registered
-        result = await call(state, "status", resource_id=resource_id, job_id=job_id)
+        result = await call(state, "status", resource_id=resource_id, job_id=job_id, **binding)
         if result.get("status") != "success":
             failures += 1
             return {

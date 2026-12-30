@@ -102,6 +102,72 @@ async def test_unverified_completion_is_not_published(worker, answer):
 
 
 @pytest.mark.asyncio
+async def test_direction_review_precedes_file_mutation_and_allows_correction(worker):
+    from core.research_alignment import before_write
+
+    file = {"path": "project/notes/metric.md", "content": "Q71 RMSE"}
+    reviewer = Review("drift", "aligned", "interim", TimeoutError())
+    assert await before_write(worker, reviewer, "write_file", file) is None
+    worker.hook_state["_assignment_study"] = {
+        "direction_changes": ["Switch to RMSE", "Restore MAE"]
+    }
+    refused = await before_write(worker, reviewer, "write_file", file)
+    assert refused["executed"] is False and refused["latest_amendment"] == "Restore MAE"
+    assert reviewer.prompts[0]["proposal"] == file
+    assert await before_write(worker, reviewer, "write_file", dict(file, content="Q71 MAE")) is None
+    edit = {"path": file["path"], "new_string": "Temporary comparison with RMSE"}
+    assert await before_write(worker, reviewer, "edit_file", edit) is None
+    assert (await before_write(worker, reviewer, "edit_file", edit))["executed"] is False
+    assert not (worker.project_worktree / "notes/metric.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_unlinked_written_output_is_checked_against_intake_and_digest(worker):
+    from shared.tools.builtin import _write_observed_file
+
+    ws = worker.project_worktree
+    (ws / "notes").mkdir()
+    target = ws / "notes/metric.md"
+    worker.hook_state["_assignment_study"] = {"direction_changes": ["Switch to RMSE"]}
+    record_forwarded_question(
+        worker, "latest", "Save the metric to project/notes/metric.md", "writing"
+    )
+    record(
+        worker, SimpleNamespace(status="completed", terminal_cause="model_finished", tool_calls=[])
+    )
+    _write_observed_file(worker, target, b"Q71 RMSE")
+    _write_observed_file(worker, ws / "notes/draft.md", b"not submitted")
+    llm = Review("aligned")
+    assert await settle(worker, llm, "completed", "Saved.") == ("completed", "Saved.")
+    [submitted] = llm.prompts[0]["files"]
+    assert submitted["written_this_turn"] and submitted["excerpt"] == "Q71 RMSE"
+    assert llm.prompts[0]["study"]["direction_changes"] == ["Switch to RMSE"]
+    target.write_text("Q17 MAE")
+    assert (await settle(worker, llm, "completed", "Saved."))[0] == "incomplete"
+    assert len(llm.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_verify_and_present_tool_links_from_the_bound_study_only(worker):
+    ws = worker.project_worktree
+    (ws / "notes").mkdir()
+    (ws / "notes/protocol.md").write_text("Q17, RMSE")
+    (worker.project_root / "protocol.md").write_text("Q71, MAE")
+    (ws / "notes/other.md").symlink_to(worker.project_root / "protocol.md")
+    llm = Review("aligned")
+    reply = (
+        "[study](project/notes/protocol.md) [other](project/notes/other.md) "
+        "[outside](project/../protocol.md) [external](https://example.org/project/notes/protocol.md)"
+    )
+    status, answer = await settle(worker, llm, "completed", reply)
+    assert status == "completed"
+    assert answer == reply
+    evidence = {row["path"]: row.get("excerpt") for row in llm.prompts[0]["files"]}
+    assert evidence["project/notes/protocol.md"] == "Q17, RMSE"
+    assert "Q71" not in str(evidence)
+
+
+@pytest.mark.asyncio
 async def test_unreadable_and_untrusted_paths_are_not_topic_evidence(worker):
     ws = worker.project_worktree
     secret = worker.project_root / "private.md"

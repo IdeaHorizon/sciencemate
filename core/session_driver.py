@@ -76,11 +76,12 @@ class SessionFrontend:
 
 @dataclass(frozen=True)
 class TurnOutcome:
-    #: run_loop 的状态词表（completed / paused / cancelled / void）。
-    #: paused 只在 pause 逃逸出 turn 时出现（ask_pause=None 的前端）。
+    #: 本次执行的状态。paused 表示仍有待处理的决定。
     status: str
-    #: 用户可见回复；status=paused 时为 ""（文本随 resume 路径产生）。
+    #: 用户可见回复。讨论待确认的决定时可以有回复，同时保留原问题。
     reply: str
+    #: 纯对话不触发科研续跑或成果验收。
+    dialogue_only: bool = False
 
 
 def can_continue_with_background(state) -> bool:

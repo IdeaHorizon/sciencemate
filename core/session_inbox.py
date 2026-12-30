@@ -33,36 +33,27 @@ async def interjection_turn(state, message_id=None, text=None):
 
 def restore_forwarded_messages(state):
     """Recover accepted child notices newer than the restored conversation checkpoint."""
-    import json
+    from core.node_events import forwarded_messages
+
     delivered = state.hook_state.get("delivered_research_messages") or {}
     queue = state.hook_state.get("injected_messages") or []
     seen = {(item.get("user_message_id"), item.get("injected_at")) for item in queue}
-    path = state.transcript_path
-    if not path.is_file():
-        return
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            if '"research_message_forwarded"' not in line:
+    for row in forwarded_messages(state):
+        notice = row.get("notice") or {}
+        if (row.get("session_id") != state.session_id
+                or row.get("dispatch_id") != state.parent_dispatch_id or not isinstance(notice, dict)):
+            continue
+        key = notice.get("user_message_id")
+        stamp = notice.get("injected_at", "")
+        ack = delivered.get(key)
+        if isinstance(ack, dict):
+            if ack.get("dispatch_id") == state.parent_dispatch_id and ack.get("delivered_at", "") >= stamp:
                 continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            notice = row.get("notice") or {}
-            if (row.get("event") != "research_message_forwarded" or row.get("session_id") != state.session_id
-                    or row.get("dispatch_id") != state.parent_dispatch_id or not isinstance(notice, dict)):
-                continue
-            key = notice.get("user_message_id")
-            stamp = notice.get("injected_at", "")
-            ack = delivered.get(key)
-            if isinstance(ack, dict):
-                if ack.get("dispatch_id") == state.parent_dispatch_id and ack.get("delivered_at", "") >= stamp:
-                    continue
-            elif key in delivered and ack == state.parent_dispatch_id:
-                continue
-            if key and (key, stamp) not in seen:
-                state.hook_state.setdefault("injected_messages", []).append(notice)
-                seen.add((key, stamp))
+        elif key in delivered and ack == state.parent_dispatch_id:
+            continue
+        if key and (key, stamp) not in seen:
+            state.hook_state.setdefault("injected_messages", []).append(notice)
+            seen.add((key, stamp))
 
 
 async def wait_for_interjection(state):

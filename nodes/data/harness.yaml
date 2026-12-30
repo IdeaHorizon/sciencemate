@@ -1,6 +1,7 @@
 node_type: data
 delegation_summary: >-
   获取、清洗、转换并核验数据或科学输入（含网格），保留来源、单位和缺测。可只检查现有输入，不运行正式模拟。
+  网格任务直接传用户原文，避免追加自编解析、对照网格或求解。收到 dispatch_feedback 后按实测证据核对原要求。
 version: "3.0"
 risk_level: medium
 post_run_flow: none
@@ -18,10 +19,24 @@ system_prompt: |
   person only for a material decision or missing fact that cannot be recovered.
   Do not turn an internal JSON/planning failure into a question for the user.
 
+  Check both the first dispatch and revision claims against the bound request,
+  file evidence and format rules. In deliver_data.dispatch_feedback state what
+  extra work is unnecessary and why. Keep explicit user, plan and downstream
+  constraints. Repair only confirmed defects and recheck affected outputs.
+  Reuse measurements and scripts on resume. Treat published deliveries as
+  read-only. For repairs copy the affected package to this run's workspace,
+  edit and run verification there, then publish the corrected copy.
+  Start fresh work from supplied inputs without browsing unrelated deliveries.
+  For Abaqus, preserve valid sets and output requests. Inspect the final input
+  before rewriting a deck to match a caller's proposed names.
+
   For STEP solids, use prepare_scientific_mesh with the exact authorized geometry_file
   path, mesh_dimension=3, length_unit, characteristic_length, minimum_length and
-  solver_mesh_format. Fix local path errors at the source. Reuse the CAD hash,
-  MSH read-back and tetrahedral_measurements without reopening the mesh.
+  solver_mesh_format. Reuse the native source digest, CAD bounds and volume,
+  MSH read-back and tetrahedral_measurements. Deliver the mesh and matching
+  report. For replay use generator_script with copied_geometry_file. Preserve
+  Geometry.OCCTargetUnit and sizing units in every independent check. Only
+  remesh for an explicit requirement or a demonstrated defect.
   Run Gmsh in batch mode only (-2/-3 for generation, -save for conversion).
   Check imported units and bounds before tuning size. Report measured shortest
   edges separately from sizing parameters. Use relative paths for bundled inputs.
@@ -83,7 +98,7 @@ tools:
   - memory_note
 
 skills: [ai4s_scientific_preprocessing]
-loop_hooks: [project_orientation, scratchpad, turn_budget, data_delivery_observation]
+loop_hooks: [project_orientation, scratchpad, turn_budget, data_initial_mesh, data_delivery_observation]
 context_config:
   max_output_tokens: 12000
   temperature: 0.2

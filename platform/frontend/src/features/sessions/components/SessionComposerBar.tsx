@@ -429,7 +429,7 @@ export function SessionComposerBar({
         <>
           <button
             type="button"
-            className="composer-chip"
+            className="composer-chip composer-chip--attach"
             onClick={() => fileRef.current?.click()}
             disabled={addingFile}
             title={
@@ -439,7 +439,7 @@ export function SessionComposerBar({
             }
           >
             {addingFile ? <Loader2 size={13} className="spin" /> : <Paperclip size={13} />}
-            {addingFile ? t({ zh: "正在上传…", en: "Uploading…" }) : t({ zh: "添加文件", en: "Add a file" })}
+            {addingFile ? t({ zh: "正在上传…", en: "Uploading…" }) : <span className="composer-attach-label">{t({ zh: "添加文件", en: "Add a file" })}</span>}
           </button>
           <input
             ref={fileRef}

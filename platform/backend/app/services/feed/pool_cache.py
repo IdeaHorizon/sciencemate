@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import event, func, inspect, select
 from sqlalchemy.orm import Session
+from app.models.execution import SessionMessage
 from app.models.feed import FeedEngagement, FeedEngagementAction, FeedItem
 from app.models.project import Project
 from app.models.user import User
@@ -41,14 +42,27 @@ def clear():
 
 @event.listens_for(Session, "after_flush")
 def _remember_changes(session, context):
-    for obj in (*session.new, *session.dirty, *session.deleted):
+    dirty = session.dirty
+    deleted = session.deleted
+    for obj in (*session.new, *dirty, *deleted):
+        if not isinstance(obj, (SessionMessage, FeedItem, FeedEngagement, User, Project)):
+            continue
+        if obj in dirty and not session.is_modified(obj, include_collections=False):
+            continue
+        if isinstance(obj, SessionMessage) and obj.role == "user":
+            # Project signals include the most recent user messages.
+            session.info["feed_pool_changed"] = "hard"
         if isinstance(obj, FeedEngagement) and obj.action == FeedEngagementAction.IMPRESSION:
             continue  # Exposure is neutral in ranking; scrolling cannot clear pages.
         if isinstance(obj, (FeedEngagement, User, Project)):
             session.info["feed_pool_changed"] = "hard"
         elif isinstance(obj, FeedItem):
-            sensitive = obj in session.deleted or (obj in session.dirty and any(inspect(obj).attrs[name].history.has_changes()
-                for name in ("visibility", "organization_id")))
+            sensitive = obj in deleted or (
+                obj in dirty and any(
+                    inspect(obj).attrs[name].history.has_changes()
+                    for name in ("visibility", "organization_id")
+                )
+            )
             if sensitive:
                 session.info["feed_pool_changed"] = "hard"
             else:
@@ -71,7 +85,8 @@ def _discard_changes(session):
     session.info.pop("feed_pool_changed", None)
 
 
-async def get_pool(db, user, build, *, allow_stale=False, namespace="recommendations"):
+async def input_keys(db, user, namespace: str) -> tuple[str, str]:
+    """Identify inputs independently of the age or existence of a UI snapshot."""
     from app.services.feed.project_context import remote_revision
 
     # Cheap database markers also notice inserts/project edits by another process.
@@ -91,6 +106,11 @@ async def get_pool(db, user, build, *, allow_stale=False, namespace="recommendat
                                    settings.feed_collector_enabled], sort_keys=True, default=str)
     profile_key = hashlib.sha256(profile_identity.encode()).hexdigest()
     key = hashlib.sha256(identity.encode()).hexdigest()
+    return key, profile_key
+
+
+async def get_pool(db, user, build, *, allow_stale=False, namespace="recommendations"):
+    key, profile_key = await input_keys(db, user, namespace)
     cached = _cache.get(key)
     if cached and time.monotonic() - cached[0] < TTL_SECONDS:
         _cache.move_to_end(key)

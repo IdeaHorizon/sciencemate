@@ -1762,8 +1762,7 @@ async def _read_file(state: State, path: str, offset: int = 0,
     try:
         # Magic and decoding describe actual bytes; a .tex label is no evidence
         # that an imported PDF (or a legacy damaged PDF preview) is TeX.
-        from shared.lib.source_text import media_type, source_observation
-        import hashlib
+        from shared.lib.source_text import media_type, numbered_page, source_observation
         with abs_path.open("rb") as source:
             sample = source.read(8192)
             media = media_type(sample)
@@ -1780,47 +1779,11 @@ async def _read_file(state: State, path: str, offset: int = 0,
                     result = frame_payload(result, via="resources", source=material,
                                            witness=witness_for(abs_path))
                 return result
-        size = 0
-        raw_hash = hashlib.sha256()
-        selected: list[str] = []
-        out_bytes = 0
-        total_lines = 0
-        bytes_capped = False
-        partial_line = False
-        # 逐行流式读，不再 read_text() 整个吞进内存 —— 18MB 的 jsonl 也只在
-        # 内存里留下最多 _MAX_READ_BYTES 的输出。
-        with abs_path.open("rb") as fh:
-            for chunk_index, raw_line in enumerate(fh):
-                raw_hash.update(raw_line)
-                size += len(raw_line)
-                decoded = raw_line.decode("utf-8-sig" if chunk_index == 0 else "utf-8")
-                if "\x00" in decoded or any(ord(c) < 32 and c not in "\t\r\n\f" for c in decoded):
-                    raise ValueError("Binary bytes cannot be read as UTF-8 text")
-                normalized = decoded.replace("\r\n", "\n").replace("\r", "\n")
-                logical = normalized.split("\n")
-                if normalized.endswith("\n"):
-                    logical.pop()
-                for line in logical:
-                    idx = total_lines
-                    total_lines += 1
-                    if idx < start or bytes_capped or len(selected) >= max_lines:
-                        continue          # 继续扫只为把 total_lines 数完
-                    prefix = f"{idx + 1}\t"
-                    sep = 1 if selected else 0          # join 用的 "\n" 也占字节
-                    cost = sep + len(prefix) + len(line.encode("utf-8"))
-                    if out_bytes + cost > _MAX_READ_BYTES:
-                        if selected:
-                            # 已经有整行了 —— 别把这行切一半，留给下一页整着读。
-                            # 切开会让 next_offset 指向下一行，这行的后半永远读不到。
-                            bytes_capped = True
-                            continue
-                        # 第一行自己就超预算：只能切，并如实说"这行没读完"
-                        room = _MAX_READ_BYTES - len(prefix)
-                        line = line.encode("utf-8")[:max(0, room)].decode("utf-8", errors="ignore")
-                        bytes_capped = partial_line = True
-                        cost = len(prefix) + len(line.encode("utf-8"))
-                    selected.append(prefix + line)
-                    out_bytes += cost
+            source.seek(0)
+            page = await numbered_page(source, start=start, limit=max_lines, byte_limit=_MAX_READ_BYTES)
+        selected, total_lines, size = page.lines, page.total_lines, page.size
+        bytes_capped = page.bytes_capped
+        partial_line = page.partial_line
     except Exception as e:
         return {"status": "error", "error": f"读文件失败：{type(e).__name__}: {e}"}
 
@@ -1831,7 +1794,7 @@ async def _read_file(state: State, path: str, offset: int = 0,
     # 标记为已读，write/edit 才能继续
     state.files_read.add(str(abs_path))
     if (versions := _research_file_versions(state, abs_path)) is not None:
-        versions[str(abs_path)] = raw_hash.hexdigest()
+        versions[str(abs_path)] = page.sha256
 
     result = {
         "status": "success",
@@ -1840,11 +1803,11 @@ async def _read_file(state: State, path: str, offset: int = 0,
         "lines_returned": len(selected),
         "total_lines": total_lines,
         "size_bytes": size,
-        "sha256": raw_hash.hexdigest(), "media_type": "text/plain",
+        "sha256": page.sha256, "media_type": "text/plain",
         "extraction": "numbered_text", "position_unit": "numbered_lines",
         "offset": start,
         "_source_observations": [source_observation(path=abs_path,
-            sha256=raw_hash.hexdigest(), extraction="numbered_text", offset=start,
+            sha256=page.sha256, extraction="numbered_text", offset=start,
             content=numbered, position_unit="numbered_lines",
             read_lines=len(selected), total_lines=total_lines)],
         "truncated": end < total_lines or bytes_capped,
@@ -2176,6 +2139,10 @@ def _write_observed_file(state, path, data, *, editing=False):
                 raise ValueError("Workspace version conflict: read_file again and merge the changes.")
     result = _write_file_content(state, path, data)
     versions[key] = hashlib.sha256(data).hexdigest()
+    if (getattr(state, "node_type", None) == "_orchestrator"
+            and state.hook_state.get("human_intake_ref")):
+        relative = path.relative_to(Path(state.project_worktree).resolve()).as_posix()
+        state.hook_state.setdefault("_assignment_writes", {})[relative] = versions[key]
     return result
 
 

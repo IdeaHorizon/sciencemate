@@ -84,6 +84,16 @@ def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, install
         # Other tables already exist at these historical revisions. Keep their
         # minimal pre-upgrade shape while exercising CNKI's data preservation.
         connection.execute("CREATE TABLE projects (id TEXT PRIMARY KEY)")
+        # 001 created project_configs and 052 added per-project targets. Keep a
+        # bound project so the head upgrade also proves 065 preserves its choice.
+        connection.execute("INSERT INTO projects VALUES ('research')")
+        connection.execute(
+            "CREATE TABLE project_configs (id TEXT PRIMARY KEY, project_id TEXT UNIQUE NOT NULL "
+            "REFERENCES projects(id), execution_target VARCHAR(80))"
+        )
+        connection.execute(
+            "INSERT INTO project_configs VALUES ('config', 'research', 'wsl:Ubuntu-24.04')"
+        )
         # 064 adds a replay cursor and a source-position index to these existing tables.
         connection.execute("CREATE TABLE runs (id TEXT PRIMARY KEY)")
         connection.execute(
@@ -121,6 +131,9 @@ def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, install
     with sqlite3.connect(database) as connection:
         versions = connection.execute("SELECT version_num FROM alembic_version").fetchall()
         assert versions == [(head,)]
+        assert connection.execute(
+            "SELECT project_id, execution_target, resource_budget FROM project_configs"
+        ).fetchall() == [("research", "wsl:Ubuntu-24.04", None)]
         assert connection.execute(
             "SELECT id, context_window_tokens, catalog_window_tokens "
             "FROM model_backend_configs ORDER BY id"

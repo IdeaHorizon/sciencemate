@@ -140,7 +140,7 @@ async def test_an_attempted_send_never_promises_non_delivery(during_send, recove
         _await_terminal=AsyncMock(side_effect=error), authorized_risk_classes=[],
         autonomy_mode="continuous_research" if recovery else "assisted", science_goal=None,
         execution_target=None,
-        deliverable_target=None, binding=None, inflight_request_id="",
+        deliverable_target=None, resource_budget=None, binding=None, inflight_request_id="",
     )
     with pytest.raises(hs.HarnessSessionError) as caught:
         await hs._ProjectHarnessSession._rpc_locked(

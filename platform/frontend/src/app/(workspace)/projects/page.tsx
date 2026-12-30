@@ -80,7 +80,7 @@ function ProjectsContent() {
           <h1 className="page-title">{t({ zh: "项目", en: "Projects" })}</h1>
           <p className="page-subtitle">{t({ zh: "每个项目是一个独立的研究工作区，包含会话、证据和成果。", en: "Each project is a research workspace that holds its sessions, evidence and outputs." })}</p>
         </div>
-        <Button size="sm" iconLeft={<Plus size={13} />} onClick={() => setOpen(true)}>{t({ zh: "新建项目", en: "New project" })}</Button>
+        <Button variant="primary" size="md" iconLeft={<Plus size={15} />} onClick={() => setOpen(true)}>{t({ zh: "新建项目", en: "New project" })}</Button>
       </header>
       <ProjectsList onCreate={() => setOpen(true)} />
 

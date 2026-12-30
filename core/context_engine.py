@@ -123,17 +123,8 @@ def _write_first_turn_node_inputs_receipt(state, node_inputs: dict | None) -> No
             # replacement link; a digest alone cannot recover or consume them.
             try:
                 first_digest = _json.loads(path.read_text(encoding="utf-8")).get("digest")
-                previous_digest = first_digest
-                if state.transcript_path.exists():
-                    with state.transcript_path.open(encoding="utf-8") as transcript:
-                        for line in transcript:
-                            try:
-                                event = _json.loads(line)
-                            except _json.JSONDecodeError:
-                                continue
-                            if (isinstance(event, dict) and event.get("event") == "resumed_node_inputs"
-                                    and event.get("keys")):
-                                previous_digest = event.get("digest") or previous_digest
+                from core.node_events import previous_input_digest
+                previous_digest = previous_input_digest(state) or first_digest
                 state.append_transcript(
                     "resumed_node_inputs",
                     keys=sorted(values),
@@ -439,7 +430,7 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
         sections.append(cap)
         _mark("platform_capabilities")
 
-    if state is not None and harness.node_type in {"_orchestrator", "analysis", "experiment", "data"}:
+    if state is not None and harness.node_type in {"_orchestrator", "analysis", "experiment", "data", "literature"}:
         from core.offline_resources import render
         volatile.append(render(state))
         _mark("task_resources")

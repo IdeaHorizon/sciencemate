@@ -18,6 +18,7 @@ import {
   projectProfilePatch,
   type ProjectProfileDraft,
 } from "@/features/projects/lib/project-profile";
+import { ProjectJobBudget } from "./ProjectJobBudget";
 import { ProjectSSHResources } from "@/features/resources/components/ProjectSSHResources";
 import { pushError } from "@/stores/notification";
 import { useSettingsModal } from "@/stores/settings-modal";
@@ -26,7 +27,7 @@ import { useT } from "@/shared/i18n";
 function ProjectSettingsModalBody({ projectId }: { projectId: string }) {
   const t = useT();
   const queryClient = useQueryClient();
-  const [draft, setDraft] = useState<ProjectProfileDraft | null>(null);
+  const [edits, setDraft] = useState<ProjectProfileDraft | null>(null);
   const [askingArchive, setAskingArchive] = useState(false);
 
   const projectQuery = useQuery({
@@ -39,9 +40,8 @@ function ProjectSettingsModalBody({ projectId }: { projectId: string }) {
   const listed = useProjects().data?.find((item) => item.id === projectId);
   const inAnOrganisation = servedByAnOrganisation || listed?.home?.kind === "organisation";
 
-  useEffect(() => {
-    if (project) setDraft(projectProfileDraft(project));
-  }, [project]);
+  // Refreshing another setting must not discard unsaved profile edits.
+  const draft = edits ?? (project ? projectProfileDraft(project) : null);
 
   const update = useMutation({
     mutationFn: (data: UpdateProjectRequest) => api.updateProject(projectId, data),
@@ -50,7 +50,7 @@ function ProjectSettingsModalBody({ projectId }: { projectId: string }) {
         current ? { ...current, ...updated } : current,
       );
       await queryClient.invalidateQueries({ queryKey: qk.projects() });
-      setDraft(projectProfileDraft(updated));
+      setDraft(null);
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "保存失败", en: "Save failed" })),
   });
@@ -225,6 +225,9 @@ function ProjectSettingsModalBody({ projectId }: { projectId: string }) {
         </section>
       )}
 
+      {project.config && (
+        <ProjectJobBudget projectId={projectId} value={project.config.resource_budget} editable={canManageSettings} />
+      )}
       <ProjectInstructionsEditor projectId={projectId} editable={canManageSettings} />
       <ProjectSkillsPanel key={projectId} projectId={projectId} editable={canManageSettings} />
       <ProjectDreamingPanel projectId={projectId} canManage={canManageSettings} />

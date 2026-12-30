@@ -934,6 +934,9 @@ async def update_project_config(
         raise HTTPException(status_code=404, detail=say({"zh": "找不到项目设置", "en": "Project config not found"}, language_for(user)))
 
     update_data = data.model_dump(exclude_unset=True)
+    if "resource_budget" in update_data:
+        budget = data.resource_budget
+        update_data["resource_budget"] = (budget.model_dump(exclude_none=True) or None) if budget else None
     previous_approval = (config.operation_mode, config.autonomous_authorized_risk_classes)
     if "operation_mode" in update_data and "autonomous_authorized_risk_classes" not in update_data:
         # A mode-only choice revokes the legacy wildcard even when selecting

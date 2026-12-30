@@ -9,6 +9,7 @@ from core.tool_registry import ToolDefinition, register_tool
 
 DEFAULT_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 300.0
+DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 15.0
 
 _IMPLEMENTATIONS = {
     "build_scientific_preprocessing_package": (
@@ -133,14 +134,16 @@ register_tool(
                 "expected_revision": {"type": "string"},
                 "asset_kind": {
                     "type": "string",
+                    "description": "Use official_file or its search alias reference for exact official files. Reserve archive for data archives. Use managed environments for software dependencies.",
                     "enum": [
                         "dataset", "parameters", "archive", "structure",
-                        "geometry_or_mesh", "official_file",
+                        "geometry_or_mesh", "official_file", "reference",
                     ],
                 },
                 "timeout_seconds": {
-                    "type": "number", "minimum": 5, "default": DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
-                    "description": "HTTP connection/read inactivity timeout, not a total transfer duration limit. Active large transfers may take longer.",
+                    "type": "number", "minimum": 5,
+                    "description": (f"HTTP inactivity timeout. Defaults to {DEFAULT_DISCOVERY_TIMEOUT_SECONDS:g} s "
+                                    f"for discovery_only and {DEFAULT_DOWNLOAD_TIMEOUT_SECONDS:g} s for downloads."),
                 },
             },
             "required": ["url"],

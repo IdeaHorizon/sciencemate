@@ -1278,6 +1278,10 @@ class WorkspaceCatalogue:
         data["sessions"][session_id] = binding
         if selection:
             workspace = data["workspaces"][key]
+            if selection.get("direction_changes"):
+                if workspace.get("direction_changes", []) != selection["previous_direction"]:
+                    raise ResearchWorkspaceConflictError("Study direction changed during selection")
+                workspace["direction_changes"] = selection["direction_changes"]
             if (selection.get("objective")
                     and workspace.get("creation_request") == selection["command_id"]):
                 workspace["objective"] = selection["objective"]

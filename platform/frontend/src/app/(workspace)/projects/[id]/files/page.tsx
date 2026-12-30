@@ -22,15 +22,7 @@ function ProjectFilesContent() {
     // 需要它的页面上，不去动所有 `.page`。
     <div className="page page-fills-height">
       <header className="page-header">
-        <div>
-          <h1 className="page-title">{t({ zh: "项目文件", en: "Project files" })}</h1>
-          <p className="page-subtitle">
-            {t({
-              zh: "这里列出当前工作区的文件。回到会话可以查看本轮改动或添加文件。",
-              en: "Files in this workspace. Return to the session to review changes or add files.",
-            })}
-          </p>
-        </div>
+        <h1 className="page-title">{t({ zh: "项目文件", en: "Project files" })}</h1>
       </header>
       <ProjectFilesView projectId={projectId} sessionId={sessionId} />
     </div>

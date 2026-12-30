@@ -3,6 +3,7 @@
 import { createElement, memo, useId, useMemo, type ReactNode } from "react";
 import type { Definition, RootContent } from "mdast";
 import type { Artifact, ConceptAnnotation } from "@/lib/api";
+import { WorkspaceFileIcon } from "@/shared/icons/WorkspaceFileIcon";
 import { InlineWorkspaceImage } from "@/features/file-preview/components/InlineWorkspaceImage";
 import { useWorkspaceFiles } from "@/features/file-preview/components/WorkspaceFileOpener";
 import { looksLikeImagePath, workspaceTargetOf } from "@/features/file-preview/lib/workspace-target";
@@ -136,7 +137,7 @@ function WorkspaceReference({
       onClick={() => workspace.openFile(path)}
       title={t({ zh: `在右栏打开 ${path}`, en: `Open ${path} in the side panel` })}
     >
-      <code>{label}</code>
+      <WorkspaceFileIcon path={path} /><code>{label}</code>
     </button>
   );
 }

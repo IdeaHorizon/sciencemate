@@ -149,9 +149,9 @@ subprocess_call_sites:
     argv_source: framework
     reason: "nvidia-smi --query-gpu=index 只读查询，argv 固定，可执行文件路径来自 which；回答「看得见哪几张卡」给分卡与 gpu_capability 用（#893 阶段 1）"
   - file: core/isolation/wsl.py
-    sites: [_exec, list_distros]
+    sites: [_exec, registered_distros]
     argv_source: framework
-    reason: "wsl 执行目标的 Windows 一侧（worker，Medium IL）：_exec 起 wsl.exe -d <发行版> --exec 跑 wslpath（量挂载根）与 _wsl_entry.py probe（在发行版里真探一次 linux 后端能守到什么）；list_distros 起 wsl.exe -l -q 列已注册的发行版给设置页。argv 全是框架拼的，发行版名经 core.execution_target 的写法校验。模型命令不走这里——它由 prepare 交给咽喉起（RFC_WINDOWS_EXECUTION_TARGETS D9）"
+    reason: "wsl 执行目标的 Windows 一侧（worker，Medium IL）：_exec 起 wsl.exe -d <发行版> --exec 跑 wslpath（量挂载根）与 _wsl_entry.py probe（在发行版里真探一次 linux 后端能守到什么）；registered_distros 起 wsl.exe -l -q 供设置页和执行上下文列出已注册的发行版。argv 全是框架拼的，发行版名经 core.execution_target 的写法校验。模型命令不走这里——它由 prepare 交给咽喉起（RFC_WINDOWS_EXECUTION_TARGETS D9）"
   - file: core/isolation/_wsl_entry.py
     sites: [run]
     argv_source: framework
@@ -204,6 +204,10 @@ subprocess_call_sites:
     reason: "版本历史归 git：按账本里那一版的 sha256 在这条路径的历史里找同哈希 blob（git log --format=%H -- path；git show <commit>:<path>），argv 全是框架拼的"
 
   # ── platform/backend ──
+  - file: platform/backend/app/launcher_supervisor.py
+    sites: [supervise]
+    argv_source: framework
+    reason: "Linux 监督进程只用当前解释器重新启动 app.launcher，主机和端口来自用户启动参数，不接受模型命令。"
   - file: platform/backend/app/main.py
     sites: [_record_what_this_machine_enforces]
     argv_source: framework

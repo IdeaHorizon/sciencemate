@@ -5,7 +5,8 @@ import { useLanguage, useT } from "@/shared/i18n";
 import { saveBlobAs } from "@/shared/save-file";
 import { measure } from "@/features/feedback/metrics";
 import { useQuickDownload } from "@/features/feedback/QuickDownload";
-import { pushFailure, pushSuccess } from "@/stores/notification";
+import { beginDiagnostics } from "../components/DiagnosticsProgress";
+import { pushFailure, pushInfo, pushSuccess } from "@/stores/notification";
 import { DiagnosticsError, fetchSessionDiagnostics } from "../api/session-repository";
 import type { DiagnosticsScope } from "../lib/diagnostics";
 
@@ -25,25 +26,32 @@ export function useSessionDiagnostics(projectId: string, sessionId: string) {
     mutationFn: async (scope: DiagnosticsScope) => {
       const started = Date.now();
       const finish = measure(scope === "summary" ? "summary" : "diagnostics");
-      const { blob, filename, requestId } = await fetchSessionDiagnostics(projectId, sessionId, lang, scope)
-        .catch(error => {
-          if (error instanceof DiagnosticsError) error.elapsed = Date.now() - started;
-          finish(error instanceof DiagnosticsError ? error.code : "network");
-          throw error;
-        });
-      // Hand off the file, without retaining a large archive in the mutation cache.
+      const task = beginDiagnostics(scope, sessionId);
       try {
-        saveBlobAs(blob, filename);
+        const { blob, filename, requestId } = await fetchSessionDiagnostics(
+          projectId, sessionId, lang, scope, task.signal, task.update,
+        );
+        task.signal.throwIfAborted();
+        try {
+          saveBlobAs(blob, filename);
+        } catch {
+          throw new DiagnosticsError(t({
+            zh: "诊断包已生成，但无法启动保存。请检查下载设置。",
+            en: "The archive is ready but the download could not start. Check download settings.",
+          }), 0, "save_failed", requestId);
+        }
         finish("ok");
         return { requestId, elapsed: Date.now() - started };
-      } catch {
-        finish("save_failed");
-        const failure = new DiagnosticsError(t({
-          zh: "诊断包已生成，但无法启动保存。请检查下载设置。",
-          en: "The archive is ready but the download could not start. Check download settings.",
-        }), 0, "save_failed", requestId);
-        failure.elapsed = Date.now() - started;
+      } catch (error) {
+        const failure = task.signal.aborted
+          ? new DiagnosticsError(t({ zh: "已取消诊断导出", en: "Diagnostics export cancelled" }),
+            0, "diagnostics_client_disconnected")
+          : error;
+        if (failure instanceof DiagnosticsError) failure.elapsed = Date.now() - started;
+        if (!task.signal.aborted) finish(failure instanceof DiagnosticsError ? failure.code : "network");
         throw failure;
+      } finally {
+        task.close();
       }
     },
     onSuccess: (_, scope) => pushSuccess(scope === "summary" ? t({
@@ -54,6 +62,10 @@ export function useSessionDiagnostics(projectId: string, sessionId: string) {
       en: "Download started. Check conversations, tool output and possible logs from other sessions before sharing.",
     })),
     onError: (error) => {
+      if (error instanceof DiagnosticsError && error.code === "diagnostics_client_disconnected") {
+        pushInfo(error.message);
+        return;
+      }
       pushFailure(error.message, t({ zh: "诊断包下载失败", en: "Diagnostics download failed" }), {
         label: quick.label, onClick: quick.onSelect,
       });

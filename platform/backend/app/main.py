@@ -644,7 +644,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             )
             await db.commit()
         if stale_count:
-            logger.warning("Marked %d orphaned Harness Run(s) stale_unknown", stale_count)
+            logger.warning("Observed %d session(s) without a live worker at startup", stale_count)
             # 重启就停在那儿，等人再开口（wangd 2026-08-18 明确要求）。
             #
             # 这里一度加过"平台自己接着跑"：它需要伪造一条用户消息才能推进
@@ -674,7 +674,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     else:
         # A clean desktop stays idle. Existing explicit follows resume their
         # acquisition, preparation and translation after an application restart.
-        resumed = await feed_collector.resume_saved_subscriptions()
+        resumed = await feed_collector.start_desktop()
         logger.info("public background collection is off; requested subscriptions resumed=%s", resumed)
 
     # 交付对账：把已完成的自主 run 补发到 Artifacts（命门交付链的自愈网）。
@@ -695,9 +695,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         if coroutine is not None:
             long_running.append(asyncio.create_task(coroutine, name=f"edition-{start.__name__}"))
 
+    stop_idle_collector = asyncio.Event()
+    idle_collector = asyncio.create_task(
+        harness_session_manager.run_idle_collector(stop_idle_collector),
+        name="harness-idle-collector",
+    )
     try:
         yield
     finally:
+        # Finish any graceful exit already started before detaching live work.
+        stop_idle_collector.set()
+        await idle_collector
         await literature_access.stop()
         await cnki_collector.stop()
         for task in long_running:

@@ -18,7 +18,8 @@ from sqlalchemy import select
 from app.config import settings
 from app.models.execution import Command, SessionMessage
 from app.models.project import ProjectStatus
-from app.services import harness_bridge_once, research_references, turn_inputs
+from app.services import harness_bridge_once, research_context, research_references, turn_inputs
+from app.services import research_recovery as recovery
 from app.services.harness_imports import harness_module
 from app.services.harness_runtime import (
     _provider_base_url,
@@ -51,7 +52,20 @@ logger = logging.getLogger(__name__)
 # Let it queue in addition to the normal 65s network window. A lookup can need
 # two sequential calls, but neither can outlive the user's own closeout point.
 _BRIDGE_SECONDS = 145
-_CLAIM_SECONDS = 2 * _BRIDGE_SECONDS + 30
+_COMMIT_SECONDS = 30
+_CLAIM_SECONDS = 2 * _BRIDGE_SECONDS + _COMMIT_SECONDS
+_CAN_RESUBMIT = {
+    "MODEL_UNAVAILABLE",
+    "MODEL_RATE_LIMITED",
+    "MODEL_REQUEST_REJECTED",
+    "timeout",
+    "runtime_error",
+    "upstream_unavailable",
+    "ConnectionError",
+    "SaidToAPerson",
+}
+_CONTINUE = {"继续", "continue", "resume"}
+_RETRY = {"重试", "重试上次请求", "再试一次", "retry", "try again"}
 
 
 class Material(BaseModel):
@@ -72,6 +86,9 @@ class Choice(BaseModel):
     text: str = Field(default="", max_length=8000)
     answers_clarification: bool = False
     objective: str = Field(default="", max_length=360)
+    direction_change: str = Field(default="", max_length=180)
+    evidence_task: Literal["quote", "extract", "compare", "verify"] = "extract"
+    _citations: list[dict] = []
     excluded_uploads: list[str] = Field(default_factory=list, max_length=32)
     excluded_references: list[str] = Field(default_factory=list, max_length=32)
     references: list[Material] = Field(default_factory=list, max_length=12)
@@ -100,6 +117,8 @@ def inventory(catalogue, sid, upload_ids, request_text=""):
         try:
             if ws.get("objective"):
                 row["objective"] = ws["objective"][:360]
+            if ws.get("direction_changes"):
+                row["direction_changes"] = ws["direction_changes"]
             if ws.get("source_workspace_id"):
                 row["derived_from"] = ws["source_workspace_id"]
             row["files"] = research_references.filenames(root, request_text)
@@ -174,9 +193,12 @@ def _aliases(brief):
         if "derived_from" in row:
             row["derived_from"] = ids.get(row["derived_from"])
         candidates.append(row)
-    return dict(brief, current=ids.get(brief["current"]), candidates=candidates), {
-        alias: key for key, alias in ids.items()
-    }
+    mapped = dict(brief, current=ids.get(brief["current"]), candidates=candidates)
+    if "previous_studies" in brief:
+        mapped["previous_studies"] = [ids.get(k) for k in brief["previous_studies"]]
+    if "resolved_mention" in brief:
+        mapped["resolved_mention"] = ids[brief["resolved_mention"]]
+    return mapped, {alias: key for key, alias in ids.items()}
 
 
 def _reference_names(candidates, text):
@@ -205,7 +227,7 @@ async def choose(backend, brief):
         brief["current"]
         and not brief.get("pending_request")
         and not brief["attachments"]
-        and message.rstrip("。.!！").casefold() in {"继续", "continue", "resume"}
+        and message.rstrip("。.!！").casefold() in _CONTINUE
     ):
         return Choice(action="use", workspace_id=brief["current"]), 0
     if backend.provider == "demo":
@@ -216,11 +238,7 @@ async def choose(backend, brief):
     request["review_external_access"] = True
     # Before a worker can be bound, verify ambiguous destinations independently.
     # A normal continuation with no competing studies needs no second call.
-    if len(request["candidates"]) > 1 and message.rstrip("。.!！").casefold() not in {
-        "继续",
-        "continue",
-        "resume",
-    }:
+    if len(request["candidates"]) > 1 and message.rstrip("。.!！").casefold() not in _CONTINUE:
         request["review_destination"] = True
     offered = {(r["id"], name) for r in request["candidates"] for name in r["uploads"]}
     if offered:
@@ -325,10 +343,19 @@ async def _infer(backend, brief):
         secret=secret or None,
     )
     usage = max(0, int(event.get("tokens") or 0))
+    if event.get("recovered"):
+        logger.info("Recovered routing model calls in %s", event["recovered"])
     try:
         if event.get("route_error"):
-            raise ScopeError(event["route_error"])
-        return Choice.model_validate(event["decision"]), usage
+            error = ScopeError(event["route_error"])
+            error.route_stage = event.get("failed_stage")
+            raise error
+        result = Choice.model_validate(event["decision"])
+        if brief.get("context_version") == 2 and "excerpts" in brief:
+            result._citations = event.get("citations", [])
+            if not result._citations:
+                raise ScopeError("EVIDENCE_INCOMPLETE")
+        return result, usage
     except (ValidationError, ScopeError) as exc:
         exc.route_tokens = usage
         raise
@@ -398,6 +425,76 @@ async def finish_dialogue(db, session, command, reply, *, status="completed"):
     }
 
 
+async def _close_expired(db, session, command, lang):
+    # A later bare "continue" cannot authorize work in the previous study.
+    payload = {**command.payload, "routeFailure": "RESEARCH_DEADLINE_EXPIRED"}
+    payload.pop("routeWaiting", None)
+    payload.pop("routeRecovery", None)
+    command.payload = payload
+    return await finish_dialogue(
+        db,
+        session,
+        command,
+        say(
+            {
+                "zh": "研究时限已到，未启动新任务。",
+                "en": "Research time expired before dispatch.",
+            },
+            lang,
+        ),
+        status="incomplete",
+    )
+
+
+def _failure_message(code, stage, lang):
+    if code == "ROUTE_CONTEXT_CHANGED":
+        reason = {
+            "zh": "等待模型恢复期间研究或材料已变化。未启动任务，请核对后重新发送指令。",
+            "en": "The study or materials changed during recovery. Check and resend the request.",
+        }
+    elif code == "PREVIEW_UNSUPPORTED":
+        reason = {
+            "zh": "无法安全预览该附件。请使用不含敏感信息、最多 64,000 字节的 UTF-8 文本文件。",
+            "en": "For preview, use non-sensitive UTF-8 text up to 64,000 bytes.",
+        }
+    elif code in {
+        "SOURCE_FORBIDDEN",
+        "SOURCE_MISMATCH",
+        "DESTINATION_MISMATCH",
+        "DESTINATION_FORBIDDEN",
+    }:
+        reason = {
+            "zh": "未修改文件。请分别指定允许查阅的来源和允许写入的研究。",
+            "en": "No changes made. Please identify the allowed source and the study to edit.",
+        }
+    elif code == "MODEL_REQUEST_REJECTED":
+        reason = {
+            "zh": "模型服务拒绝了请求。请检查模型和服务配置。未切换研究或修改文件。",
+            "en": "Model request rejected. Check service settings. No study or file changes.",
+        }
+    elif code == "MODEL_REFUSED":
+        reason = {
+            "zh": "模型未接受本次请求。未切换研究或修改文件。",
+            "en": "The model declined this request. No study or file changes.",
+        }
+    elif code == "MODEL_RATE_LIMITED":
+        reason = {
+            "zh": "模型服务已限流。未切换研究或修改文件，请稍后重试。",
+            "en": "Model rate limit reached. No study or file changes. Retry later.",
+        }
+    elif stage == "evidence":
+        reason = {
+            "zh": "未能完成文件查证。未切换研究或修改文件，请重试原请求。",
+            "en": "File verification failed. No study or file changes. Retry the original request.",
+        }
+    else:
+        reason = {
+            "zh": "暂时无法核实本次研究请求。未切换研究或修改文件，请重试原请求。",
+            "en": "Verification failed. No study or file changes. Retry the original request.",
+        }
+    return say(reason, lang)
+
+
 async def resolve(db, user, project, session, command, message):
     """Caller holds the input lock. Release it for inference, then revalidate the head."""
     from app.services.harness_sessions import harness_session_manager as runtime
@@ -405,24 +502,20 @@ async def resolve(db, user, project, session, command, message):
     sid, pid = session.session_id, session.project_id
     catalogue = get_project_repository().workspace_catalogue(pid)
     lang = language_for(user)
-    if command.payload.get("routeUntil", 0) > time.time():
+    waiting = command.payload.get("routeWaiting") or {}
+    if command.payload.get("routeUntil", 0) > time.time() and not (
+        waiting
+        and not command.payload.get("routeClaim")
+        and turn_inputs.deadline_expired(command.payload.get("researchDeadline"))
+    ):
         return None
     claim = uuid4().hex
     if turn_inputs.deadline_expired(command.payload.get("researchDeadline")):
-        return await finish_dialogue(
-            db,
-            session,
-            command,
-            say(
-                {
-                    "zh": "研究时限已到，未启动新任务。",
-                    "en": "Research time expired before dispatch.",
-                },
-                lang,
-            ),
-            status="incomplete",
-        )
-    backend = (await resolve_session_role_bindings(db, user, session))[REASONING_ROLE]
+        return await _close_expired(db, session, command, lang)
+    primary = backend = (await resolve_session_role_bindings(db, user, session))[REASONING_ROLE]
+    fallback = command.payload.get("routeFallback")
+    if not waiting and not command.payload.get("researchDecision") and not fallback:
+        backend, fallback = await recovery.recent_standby(db, user, message, primary)
     recent = (
         await db.scalars(
             select(SessionMessage)
@@ -438,11 +531,57 @@ async def resolve(db, user, project, session, command, message):
     # A clarification has no worker history. Only carry its original user request
     # if the next message actually answers it, never copy unrelated prior turns.
     original = None
+    text = message.content
+    retry = None
     pending_ids = []
-    if recent and recent[0].role == "assistant" and recent[0].command_id:
+    discussion = {}
+    # A queued follow-up may precede the assistant's failure notice in the
+    # transcript. Check the predecessor command even when its user row is last.
+    if recent and recent[0].command_id:
         previous = await db.get(Command, recent[0].command_id)
         if (
             previous
+            and previous.session_id == sid
+            and previous.actor_user_id == user.id
+            and (previous.result or {}).get("status") == "completed"
+        ):
+            discussion = (previous.payload.get("researchContext") or {}).get("discussion", {})
+        shortcut = text.strip().rstrip("。.!！").casefold()
+        if (
+            previous
+            and previous.actor_user_id == user.id
+            and previous.session_id == sid
+            and previous.kind == turn_inputs.CLOSED
+            and previous.payload.get("routeFailure")
+            and not command.payload.get("target")
+            and shortcut in _RETRY | _CONTINUE
+        ):
+            # A failed switch leaves the *old* study bound. Never turn a bare
+            # follow-up into permission to write there. A new explicit retry
+            # re-routes the original instruction, never a cached grant.
+            retry = previous.payload.get("routeRecovery")
+            same_files = command.payload.get("uploadIds", []) == previous.payload.get(
+                "uploadIds", []
+            )
+            if shortcut in _CONTINUE or not retry or not same_files:
+                command.payload = {**command.payload, "routeFailure": "REQUIRES_EXPLICIT_REQUEST"}
+                return await finish_dialogue(
+                    db,
+                    session,
+                    command,
+                    say(
+                        {
+                            "zh": "上次请求尚未执行。请重新发送完整指令，如有附件请重新选择。",
+                            "en": "Resend the original request and select any attachments.",
+                        },
+                        lang,
+                    ),
+                    status="incomplete",
+                )
+            text = retry["text"]
+        if (
+            previous
+            and recent[0].role == "assistant"
             and previous.actor_user_id == user.id
             and previous.kind == turn_inputs.CLOSED
             and not previous.payload.get("routeFailure")
@@ -460,6 +599,7 @@ async def resolve(db, user, project, session, command, message):
         # Only the admission layer can link an explicit, same-actor retry.
         pending_ids = []
         original = None
+    started = waiting.get("started", time.time())
     command.payload = {
         **command.payload,
         "routeClaim": claim,
@@ -467,45 +607,178 @@ async def resolve(db, user, project, session, command, message):
     }
     await db.commit()
     current, candidates, originals, receipts = await run_in_repository_thread(
-        inventory, catalogue, sid, [*pending_ids, *ids], message.content + "\n" + (original or "")
+        inventory, catalogue, sid, [*pending_ids, *ids], text + "\n" + (original or "")
     )
     brief = {
+        "context_version": 2,
         "current": current,
         "candidates": candidates,
         "attachments": [receipts[k]["name"] for k in ids if k in receipts],
         "pending_attachments": [receipts[k]["name"] for k in pending_ids if k in receipts],
         "history": [{"role": row.role, "text": row.content[:500]} for row in reversed(recent)],
         "pending_request": original,
-        "message": message.content,
+        "message": text,
     }
+    mention, ambiguous = research_context.resolve_mention(text, discussion, candidates)
+    if discussion:
+        brief["previous_studies"] = discussion["order"]
+    if mention and not ambiguous:
+        brief["resolved_mention"] = mention
+        eligible = next(c["files"] for c in candidates if c["id"] == mention)
+        brief["resolved_files"] = [
+            name for name in discussion.get("names", {}).get(mention, []) if name in eligible
+        ]
     deadline = (command.payload.get("researchDeadline") or {}).get("closeout_at")
+    # Pin the routing inputs across a restart. Never cache excerpts or grant
+    # access to new studies, changed files, or an intervening session binding.
+    scope = recovery.fingerprint(
+        [
+            brief,
+            sorted(originals.items()),
+            sorted((k, r["sha256"]) for k, r in receipts.items()),
+            recovery.identity(primary),
+        ]
+    )
+    evidence = None
+    checkpoint = waiting.get("selection")
 
     def remaining():
+        # Retries share the original claim. Leave time for lock revalidation.
+        budget = command.payload["routeUntil"] - time.time() - _COMMIT_SECONDS
+        budget = min(budget, started + recovery.WINDOW - time.time())
         if deadline:
-            return max(0, (datetime.fromisoformat(deadline) - datetime.now(UTC)).total_seconds())
-        return None
+            budget = min(
+                budget, (datetime.fromisoformat(deadline) - datetime.now(UTC)).total_seconds()
+            )
+        return max(0, budget)
+
+    async def still_pending():
+        await turn_inputs.lock_inputs(db, session)
+        await db.refresh(command)
+        if command.kind != turn_inputs.PENDING or command.payload.get("routeClaim") != claim:
+            await db.commit()
+            return False
+        await db.refresh(user)
+        await db.refresh(project)
+        await require_drive_access(db, user=user, project=project, session_id=sid)
+        if (
+            not user.is_active
+            or project.deletion_requested_at
+            or project.status == ProjectStatus.ARCHIVED
+        ):
+            raise HTTPException(409, "Research no longer active")
+        await db.commit()
+        return True
+
+    async def infer(operation, request):
+        nonlocal backend, fallback, tokens
+        # Only replay a failed, tool-free RPC. A permission denial, invalid
+        # selection or rejected model request must never get a second grant.
+        budget = remaining()
+        if budget <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(budget):
+            if fallback and stage == "evidence":
+                if not await still_pending():
+                    return None
+                backend = await recovery.authorized(db, user, primary, fallback)
+                await db.commit()
+                if backend is None:
+                    raise ScopeError("ROUTE_CONTEXT_CHANGED")
+            try:
+                return await operation(backend, request)
+            except (ScopeError, SaidToAPerson, ConnectionError, TimeoutError) as exc:
+                code = getattr(exc, "code", None)
+                if code not in {None, "runtime_error", *recovery.TRANSIENT}:
+                    raise
+                if remaining() <= 1:
+                    raise
+                # Model errors have already exhausted the bridge's own retries.
+                # An interrupted bridge can also get one short transport retry.
+                transport = not isinstance(exc, ScopeError)
+                if transport:
+                    await asyncio.sleep(1)
+                if not await still_pending():
+                    return None
+                standby = await recovery.standby(db, user) if backend is primary else None
+                await db.commit()
+                if fallback and fallback["stage"] == "cooldown" and code != "runtime_error":
+                    backend, fallback = primary, None
+                elif standby and standby.id != primary.id and code != "runtime_error":
+                    backend = standby
+                    fallback = {
+                        "primary": recovery.identity(primary),
+                        "standby": recovery.identity(standby),
+                        "stage": stage,
+                        "probeAt": time.time() + recovery.COOLDOWN,
+                    }
+                elif not transport:
+                    raise
+                if remaining() <= 0:
+                    raise
+                tokens += getattr(exc, "route_tokens", 0)
+                retries.append(stage)
+                return await operation(backend, request)
 
     decision = command.payload.get("researchDecision")
     context = command.payload.get("researchContext") or {}
     failure = command.payload.get("routeFailure")
+    stage = command.payload.get("routeFailureStage", "selection")
+    retries = list(command.payload.get("routeRetries", []))
     tokens = command.payload.get("routeTokens", 0)
     applied_ids = []
     aliases = {}
     try:
+        if failure:
+            # An interrupted closeout must not run an unsuccessful request again.
+            raise ScopeError(failure)
+        if waiting and waiting["scope"] != scope:
+            raise ScopeError("ROUTE_CONTEXT_CHANGED")
+        if waiting and remaining() <= 0:
+            raise ScopeError(waiting["code"])
+        if retry and retry["current"] != current:
+            raise ScopeError("DESTINATION_MISMATCH")
         if decision:
             choice = Choice.model_validate(decision)
+        elif ambiguous:
+            choice = Choice(
+                action="clarify",
+                text=say(
+                    {
+                        "zh": "请指定要查阅或修改的研究名称，以免选错。",
+                        "en": "Which study do you want to read or change?",
+                    },
+                    lang,
+                ),
+            )
+        elif checkpoint:
+            choice = Choice.model_validate(checkpoint)
+            _check_permissions(
+                choice,
+                text if not choice.answers_clarification else original + "\n\n" + text,
+                brief,
+            )
         elif (command.payload.get("target") or {}).get("mode") == "continue" and current:
             choice = Choice(action="use", workspace_id=current)
         else:
-            async with asyncio.timeout(remaining()):
-                choice, tokens = await choose(backend, brief)
+            result = await infer(choose, brief)
+            if result is None:
+                return None
+            choice, used = result
+            tokens += used
         validate(choice, candidates, originals)
+        if not decision and mention and not ambiguous and choice.action not in {"reply", "clarify"}:
+            if choice.workspace_id != mention and not any(
+                ref.workspace_id == mention for ref in choice.references + choice.materials
+            ):
+                raise ScopeError("SOURCE_MISMATCH")
         if choice.answers_clarification and not original:
             raise ValueError("Unexpected clarification")
-        enquiry = message.content
+        enquiry = text
         if choice.answers_clarification:
             enquiry = original + "\n\n" + enquiry
             ids = list(dict.fromkeys([*pending_ids, *ids]))
+        stage = "attachments"
         if not decision:
             if not set(ids).issubset(receipts):
                 raise ScopeError("ATTACHMENT_NOT_OWNED")
@@ -513,7 +786,7 @@ async def resolve(db, user, project, session, command, message):
             if len(uploads) != len(ids):
                 # Resolve this as a normal clarification. Grouping namesakes into
                 # one failed retry would make it impossible to pick either later.
-                preference = version_preference(message.content)
+                preference = version_preference(text)
                 if preference == "old":
                     uploads = {receipts[k]["name"]: receipts[k] for k in reversed(ids)}
                 if not preference:
@@ -535,7 +808,15 @@ async def resolve(db, user, project, session, command, message):
                 applied_ids, aliases = attachment_selection(choice, uploads, enquiry)
         else:
             uploads = {}
+        if not decision:
+            update = research_context.direction_update(choice, text)
+            context = research_context.build(brief, choice, [], discussion)
+            context["instruction_message_id"] = message.id
         if (choice.references or choice.attachment_reads) and not context.get("sources"):
+            stage = "evidence"
+            choice.references = research_context.ordered_refs(
+                choice.references, candidates, enquiry
+            )
             rows = (
                 await run_in_repository_thread(
                     research_references.excerpts, catalogue, choice.references
@@ -554,21 +835,36 @@ async def resolve(db, user, project, session, command, message):
                 )
             if sum(len(row["content"].encode()) for row in rows) > 192_000:
                 raise ScopeError("REFERENCE_BUDGET_EXCEEDED")
+            evidence = recovery.fingerprint(rows)
+            if checkpoint and waiting["evidence"] != evidence:
+                raise ScopeError("ROUTE_CONTEXT_CHANGED")
+            checkpoint = choice.model_dump()
             # A second, tool-free call sees only the exact selected files. It cannot
             # change the destination, mutate a checkout, or dispatch a worker.
-            async with asyncio.timeout(remaining()):
-                response, extra = await _infer(
-                    backend,
-                    {"question": enquiry, "excerpts": rows, "for_worker": choice.action != "read"},
+            context.update(research_context.build(brief, choice, rows, discussion))
+            literal = research_context.literal_line(context, enquiry, rows)
+            if literal is not None:
+                context["reference"] = literal
+            else:
+                result = await infer(
+                    _infer, research_context.evidence_request(context, rows, enquiry)
                 )
-            tokens += extra
-            if response.action != "reply" or not response.text.strip():
-                raise ValueError("Missing evidence answer")
-            context = {
-                "sources": [{k: v for k, v in row.items() if k != "content"} for row in rows],
-                "reference": response.text,
-            }
+                if result is None:
+                    return None
+                response, extra = result
+                tokens += extra
+                if response.action != "reply" or not response.text.strip():
+                    raise ValueError("Missing evidence answer")
+                context.update(
+                    reference=research_context.reference_text(
+                        response.text, response._citations, rows, choice.action != "read"
+                    ),
+                    citations=response._citations,
+                )
         if choice.action in {"use", "fork", "create"} and not decision:
+            if update:
+                context["direction_changes"] = [*context["direction_changes"], update][-8:]
+                context["direction_update"] = update
             context["inputs"] = [
                 {
                     "name": aliases.get(item["id"], name),
@@ -581,6 +877,7 @@ async def resolve(db, user, project, session, command, message):
                 {
                     "name": getattr(ref, "as_name", None) or ref.name,
                     "origin": ref.workspace_id,
+                    "label": next(c["title"] for c in candidates if c["id"] == ref.workspace_id),
                     "sha256": originals[(ref.workspace_id, ref.name)],
                 }
                 for ref in choice.materials
@@ -595,6 +892,7 @@ async def resolve(db, user, project, session, command, message):
             )
     except (ValidationError, ValueError, KeyError, SaidToAPerson, OSError) as exc:
         tokens += getattr(exc, "route_tokens", 0)
+        stage = getattr(exc, "route_stage", None) or stage
         failure = getattr(exc, "code", None) or {
             "Unrequested transfer": "SOURCE_NOT_OFFERED",
             "Unrequested study reference": "REFERENCE_NOT_OFFERED",
@@ -607,67 +905,79 @@ async def resolve(db, user, project, session, command, message):
             "Unreadable or sensitive attachment": "PREVIEW_UNSUPPORTED",
             "Unsupported preview": "PREVIEW_UNSUPPORTED",
         }.get(str(exc), type(exc).__name__)
-        if isinstance(exc.__cause__, TimeoutError):
+        if isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
             failure = "timeout"
-        logger.warning("Unverified research destination for command %s (%s)", command.id, failure)
-        reason = {
-            "zh": "未能核实本次研究请求，未修改研究文件。请重试或明确指定研究及所需文件。",
-            "en": "Request not verified. No files changed. Retry or name the study.",
-        }
-        if failure == "PREVIEW_UNSUPPORTED":
-            reason = {
-                "zh": "无法安全预览该附件。请使用不含敏感信息、最多 64,000 字节的 UTF-8 文本文件。",
-                "en": "For preview, use non-sensitive UTF-8 text up to 64,000 bytes.",
-            }
-        elif failure in {
-            "SOURCE_FORBIDDEN",
-            "SOURCE_MISMATCH",
-            "DESTINATION_MISMATCH",
-            "DESTINATION_FORBIDDEN",
-        }:
-            reason = {
-                "zh": "未修改文件。请分别指定允许查阅的来源和允许写入的研究。",
-                "en": "No changes made. Please identify the allowed source and the study to edit.",
-            }
-        choice = Choice(action="clarify", text=say(reason, lang))
-    selected = command.payload.get("researchSelection") or {
-        "objective": choice.objective if choice.action in {"create", "fork"} else "",
-        "command_id": command.id,
-        "actor_id": user.id,
-        "current": current,
-        "uploads": applied_ids,
-        "upload_aliases": aliases,
-        "reused": [
-            [m.name, m.workspace_id, originals[(m.workspace_id, m.name)]]
-            + ([m.as_name] if getattr(m, "as_name", None) else [])
-            for m in choice.materials
-        ],
-    }
-    if not decision:
+        elif isinstance(exc, ConnectionError):
+            failure = "ConnectionError"
+        logger.warning(
+            "Research routing failed for command %s at %s (%s)", command.id, stage, failure
+        )
+        choice = None
+    selected = command.payload.get("researchSelection")
+    if not decision and not command.payload.get("routeFailure"):
         # Persist the exact decision before a side effect. A concurrent withdrawal
         # must not be overwritten by the inference result.
         await turn_inputs.lock_inputs(db, session)
         await db.refresh(command)
         if command.kind != turn_inputs.PENDING or command.payload.get("routeClaim") != claim:
             return None
-        command.payload = {
-            **command.payload,
-            "researchDecision": choice.model_dump(),
-            "routeTokens": tokens,
-            "researchSelection": selected,
-            "researchContext": context,
-            **({"routeFailure": failure} if failure else {}),
-            **(
-                {"clarificationUploads": ids}
-                if pending_ids and set(pending_ids).issubset(ids)
-                else {}
-            ),
-            **(
-                {"clarificationRequest": enquiry, "clarificationUploads": applied_ids}
-                if choice.action == "clarify" and not failure
-                else {}
-            ),
-        }
+        receipt = {**command.payload, "routeTokens": tokens}
+        receipt.pop("routeWaiting", None)
+        if retries:
+            receipt["routeRetries"] = retries
+        if pending_ids and set(pending_ids).issubset(ids):
+            receipt["clarificationUploads"] = ids
+        if failure:
+            if recovery.defer(
+                receipt,
+                started=started,
+                attempt=waiting.get("attempt", 0),
+                deadline=deadline,
+                code=failure,
+                stage=stage,
+                scope=scope,
+                selection=checkpoint,
+                evidence=evidence,
+            ):
+                command.payload = receipt
+                await db.commit()
+                logger.info("Deferred research routing %s at %s", command.id, stage)
+                return None
+            receipt.update(routeFailure=failure, routeFailureStage=stage)
+            if failure in _CAN_RESUBMIT and not original and not receipt.get("target"):
+                receipt["routeRecovery"] = {"text": text, "current": current}
+        else:
+            if fallback:
+                receipt["routeFallback"] = fallback
+            selected = {
+                **(
+                    {
+                        "direction_changes": context["direction_changes"],
+                        "previous_direction": target.get("direction_changes", []),
+                    }
+                    if context.get("direction_update")
+                    else {}
+                ),
+                "objective": choice.objective if choice.action in {"create", "fork"} else "",
+                "command_id": command.id,
+                "actor_id": user.id,
+                "current": current,
+                "uploads": applied_ids,
+                "upload_aliases": aliases,
+                "reused": [
+                    [m.name, m.workspace_id, originals[(m.workspace_id, m.name)]]
+                    + ([m.as_name] if getattr(m, "as_name", None) else [])
+                    for m in choice.materials
+                ],
+            }
+            receipt.update(
+                researchDecision=choice.model_dump(),
+                researchSelection=selected,
+                researchContext=context,
+            )
+            if choice.action == "clarify":
+                receipt.update(clarificationRequest=enquiry, clarificationUploads=applied_ids)
+        command.payload = receipt
         await db.commit()
     await turn_inputs.lock_inputs(db, session)
     await db.refresh(command)
@@ -676,6 +986,9 @@ async def resolve(db, user, project, session, command, message):
     head = (await db.execute(turn_inputs.pending_inputs(sid).limit(1))).first()
     if not head or head[0].id != command.id or command.payload.get("routeClaim") != claim:
         return None
+    await db.refresh(user)
+    if not user.is_active:
+        raise HTTPException(403, "Account is no longer active")
     await require_drive_access(db, user=user, project=project, session_id=sid)
     if (
         project.deletion_requested_at
@@ -688,28 +1001,39 @@ async def resolve(db, user, project, session, command, message):
         await db.commit()
         return None
     if turn_inputs.deadline_expired(command.payload.get("researchDeadline")):
-        return await finish_dialogue(
-            db,
-            session,
-            command,
-            say(
-                {
-                    "zh": "研究时限已到，未启动新任务。",
-                    "en": "Research time expired before dispatch.",
-                },
-                lang,
-            ),
-            status="incomplete",
-        )
+        return await _close_expired(db, session, command, lang)
     data = catalogue.read()
     if data["sessions"].get(sid, {}).get("workspace_id") != current:
         raise HTTPException(409, "Workspace changed during selection")
     if failure:
-        return await finish_dialogue(db, session, command, choice.text, status="incomplete")
+        return await finish_dialogue(
+            db, session, command, _failure_message(failure, stage, lang), status="incomplete"
+        )
+    if fallback:
+        active = (await resolve_session_role_bindings(db, user, session))[REASONING_ROLE]
+        if not await recovery.authorized(db, user, active, fallback):
+            command.payload = {**command.payload, "routeFailure": "ROUTE_CONTEXT_CHANGED"}
+            return await finish_dialogue(
+                db,
+                session,
+                command,
+                _failure_message("ROUTE_CONTEXT_CHANGED", stage, lang),
+                status="incomplete",
+            )
     if choice.action in {"reply", "clarify"}:
-        return await finish_dialogue(db, session, command, choice.text)
+        answer = (
+            research_context.clarify(choice.text, candidates)
+            if choice.action == "clarify"
+            else choice.text
+        )
+        return await finish_dialogue(db, session, command, answer)
     if choice.action == "read":
-        return await finish_dialogue(db, session, command, context["reference"])
+        return await finish_dialogue(
+            db,
+            session,
+            command,
+            research_context.attribution(context, context["reference"], lang, enquiry),
+        )
     if choice.action == "inspect":
         row = next(row for row in candidates if row["id"] == choice.workspace_id)
         return await finish_dialogue(
@@ -751,7 +1075,7 @@ async def resolve(db, user, project, session, command, message):
             choice,
             project.owner_id,
             lang,
-            choice.title.strip() or message.content[:100],
+            choice.title.strip() or text[:100],
         )
     except (SaidToAPerson, harness_module("core.materials").MaterialError) as exc:
         return await finish_dialogue(db, session, command, exc.said_in(lang), status="incomplete")
@@ -762,7 +1086,11 @@ async def resolve(db, user, project, session, command, message):
     session.platform_context_snapshot = build_platform_context_snapshot(
         project=project, session=session
     )
+    if context.get("version") == 2:
+        bound = session.platform_context_snapshot.get("researchWorkspace") or {}
+        command.payload = {
+            **command.payload,
+            "researchContext": {**context, "destination": bound.get("id")},
+        }
     await db.flush()
-    if original and choice.answers_clarification:
-        return original + "\n\n" + message.content
-    return message.content
+    return enquiry

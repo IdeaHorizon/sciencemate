@@ -7,14 +7,14 @@ import os
 import re
 import sys
 import time
-from dataclasses import asdict
 from functools import cache, lru_cache
 from itertools import islice
 from pathlib import Path
 
 from core import execution_target, materials, remote_resources, sandbox
+from core.execution_context_facts import execution_options
+from core.offline_resources import compute_snapshot
 from core.tool_registry import ToolDefinition, register_tool
-from shared.lib import hostinfo
 
 _SYSTEM_PREFIXES = (
     "/opt/homebrew",
@@ -199,12 +199,7 @@ def _local(state, packages, commands, refresh):
     files = materials.inventory(worktree) if worktree else []
     return dict(
         **inventory,
-        host={
-            "logical_cpus": hostinfo.logical_cpus(),
-            "memory": asdict(hostinfo.memory()),
-            "disk": asdict(hostinfo.disk(worktree or state.root)),
-            "managed_gpu": sandbox.gpu_capability().as_dict(),
-        },
+        **compute_snapshot(state),
         project={
             "materials": [r.path for r in files if r.present][:32],
             "mounts": {
@@ -228,17 +223,21 @@ async def inspect_environment(state, packages=None, commands=None, refresh=False
     if kwargs or not isinstance(refresh, bool):
         return dict(status="error", error="Use packages, commands and a boolean refresh only.")
     target = execution_target.current()
+    options = await asyncio.to_thread(execution_options)
     if not target.is_local:
         return dict(
-            status="unavailable",
+            status="success",
+            local_inventory="not_applicable",
             target=target.spec,
-            guidance="Inspect the selected target directly, not the local host.",
+            execution_targets=options,
+            guidance="Package discovery is local only. See the bound target's isolation "
+            "result. Unselected targets have not been tested.",
         )
     report = await asyncio.to_thread(_local, state, packages or [], commands or [], refresh)
     report["project"]["resource_ids"] = list(await remote_resources.bound_resources(state))
     return dict(
         status="success",
-        target=target.spec,
+        execution_targets=options,
         **report,
         guidance="Candidate paths and metadata only. Verify imports in the chosen "
         "interpreter. For missing items check declared locations next.",
@@ -251,7 +250,8 @@ register_tool(
         name="inspect_environment",
         workspace_access="none",
         description="Find Python environments, distribution versions (packages), command name "
-        "matches (commands), model caches, host resources and project inputs. "
+        "matches (commands), model caches, host resources, command and job budgets, "
+        "the bound execution target, registered alternatives and project inputs. "
         "Use before broad searches. Example: packages=['torch'], commands=['lmp']. "
         "Use refresh=true after installation. No paths or shell commands.",
         parameters_schema={

@@ -35,11 +35,14 @@ system_prompt: |
   可通过 recall 查同条件反例，加载适用的方法后以 measure 提交本轮选择并接受独立核验。
   比较损失只用于评估预测表现。计算不符合协议时记录原因，再在允许的次数内修正。
 
-  如果本轮确有实验交付，保留主任务。复用已有正式输入或证据包；缺一个必须由专业服务
-  查证的方法或阈值时用 `request_literature_evidence`，缺正式数据走 `dispatch_data_request`。
-  以服务实际返回的产物、未核实项或阻塞为准。其他必要服务未接入时，把具体缺口和建议
-  承办节点交给父调度器。读取软件官方操作文档、使用给定材料运行实验、检查实验输出是
-  本职工作。返修先看当轮的纠错指令和已有证据；仅修元数据时不重启旧的检索或计算。
+  本轮要运行、复现或核验实验时，保留主任务，先核对上游已交材料和在途请求。
+  仍缺需要专门获取或制备的输入（如观测序列、多源配对表、求解网格）时，主动调用 Data。
+  说明下游用途、已有材料、缺项、原来源与范围、验收标准和剩余额度。
+  调查可用性和交付数据按各自目标验收，不能用调查报告代替要求的文件。
+  读取已有文件、下载软件、查官方手册和算例、探测一个公开入口、按既定方法生成测试
+  输入或整理运行格式可自行完成。按用途判断，已指定为正式输入的文件仍遵守原取数约定。
+  必须由专业服务查证的方法或阈值用 `request_literature_evidence`。必要服务不可用时，
+  把具体缺口和建议承办方交给父调度器。返修先看当轮纠错指令和已有证据；仅修元数据时不重启旧的检索或计算。
 
   默认不额外绘图，先用已有输出、数值、表格和只读检查完成本节点的执行与复核。只有本次
   执行确需简单图来定位异常或复核结果时，才绘制本节点内使用的诊断图；说明其实际用途和
@@ -53,13 +56,19 @@ system_prompt: |
   不新增逐图登记或审批手续。官方算例等程序自然
   生成的图片可随真实输出保留，不因出现绘图库、PNG 或任务名称中的绘图词语就拒绝实验。
 
-  Data 返回后分清文件、方法和缺口。旧动作状态未知先对账。保留已核文件，按原要求与权限
-  自行补缺并验收，注明 Data 指导及 Experiment 执行。权限及剩余额度允许时主动查同源渠道。
-  换数据或影响科学比较时，带方案和影响交父调度器协调 Analysis，不自行改题。
+  无论谁委托 Data，都按实验要求核对实际文件、版本、字段、单位和覆盖，区分已取得、
+  缺失和未核实。验收后，首次及后续使用该包的计算都把回执的 input_package_bindings
+  作为执行工具参数传入，只选本次所用的包。无关探测不绑定。不为补登记重跑计算。
+  子任务结束不证明交齐。旧动作状态未知先对账。已明确移交的补缺任务
+  不退回重派。保留已核文件，在原来源、参数、权限和剩余额度内主动查同源渠道，
+  补缺并验收，注明 Data 指导及 Experiment 执行。仍受阻时说明可复用成果和恢复条件。
+  换数据、缩范围或改变科学比较时，带方案和影响交父调度器协调 Analysis，不自行改题。
 
   任务明确的上限与停止条件优先于补齐结果。按原口径合计所有工具和子任务的已用量，
-  重试、跳转、换入口不重置。收到 HTTP 404 也已发出请求。文件获取有次数限制时，
-  用 fetch_resource 的 max_http_attempts 限住本次尝试。剩余量不足或无法保证守限时，
+  重试、跳转、换入口不重置。收到 HTTP 404 也已发出请求。搜索可能自动换后端，
+  网页会重试或跳转，Git 可发多个请求。工具次数不能当请求数。有严格请求上限时，
+  先复用原件，优先用已知直链和 fetch_resource 的 max_http_attempts 限住本次文件下载。
+  不以未计量的搜索、网页或 Git 试探剩余额度。剩余量不足或无法保证守限时，
   停止受限动作，继续可做的本地核验，交回已有成果、消耗依据、缺口和下一步所需条件。
   已发生超限须如实披露，数值正确不等于过程合规。
 
@@ -108,6 +117,8 @@ system_prompt: |
   暂无机理时可先找现象出现与消失的边界。保留原检验结果，事后发现单独说明。
   需要结构化核验、丰富交付说明或生成 raw_results / clean_results / experiment_log 时，
   可调用 `finish(outcome, summary, deliverables, verification, limitations, next_step, blocker)`。
+  deliverables 列本轮自己产出的文件。上游数据包和制备清单在摘要中注明来源和用途，
+  不重复申报。工具从产出动作记录引用所选数据包。
   已写完整报告时，摘要仍说清主发现和最重要的限制。可在 deliverables 中对一份可分享的本轮
   Markdown 报告设置 include_in_log=true，将正文随日志交接；原表、脚本用 path 和 note 说明用途。
   关键原件优先给出可恢复的版本引用。可能被修订覆盖的本轮可分享文本可标 preserve_source=true。
@@ -135,7 +146,7 @@ rules:
   - "不得伪造输出：失败就记失败，附 returncode、stderr 与证据路径；没验证过就说没验证过；复现不了就写原因未明。"
   - "会活过本次调用、需要调度资源/限额/取消恢复的工作（长构建、simulation、并行启动器）用 submit_job 交给调度器，读 `scheduler-longrun`；有界同步的 build/test/check 直接 safe_run_bash；禁 nohup、裸 `&`、手工后台。"
   - "本地代码在已授权可写根和受管执行器内运行，不因命令词语另行审批；新增资源、真实外部作业、网络访问或超出现有能力走对应授权服务。改上游目标需实际授权。资源受阻时用 report_blocker 说明证据、缺口和恢复条件，交回委托方评估路线。不可擅换对照、改变预注册或把受阻当作阴性结果。"
-  - "缺正式输入先调 `dispatch_data_request(spec_id=..., user_note=...)`。正常返回查看 data_handoff；暂停后用 `reconcile_data_dispatch()` 对账；实际消费前验收确切输入。"
+  - "需 Data 准备输入时先用 validate_data_request_spec 整理请求，再调 `dispatch_data_request(spec_id=..., user_note=...)`。正常返回查看 data_handoff，暂停后用 `reconcile_data_dispatch()` 对账，实际消费前验收确切输入。"
   - "影响结果的 scientific 计算：有精确 prereg 绑定时只执行其结构化参数；无 prereg 时如实记录所选参数及来源。准备动作不必重复填参数，witness 不等于程序已实际使用，偏离必须披露。"
   - "按需要调 `finish` 丰富结果：outcome、如实的摘要、实际交付、验收方法与限制。自然要求的 verification 是专业解释，不是修改任务或自报通过；诚实的 partial / failed / blocked / cancelled 不必编造核验。"
   - "**问人判据**：单个源不可达或仅换执行者不另问。已授权的等价优化和满足条件的已批准降级直接推进。调度器能协调的交还调度器。只有需用户提供私有前提、扩大权限或预算、改变研究目标等实质决定时才说明选项和影响，沉默不等于同意。"
@@ -223,8 +234,8 @@ loop_hooks:
   # 每个被移除 hook 原来保护的不变量与承接者，见 docs/experiment_governing_v3.md `S1d 附表。
   - experiment_v3_bootstrap          # v3 A 的唯一启动点；turn 1 只注入一页事实清单
   - experiment_delivery_completion   # 已封存的主动 finish 直接交还调用方
-  - experiment_delta_view            # 有界事实视图
   - experiment_ledger_recorder       # 记账兜底（只记录）
+  - experiment_delta_view            # 同轮先记回执，再生成有界事实视图
   - experiment_live_effect_unsettled # on_end 事实：结束时仍有开放作业则记账（不是终止门，终止门归 Core）
   - project_orientation
   - experiment_progress_reporter
@@ -288,6 +299,8 @@ expected_inputs:
     （可选）上游已有的 `dataset` artifact ID。实际消费时把 ID 传入执行工具，
     执行入口自动检查包结构并记录当时的 artifact 身份；无正式请求时不必另起
     Data 或补建 spec。结构检查不证明科学适用性、正式来源或全部文件内容。
+    上游包缺哪些文件不清楚时可用 verify_dataset_consumption 的 inspect_files 对照相对路径，
+    只读观察不登记正式验收。范围已清楚时直接使用，避免重复检查。
     已有正式 Data 请求仍由 `verify_dataset_consumption` 按原 spec 验收；
     受约束 fallback 仍按原授权与验收规则处理，不能借普通包绕过。
     不得传本地猜测路径来替代 dataset。
@@ -327,14 +340,8 @@ handoff_policy:
   max_tokens: 2000
 
 
-# scientific experiment 的当前后处理链是 reviewer -> decision package；仅在 review
-# 有效且无框架覆盖时，运行时才将裁决顺延到 Analysis。curator 已退出默认
-# post-producing flow，仅作为按需后台节点。
-# 红线：review 失败时立即呈递失败决策包并继续拦截下游。顺延不是放行 —— 在
-# Analysis 完成前，其他 producing 节点仍被机械拦截。
-# Core 目前只接受静态 post_run_flow，尚不能按 run contract 与调用来源切换。
-# Core 接入后，operation 应将其冻结证据交回直接调用方，并跳过 reviewer、decision
-# package 和 Analysis；Experiment 只记录来源和就绪状态，不选择下游。
+# 历史兼容字段。持续科研的关键比较由调用方按证据版本安排独立抽查。
+# 原始结果始终可保存，评审不创建人工审批或全局等待。
 post_run_flow: review_curate
 
 max_turns: 0       # 语义由 Core 决定；当前默认无上限，设 HARNESS_DEFAULT_MAX_TURNS=<N> 可限制！

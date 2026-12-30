@@ -107,6 +107,8 @@ class Settings(BaseSettings):
     # termination). Scientific turns deliberately have no wall-clock timeout;
     # they are durable Runs stopped only by an explicit terminal condition.
     harness_timeout_seconds: int = 900
+    # Idle time since the last completed operation. Zero disables retirement.
+    harness_session_idle_seconds: int = Field(default=300, ge=0)
     # Git-native Project repositories.  Project content is authoritative here;
     # SQL tables are query/control-plane projections.
     # worker 命令面（RFC 异步运行时 P0-2）。走 socket 时后端可以重启/崩溃而

@@ -230,10 +230,25 @@ async def observed_status_map(db, runs, *, now: datetime | None = None) -> dict[
     if not candidates:
         return {run.id: _status_value(run) for run in runs}
 
+    # Project the whole ancestry, even for a request containing only a leaf.
+    # A child shares the root worker and usually has no attempt of its own.
+    # Load missing parents in batches and never trust a link across sessions.
+    seen = {r.id: r for r in runs}
+    pending = candidates
+    visited = set()
+    while pending:
+        visited.update(r.id for r in pending)
+        ids = {r.parent_run_id for r in pending if r.parent_run_id} - visited
+        missing = ids - seen.keys()
+        if missing:
+            parents = await db.scalars(_select(Run).where(Run.id.in_(missing)))
+            seen.update((r.id, r) for r in parents)
+        pending = [seen[i] for i in ids if i in seen]
+
     rows = (
         await db.execute(
             _select(_RunAttempt)
-            .where(_RunAttempt.run_id.in_([run.id for run in candidates]))
+            .where(_RunAttempt.run_id.in_([r.id for r in seen.values() if _status_value(r) in active]))
             .order_by(_RunAttempt.run_id, _RunAttempt.attempt_no)
         )
     ).scalars().all()
@@ -247,71 +262,36 @@ async def observed_status_map(db, runs, *, now: datetime | None = None) -> dict[
 
     bindings: dict[tuple[str, str], object] = {}
 
-    def _has_live_binding(run) -> bool:
+    def ancestors(run):
+        scope = run.tenant_id, run.project_id, run.session_id
+        visited = set()
+        while run is not None and run.id not in visited:
+            if (run.tenant_id, run.project_id, run.session_id) != scope:
+                break
+            visited.add(run.id)
+            yield run
+            run = seen.get(run.parent_run_id)
+
+    over = {s.value for s in TERMINAL_RUN_STATUSES} | {RunStatus.STALE_UNKNOWN.value}
+    out: dict[str, str] = {}
+    for run in runs:
+        status = _status_value(run)
+        if status not in active:
+            out[run.id] = status
+            continue
         key = (run.project_id, run.session_id)
         if key not in bindings:
             bindings[key] = harness_session_manager.live_binding(*key)
         binding = bindings[key]
-        if binding is None:
-            return False
-        # 子 run 的死活取决于**父 run** —— 注册表只登记顶层那条
-        # （一个 harness 子进程 = 一条 binding）。拿子 run 的 id 去比对，
-        # 每一条子 run 都会被判成没主的（2026-08-12 已经栽过一次）。
-        return binding.run_id == (run.parent_run_id or run.id)
-
-    # 父 run 已经收场的，子 run 就不可能还在动 —— 一条子 run 的活性不是它自己
-    # 的事（2026-08-27）。
-    #
-    # 现场：一条会话的根 run 05:48 就 failed 了，五条子 run 的 status 永远停在
-    # `queued`（摄取层**有意**不让子节点的生命周期事件驱动 Run.status，否则子
-    # 节点的终态会关掉父命令的 attempt）。于是这五条各自算下来都是"在跑"，
-    # 右栏五张卡片永远转圈 —— 而它们等的那个调度器早就没了。
-    #
-    # 子 run 从来没有自己的 attempt（派发的是父 run 的进程），所以上面那条
-    # "没有 attempt 就不下结论" 永远救着它们。父的终态才是这里唯一的证据。
-    parent_ids = {run.parent_run_id for run in runs if run.parent_run_id} - {r.id for r in runs}
-    parents: dict[str, object] = {run.id: run for run in runs}
-    if parent_ids:
-        from app.models.execution import Run as _Run
-
-        for row in (await db.execute(_select(_Run).where(_Run.id.in_(parent_ids)))).scalars():
-            parents[row.id] = row
-
-    def _parent_is_over(run) -> bool:
-        parent = parents.get(run.parent_run_id or "")
-        if parent is None:
-            return False
-        parent_status = _status_value(parent)
-        return parent_status in {s.value for s in TERMINAL_RUN_STATUSES} or (
-            parent_status == RunStatus.STALE_UNKNOWN.value
-        )
-
-    out: dict[str, str] = {}
-    for run in runs:
-        if _status_value(run) not in active:
-            out[run.id] = _status_value(run)
-            continue
-        if run.parent_run_id and _parent_is_over(run):
-            # 这里原本还 AND 了一个 `not _has_live_binding(run)`。那条防线是为
-            # 「父还在跑，别误杀它的子」写的（2026-08-12 栽过一次），本身是对的
-            # —— 但父**已经收场**的时候它就过期了：注册表里那条 binding 属于
-            # 停靠着等**下一轮**的 worker，不属于这条已经结束的父 run。
-            #
-            # 两个条件在答同一个问题（「还有没有东西在驱动这条子 run」），
-            # 而它们不一致时，过期的那个赢了。2026-09-16 现场（yuankk）：
-            # 父 run 13:47 failed，worker 停靠着没走 → binding 还在 →
-            # 纠偏被跳过 → 右栏「postprocess 进行中 · 40 actions」一直转，
-            # 而聊天区同时写着「这一轮没能完成」。重启后 binding 没了、同一行
-            # 立刻算成 stale_unknown —— 这个缺陷只在有停靠 worker 时显形。
-            #
-            # 子 run 跑在父 run 的进程里（它从来没有自己的 attempt）。父的终态
-            # 就是这里唯一、也是充分的证据。
-            out[run.id] = RunStatus.STALE_UNKNOWN.value
-            continue
-        out[run.id] = observed_status(
-            run,
-            attempt=latest.get(run.id),
-            now=at,
-            has_live_binding=_has_live_binding(run),
-        )
+        chain = list(ancestors(run))
+        # A parked worker can outlive its last turn. Its binding can never
+        # override a terminal ancestor, but protects all its active descendants.
+        live = binding is not None and binding.run_id == chain[-1].id
+        for member in chain:
+            if _status_value(member) in over or observed_status(
+                member, attempt=latest.get(member.id), now=at, has_live_binding=live,
+            ) == RunStatus.STALE_UNKNOWN.value:
+                status = RunStatus.STALE_UNKNOWN.value
+                break
+        out[run.id] = status
     return out

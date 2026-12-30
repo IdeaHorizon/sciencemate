@@ -82,6 +82,18 @@ def test_research_library_is_registered_in_orchestrator(library):
 
 
 @pytest.mark.asyncio
+async def test_labeled_grant_exposes_neither_storage_identity_nor_digest(library):
+    state = library.state
+    state._turn_research_sources = (dict(library.receipt, label_at_selection="Q71"),)
+    view = dict(source=1, name=FILE, study="Q71")
+    assert (await research_library(state))["sources"] == [view]
+    result = await research_library(state, action="read", source=1)
+    assert result["reference"] == view and result["text"] == TEXT[:8000]
+    library.file.write_text("replaced")
+    assert (await research_library(state, action="read", source=1))["status"] == "error"
+
+
+@pytest.mark.asyncio
 async def test_grant_can_list_search_and_page_verified_text_only(library):
     state = library.state
     before = library.file.stat()
@@ -224,7 +236,14 @@ async def test_reused_worker_does_not_inherit_previous_grant(library, monkeypatc
             op=op,
             request_id="permitted",
             message="consult Q71",
-            app_binding={"run_id": "one", "research_context": {"sources": [library.receipt]}},
+            app_binding={
+                "run_id": "one",
+                "research_context": {
+                    "version": 2,
+                    "destination": "first",
+                    "sources": [library.receipt],
+                },
+            },
         ),
         dict(
             op=op,
@@ -252,3 +271,31 @@ async def test_reused_worker_does_not_inherit_previous_grant(library, monkeypatc
     assert states[0] is states[1] is states[2]
     assert not states[-1]._turn_research_sources
     assert "_research_context" not in states[-1].hook_state
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_binding_is_rejected_before_grant(library, monkeypatch):
+    dispatched = []
+
+    async def observe(self, *args, **kwargs):
+        dispatched.append(self.state)
+
+    monkeypatch.setattr(runtime.PlatformSession, "turn", observe)
+    context = {"version": 2, "destination": "second", "sources": [library.receipt]}
+    requests = [
+        dict(library.raw, op="init"),
+        dict(
+            op="turn",
+            request_id="wrong",
+            message="consult Q71",
+            app_binding={"run_id": "one", "research_context": context},
+        ),
+        dict(op="terminate", request_id="end"),
+    ]
+    events = []
+    stream = io.StringIO("".join(json.dumps(req) + "\n" for req in requests))
+    await runtime.serve_jsonl(
+        stream, lambda kind, **p: events.append(dict(p, type=kind)), llm=Model()
+    )
+    assert not dispatched
+    assert any(e["type"] == "error" and e["request_id"] == "wrong" for e in events)

@@ -28,6 +28,11 @@ test("节点产出的路径照常放行", () => {
     "paper/latex_build/x/main_clean.pdf",
   );
   assert.equal(workspaceTargetOf("MEMORY.md"), "MEMORY.md");
+  assert.equal(workspaceTargetOf("project/notes/protocol.md"), "notes/protocol.md");
+  assert.equal(workspaceTargetOf("./project/notes/protocol.md"), "notes/protocol.md");
+  for (const invalid of ["project/../a", "project/.git/config", "project//etc", "project/C:/a", "project/data:text"]) {
+    assert.equal(workspaceTargetOf(invalid), null);
+  }
   assert.equal(workspaceTargetOf("./data/README.md"), "data/README.md", "./ 前缀该被吃掉");
   assert.equal(workspaceTargetOf("  figures/a.png  "), "figures/a.png", "两头空白不该改变结论");
 });

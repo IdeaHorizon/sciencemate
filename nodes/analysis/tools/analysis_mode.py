@@ -223,13 +223,13 @@ def unaccounted_experiments(state: State) -> list[str]:
     实验重抄一遍 —— 那是又一种为过门而生的表演，而且轮数越多抄得越长。
     不变量应该是"这份结果**曾经**被交代过"，不是"这一版里也写着"。
     """
-    from .research_state import load_versions
+    from core.research_state_reader import metadata_versions
 
     produced = experiment_artifact_ids(state, results_only=True)
     if not produced:
         return []
     blob_parts: list[str] = []
-    for _version, record in load_versions(state):
+    for _version, record in metadata_versions(state):
         meta = _meta_of(record)
         for row in meta.get("completed_experiments") or []:
             if isinstance(row, dict):

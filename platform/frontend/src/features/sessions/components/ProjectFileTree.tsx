@@ -1,7 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { FileText, Folder } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Check, ChevronRight, CopyMinus, History, ListFilter } from "lucide-react";
+
+import { WorkspaceFileIcon } from "@/shared/icons/WorkspaceFileIcon";
+import { hasUncommittedFiles } from "../lib/tree-levels";
 
 import { useSessionProjectTree } from "../hooks/useSessions";
 import type { ProjectFileEntry, ProjectFileTree as ProjectFileTreeData } from "../types";
@@ -67,57 +70,88 @@ function formatBytes(value: number) {
   return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
-export function ProjectFileTree({
-  projectId,
-  sessionId,
-  onOpenFile,
-}: {
+type ProjectFileTreeProps = {
   projectId: string;
   sessionId: string;
-  /**
-   * 点一个文件 = 在右栏打开它。没传就退回成不可点的纯列表 —— 这棵树不知道
-   * 也不该知道"右栏"是什么，它只负责报告"点了哪个路径"。
-   */
+  active?: boolean;
+  action?: ReactNode;
   onOpenFile?: (path: string) => void;
-}) {
-  return <WorkspaceTree key={JSON.stringify([projectId, sessionId])}
-    projectId={projectId} sessionId={sessionId} onOpenFile={onOpenFile} />;
+};
+
+export function ProjectFileTree(props: ProjectFileTreeProps) {
+  return <WorkspaceTree key={JSON.stringify([props.projectId, props.sessionId])} {...props} />;
 }
 
 type TreeProps = {
   levels: ReadonlyMap<string, ProjectFileTreeData>;
   subscribe: (path: string) => () => void;
   onOpenFile?: (path: string) => void;
+  changedOnly: boolean;
+  depth: number;
 };
 
-function WorkspaceTree({ projectId, sessionId, onOpenFile }: {
-  projectId: string; sessionId: string; onOpenFile?: (path: string) => void;
-}) {
+function WorkspaceTree({ projectId, sessionId, active, action, onOpenFile }: ProjectFileTreeProps) {
   const t = useT();
+  const list = useRef<HTMLDivElement>(null);
+  const [changedOnly, setChangedOnly] = useState<boolean>(false);
   const [paths, setPaths] = useState<string[]>([]);
   const subscribe = useCallback((path: string) => {
     setPaths(current => [...current, path].sort());
     return () => setPaths(current => current.filter(item => item !== path));
   }, []);
-  const query = useSessionProjectTree(projectId, sessionId, paths);
+  const query = useSessionProjectTree(projectId, sessionId, paths, active);
   const levels = useMemo(() => new Map(query.data?.map(item => [item.path ?? "", item])), [query.data]);
   const root = levels.get("");
-  if (query.isError && !root) {
-    return <button type="button" onClick={() => void query.refetch()}>{t({ zh: "加载失败，点击重试", en: "Could not load. Retry" })}</button>;
-  }
-  if (!root) return <p className="muted">{t({ zh: "正在加载文件…", en: "Loading files…" })}</p>;
-  if (!root.entries.length) {
-    return <p className="muted">{t({ zh: "还没有文件。助手生成的文件会显示在这里。", en: "No files yet. Files the assistant creates will appear here." })}</p>;
-  }
+  const collapse = t({ zh: "全部收起", en: "Collapse all" });
+  const filter = t({ zh: "只看未提交", en: "Uncommitted only" });
 
   return (
     <section className="project-files-panel" aria-label={t({ zh: "项目文件", en: "Project files" })}>
-      <p className="project-files-count">
-        {t({ zh: "项目里共 {count} 个文件", en: "{count} Project files" }, { count: root.totalFiles })}
-      </p>
-      <div className="project-files-tree">
-        <Level path="" levels={levels} subscribe={subscribe} onOpenFile={onOpenFile} />
-      </div>
+      <header className="project-files-toolbar">
+        <div className="project-files-count">
+          {root && t({ zh: "共 {count} 个文件", en: "{count} files" }, { count: root.totalFiles })}
+        </div>
+        {root && root.entries.length > 0 && (
+          <>
+            <button type="button" aria-label={collapse} title={collapse} className="project-files-collapse"
+              onClick={() => {
+                list.current?.querySelectorAll<HTMLDetailsElement>("details[open]").forEach(el => { el.open = false; });
+              }}>
+              <CopyMinus size={16} aria-hidden="true" />
+            </button>
+            <button type="button" aria-pressed={changedOnly} aria-label={filter} title={filter}
+              onClick={() => {
+                setChangedOnly(value => !value);
+                list.current?.scrollTo(0, 0);
+              }}>
+              {changedOnly ? <Check size={15} aria-hidden="true" /> : <ListFilter size={15} aria-hidden="true" />}
+              <span>{t({ zh: "只看未提交", en: "Uncommitted" })}</span>
+            </button>
+          </>
+        )}
+        {action}
+      </header>
+      {query.isError && (
+        <button type="button" className="project-files-retry" onClick={() => void query.refetch()}>
+          {t({ zh: "加载失败，点击重试", en: "Could not load. Retry" })}
+        </button>
+      )}
+      {!root && !query.isError && <p className="project-files-notice">{t({ zh: "正在加载文件…", en: "Loading files…" })}</p>}
+      {root && (root.entries.length === 0 ? (
+        <p className="project-files-notice">
+          {t({ zh: "还没有文件。助手生成的文件会显示在这里。", en: "No files yet. Files the assistant creates will appear here." })}
+        </p>
+      ) : (
+        <div ref={list} className="project-files-tree">
+          <div className="project-files-row project-files-columns" aria-hidden="true">
+            <span>{t({ zh: "名称", en: "Name" })}</span>
+            <span className="project-files-source">{t({ zh: "来源与状态", en: "Source and status" })}</span>
+            <span className="project-files-quantity">{t({ zh: "文件数", en: "Files" })}</span>
+            <span className="project-files-size">{t({ zh: "大小", en: "Size" })}</span>
+          </div>
+          <Level path="" depth={0} changedOnly={changedOnly} levels={levels} subscribe={subscribe} onOpenFile={onOpenFile} />
+        </div>
+      ))}
     </section>
   );
 }
@@ -129,7 +163,10 @@ function LazyFolder({ summary, children, className }: {
 }) {
   const [open, setOpen] = useState<boolean>(false);
   return <details className={className} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{summary}</summary>
+    <summary className="project-files-row">
+      <ChevronRight className="project-files-chevron" size={14} aria-hidden="true" />
+      {summary}
+    </summary>
     {open && children}
   </details>;
 }
@@ -141,32 +178,43 @@ function Level({ path, ...tree }: TreeProps & { path: string }) {
   const listing = levels.get(path);
 
   const [outputs, bookkeeping] = useMemo(() => {
-    const all = listing?.entries ?? [];
+    const entries = listing?.entries ?? [];
+    const all = tree.changedOnly ? entries.filter(hasUncommittedFiles) : entries;
     return [
       all.filter((entry) => !isPlatformBookkeeping(entry)),
       all.filter((entry) => isPlatformBookkeeping(entry)),
     ];
-  }, [listing]);
+  }, [listing, tree.changedOnly]);
 
   if (!listing) {
-    return <p className="muted">{t({ zh: "正在加载…", en: "Loading…" })}</p>;
+    return <p className="project-files-notice">{t({ zh: "正在加载…", en: "Loading…" })}</p>;
   }
 
   // 顺序由后端给（跟着节点表走）—— 前端再排一次就是第二份会分叉的名单，
   // 而那份名单漏了 derivation / observation 两个后加的节点（真机看出来的）。
   return (
-    <>
+    <div className="project-files-level" style={{ "--depth": tree.depth } as CSSProperties}>
+      {tree.changedOnly && !outputs.length && !bookkeeping.length && !listing.truncated && (
+        <p className="project-files-notice" role="status">{t({ zh: "没有未提交的文件", en: "No uncommitted files" })}</p>
+      )}
       <EntryList entries={outputs} {...tree} />
       {bookkeeping.length > 0 && (
         <LazyFolder className="project-files-bookkeeping" summary={<>
-          <span>{t({ zh: "平台记录", en: "Platform records" })}</span>
-          <small>{t({ zh: "{count} 个（如 .history/，不属于研究成果）", en: "{count} (such as .history/; not research outputs)" }, { count: bookkeeping.length })}</small>
+          <History size={16} aria-hidden="true" />
+          <span className="project-files-name">
+            {t({ zh: "平台记录", en: "Platform records" })} ({bookkeeping.length})
+          </span>
         </>}>
-          <EntryList entries={bookkeeping} {...tree} />
+          <div className="project-files-level" style={{ "--depth": tree.depth + 1 } as CSSProperties}>
+            <p className="project-files-notice">
+              {t({ zh: "平台维护的记录，不计入研究成果。", en: "Platform records are excluded from research outputs." })}
+            </p>
+            <EntryList entries={bookkeeping} {...tree} depth={tree.depth + 1} />
+          </div>
         </LazyFolder>
       )}
-      {listing && <LevelNotice listing={listing} />}
-    </>
+      <LevelNotice listing={listing} />
+    </div>
   );
 }
 
@@ -190,46 +238,73 @@ function EntryList({ entries, ...tree }: TreeProps & { entries: ProjectFileEntry
   const { onOpenFile } = tree;
   const t = useT();
   const lang = useLanguage();
+  if (!entries.length) return null;
+
   return (
     <ul>
-      {entries.map((entry) =>
-        entry.kind === "directory" ? (
-          <li key={entry.path} className={`is-${entry.status}`}>
-            <LazyFolder summary={<>
-                <Folder size={12} />
-                <code>{entry.name}</code>
-                <small>
-                  {t({ zh: "{count} 个文件", en: "{count} files" }, { count: entry.fileCount ?? 0 })} · {formatBytes(entry.sizeBytes)}
-                  {entry.changedCount ? ` · ${t({ zh: "{count} 个未提交", en: "{count} uncommitted" }, { count: entry.changedCount })}` : ""}
-                </small>
-            </>}>
-              <Level path={entry.path} {...tree} />
-            </LazyFolder>
-          </li>
-        ) : (
-          <li key={entry.path} className={`is-${entry.status}`}>
-            <FileText size={12} />
-            {/* 能打开的时候是 button 而不是加了 onClick 的 li：键盘要能 Tab 到、
-                回车要能触发。可点的东西长得像可点的东西，这一条靠 CSS 保证。 */}
+      {entries.map((entry) => {
+        const name = <span className="project-files-name" dir="auto">{entry.name}</span>;
+        const size = <span className="project-files-size">{formatBytes(entry.sizeBytes)}</span>;
+        if (entry.kind === "directory") {
+          const count = entry.fileCount ?? 0;
+          return (
+            <li key={entry.path} title={entry.path}>
+              <LazyFolder summary={<>
+                <FolderIcon />
+                {name}
+                {!!entry.changedCount && (
+                  <span className="project-files-info is-changed">
+                    {t({ zh: "{count} 个未提交", en: "{count} uncommitted" }, { count: entry.changedCount })}
+                  </span>
+                )}
+                <span className="project-files-quantity" aria-label={t({ zh: "{count} 个文件", en: "{count} files" }, { count })}>
+                  {count}
+                </span>
+                {size}
+              </>}>
+                <Level path={entry.path} {...tree} depth={tree.depth + 1} />
+              </LazyFolder>
+            </li>
+          );
+        }
+
+        const content = <>
+          <WorkspaceFileIcon path={entry.path} size={17} />
+          {name}
+          <span className="project-files-info">
+            {nodeDisplayName(entry.owner, lang)} · <span className={hasUncommittedFiles(entry) ? "is-changed" : undefined}>
+              {t(FILE_STATUS_LABELS[entry.status])}
+            </span>
+            {entry.missing && <span className="is-missing">{t({ zh: " · 文件内容不在此工作区", en: " · file content is not in this workspace" })}</span>}
+          </span>
+          {size}
+        </>;
+        return (
+          <li key={entry.path}>
             {onOpenFile ? (
               <button
                 type="button"
-                className="project-files-open"
+                className="project-files-row project-files-open"
                 onClick={() => onOpenFile(entry.path)}
                 title={t({ zh: `在右栏打开 ${entry.path}`, en: `Open ${entry.path} in the side panel` })}
               >
-                <code>{entry.name}</code>
+                {content}
               </button>
             ) : (
-              <code>{entry.name}</code>
+              <div className="project-files-row project-files-open" title={entry.path}>{content}</div>
             )}
-            <small>
-              {nodeDisplayName(entry.owner, lang)} · {t(FILE_STATUS_LABELS[entry.status])}
-              {entry.missing ? t({ zh: " · 文件内容不在此工作区", en: " · file content is not in this workspace" }) : ""}
-            </small>
           </li>
-        ),
-      )}
+        );
+      })}
     </ul>
+  );
+}
+
+function FolderIcon() {
+  return (
+    <svg className="project-files-folder" width="18" height="18" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+      <path d="M1.5 5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z" />
+      <path className="folder-face" d="M1.5 7.5h17V15a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z" />
+    </svg>
   );
 }

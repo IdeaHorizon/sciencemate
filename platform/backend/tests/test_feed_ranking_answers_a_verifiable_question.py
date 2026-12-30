@@ -72,7 +72,7 @@ def test_only_a_possible_winner_needs_the_subject_check(monkeypatch):
     original = ranking._project_subject_matches
 
     def check(topic, title, summary):
-        subjects.append(topic.split()[0])
+        subjects.append(topic.name)
         return original(topic, title, summary)
 
     monkeypatch.setattr(ranking, "_project_subject_matches", check)
@@ -719,3 +719,34 @@ def test_project_discovery_query_cannot_override_current_subject_guard() -> None
     assert scored[lithium.title].project_id is None
     assert not scored[lithium.title].matched_query_terms
     assert scored[sodium.title].project_id or scored[sodium.title].matched_query_terms
+
+
+def test_large_profile_keeps_original_scores_and_classifies_each_project_once(monkeypatch):
+    from app.services.feed import ranking
+
+    projects = [("Sodium-ion", "photonic resonator waveguide"), ("Optics", "photonic resonator")]
+    projects.extend((f"Project {i}", f"photonic crystal{i}") for i in range(75))
+    projects.append(("Tied", "photonic resonator"))
+    projects.append(("沉降", "lattice boltzmann settling"))
+    profile = _profile(*projects)
+    papers = [_item(f"Background {i}") for i in range(20)] + [
+        _item("Photonic resonator waveguide"), _item("Photonic crystal74"),
+        _item("Lattice Boltzmann method for particle settling in fluids"),
+    ]
+    original = ranking._Subject.parse
+    names = []
+
+    def parse(name, terms):
+        names.append(name)
+        return original(name, terms)
+
+    monkeypatch.setattr(ranking._Subject, "parse", staticmethod(parse))
+    indexed = rank(papers, profile, now=NOW)
+    assert names == [p.name for p in profile.projects]
+    assert next(s for s in indexed if s.item == papers[-3]).project_name == "Optics"
+    assert next(s for s in indexed if s.item == papers[-2]).project_name == "Project 74"
+    assert next(s for s in indexed if s.item == papers[-1]).project_name == "沉降"
+    # Brute-force every project in order; no shortlist may drop valid matches.
+    monkeypatch.setattr(ranking._ProjectIndex, "matching",
+                        lambda index, terms: zip(index.projects, index.subjects, strict=True))
+    assert rank(papers, profile, now=NOW) == indexed

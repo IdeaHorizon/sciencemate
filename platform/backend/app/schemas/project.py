@@ -57,7 +57,17 @@ class ProjectUpdate(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class JobBudget(BaseModel):
+    """Optional ceilings on job requests, never a grant of hardware access."""
+
+    model_config = {"extra": "forbid", "strict": True, "allow_inf_nan": False}
+    concurrent_jobs: int | None = Field(None, gt=0, le=2**31 - 1)
+    core_hours: float | None = Field(None, gt=0, le=2**53 - 1)
+    disk_bytes: int | None = Field(None, gt=0, le=2**53 - 1)
+
+
 class ProjectConfigUpdate(BaseModel):
+    resource_budget: JobBudget | None = None
     operation_mode: OperationMode | None = None
     #: 无人值守时预授权的高危类别（`match_high_risk` 返回的标签）。
     #: 在自主和无人值守下生效。[] / None 表示没有预授权。
@@ -141,6 +151,7 @@ class ProjectConfigResponse(BaseModel):
     autonomous_authorized_risk_classes: list[str] | None = None
     #: 模型命令在哪里跑；None = 本机。
     execution_target: str | None = None
+    resource_budget: JobBudget | None = None
     reflection_mode: ReflectionMode | None = None
     harness_overrides: dict | None = None
     research_intent: dict | None = None

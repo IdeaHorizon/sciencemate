@@ -5,6 +5,7 @@ import type { DragEvent, ReactNode } from "react";
 import { ChatMessages, type ChatHistory } from "./ChatMessages";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
 import type { ChatFailurePresentation } from "../lib/chat-error-presentation";
+import { BrandIcon } from "@/shared/BrandIcon";
 import { useT } from "@/shared/i18n";
 
 function ChatFailure({ failure }: { failure: ChatFailurePresentation }) {
@@ -106,6 +107,7 @@ export function ChatPage({
       >
         {isEmpty && (
           <div className="chat-session-empty-copy">
+            <BrandIcon size={34} />
             <h2>{greeting}</h2>
             <p>{emptyDescription ?? t({ zh: "发送第一条消息，开始这个会话。", en: "Send your first message to start this session." })}</p>
           </div>

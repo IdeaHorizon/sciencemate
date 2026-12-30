@@ -387,6 +387,7 @@ export class ApiClient {
       setEnabled: (id: string, is_enabled: boolean) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ is_enabled }) }),
       setConcurrency: (id: string, capacity: number | null) => this.setModelConcurrency(id, capacity, serverId),
       roles: async () => (await this.remoteRequest<{ roles: ModelRole[] }>(serverId, "/settings/model-roles")).roles,
+      setResearchFallback: (id: string | null) => this.remoteRequest(serverId, "/settings/model-roles/research-fallback", { method: "PUT", body: JSON.stringify({ backend_id: id }) }),
       setRoleDefault: (id: string, role: string) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}/roles/${encodeURIComponent(role)}/default`, { method: "POST" }),
     };
   }
@@ -497,6 +498,7 @@ export class ApiClient {
       autonomous_authorized_risk_classes?: string[];
       /** 模型命令在哪里跑：`local` / `wsl:<发行版>`。服务器先核再存（422 = 这台机器上没有）。 */
       execution_target?: string;
+      resource_budget?: ProjectJobBudget | null;
     },
   ) {
     return this.request<{ status: string }>(`/projects/${id}/config`, {
@@ -1389,6 +1391,12 @@ export class ApiClient {
     return data.roles ?? [];
   }
 
+  async setResearchFallback(id: string | null) {
+    return this.onThisMachine("/settings/model-roles/research-fallback", {
+      method: "PUT", body: JSON.stringify({ backend_id: id }),
+    });
+  }
+
   /** 把某条连接指派为**这个角色**的默认。主模型只是 role="reasoning"。 */
   async setRoleDefaultBackend(id: string, role: string) {
     return this.onThisMachine<{ status: string; backend_id: string; role: string }>(
@@ -1546,6 +1554,12 @@ export interface Project {
   /** 能不能归档 / 恢复（负责人或同组织管理员）。能力清单答不了：归档之后能力只剩「看」。 */
   can_archive?: boolean;
 }
+
+export type ProjectJobBudget = {
+  concurrent_jobs?: number | null;
+  core_hours?: number | null;
+  disk_bytes?: number | null;
+};
 
 export interface ProjectDetail extends Project {
   config: Record<string, unknown> | null;
@@ -2961,6 +2975,8 @@ export interface ModelBackend {
 
 /** 一个模型角色：目录里的定义 + 当下真会用哪条连接。 */
 export interface ModelRole {
+  fallback_backend_id?: string | null;
+  fallback_unavailable?: boolean;
   id: string;
   title: string;
   description: string;

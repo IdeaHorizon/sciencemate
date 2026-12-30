@@ -11,7 +11,7 @@ export interface MessageWindow {
   legacy?: boolean;
 }
 
-type InputUpdate = Pick<SessionMessage, "id" | "sequence" | "runId" | "inputStatus" | "commandId">;
+type InputUpdate = Pick<SessionMessage, "id" | "sequence" | "runId" | "inputStatus" | "commandId" | "routeRetry">;
 type MessagePage = CanonicalMessagePayload[] | {
   items: CanonicalMessagePayload[];
   hasOlder?: boolean;
@@ -106,7 +106,8 @@ export async function readMessageWindow(
   const hydrated = mergeMessages(latest.items, incoming).map(row => {
     const update = updates.get(row.id);
     if (!update || !row.commandId || update.commandId !== row.commandId || update.sequence < row.sequence) return row;
-    return { ...row, inputStatus: update.inputStatus, runId: update.runId, sequence: update.sequence };
+    return { ...row, inputStatus: update.inputStatus, runId: update.runId,
+      routeRetry: update.routeRetry, sequence: update.sequence };
   });
   // A local withdrawal, queue receipt or promotion can race this request.
   // Keep those writes; a subsequent refresh will reconcile them on the server.

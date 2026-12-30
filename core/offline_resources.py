@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import asdict
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -155,17 +156,17 @@ def verified_weights(state: Any) -> list[dict]:
     return result
 
 
-def snapshot(state: Any) -> dict:
-    """Planning facts, never a reservation or a capability."""
-    from core import model_roles, resource_budget, sandbox
-    from core.research_deadline import remaining
+def compute_snapshot(state: Any) -> dict:
+    """Keep observations, command policy and job admission independent.
 
-    policy = sandbox.effective_egress_policy(state)
-    seconds = remaining(state)
-    tokens = getattr(state, "tokens_limit", 0)
-    allowed = runtime_capabilities.has_runtime_capability(
-        state, runtime_capabilities.EXTERNAL_DOWNLOAD_CAPABILITY
-    )
+    The worker may be on a server. Local always means that worker, never
+    the user's desktop. A different target must supply its own measurements.
+    """
+    from core import resource_budget, sandbox
+    from core.research_deadline import remaining
+    from shared.lib import hostinfo
+
+    target = execution_target.current()
     budget = {}
     usage = resource_budget.usage(state)
     if usage:
@@ -177,43 +178,78 @@ def snapshot(state: Any) -> dict:
             cap = usage["limits"].get(name)
             if cap is not None:
                 budget[name] = max(0, cap - usage[used])
-    result = {
-        "target": execution_target.current().spec,
-        "roles": {role: binding.model for role, binding in model_roles.bound_roles().items()},
+    available, reason = sandbox.availability()
+    jobs = {
+        "budget_limits": usage["limits"] if usage else {},
         "budget_remaining": budget,
+        "local_write_boundary": available,
+        "boundary_reason": reason or None,
+        "mpi_loopback": sandbox.job_tcp_capability().as_dict(),
+        "scheduler_limits": None,  # only a specific queue or job can attest these
+    }
+    remaining_time = remaining(state)
+    seconds = None if remaining_time is None else max(0, int(remaining_time))
+    result = {"target": target.spec, "jobs": jobs, "seconds_before_closeout": seconds}
+    if not target.is_local:
+        return result
+    raw = getattr(state, "sandbox_manifest", None)
+    limits = sandbox.parse_manifest(raw).ceiling if raw else sandbox.SandboxCeiling.from_environment()
+    cpus = hostinfo.available_cpus()
+    memory = hostinfo.memory()
+    disk = hostinfo.disk(getattr(state, "workspace_root", None) or state.root)
+    result["host"] = {
+        "logical_cpus": hostinfo.logical_cpus(),
+        "affinity_cpus": cpus,
+        "memory": asdict(memory),
+        "disk": asdict(disk),
+        "managed_gpu": sandbox.gpu_capability().as_dict(),
+    }
+    free = disk.free_bytes
+    ram = memory.available_bytes
+    result["command"] = {
+        "ceiling": asdict(limits),
+        "foreground_default_seconds": sandbox.FOREGROUND_COMMAND_SECONDS,
+        "cpu_limit": min(cpus, limits.cpus) if cpus is not None else None,
+        "memory_bytes": min(ram, limits.memory_bytes) if ram is not None else None,
+        "disk_bytes": min(free, limits.storage_bytes, budget.get("disk_bytes", free))
+        if free is not None else None,
+        "walltime_seconds": limits.walltime_seconds if seconds is None
+        else min(limits.walltime_seconds, seconds),
+    }
+    return result
+
+
+def snapshot(state: Any) -> dict:
+    """Planning facts, never a reservation or a capability."""
+    from core import model_roles, sandbox
+
+    policy = sandbox.effective_egress_policy(state)
+    tokens = getattr(state, "tokens_limit", 0)
+    allowed = runtime_capabilities.has_runtime_capability(
+        state, runtime_capabilities.EXTERNAL_DOWNLOAD_CAPABILITY
+    )
+    result = {
+        **compute_snapshot(state),
+        "roles": {role: binding.model for role, binding in model_roles.bound_roles().items()},
         "external_download": allowed,
         "download_domains": policy["from_environment"] if allowed else [],
         "exact_hosts": policy["granted"] if allowed else [],
         "policy_expiry": authorized_hosts(state),
-        "seconds_before_closeout": None if seconds is None else max(0, int(seconds)),
         "tokens_remaining": max(0, tokens - state.tokens_used) if tokens > 0 else None,
         "cost_limit": None,
     }
-    if not execution_target.current().is_local:
-        return result  # local hardware cannot establish a remote target's capacity
-    from shared.lib import hostinfo
-
-    raw = getattr(state, "sandbox_manifest", None)
-    limits = (
-        sandbox.parse_manifest(raw).ceiling if raw else sandbox.SandboxCeiling.from_environment()
-    )
-    cpus = hostinfo.available_cpus()
-    memory = hostinfo.memory().available_bytes
-    workspace = getattr(state, "workspace_root", None) or state.root
-    walltime = limits.walltime_seconds
-    if result["seconds_before_closeout"] is not None:
-        walltime = min(walltime, result["seconds_before_closeout"])
-    disk = hostinfo.disk(workspace).free_bytes
-    result.update(
-        cpu_limit=min(cpus, limits.cpus) if cpus is not None else None,
-        memory_bytes=min(memory, limits.memory_bytes) if memory is not None else None,
-        disk_bytes=min(disk, limits.storage_bytes, budget.get("disk_bytes", disk))
-        if disk is not None
-        else None,
-        command_walltime_seconds=walltime,
-        gpu=sandbox.gpu_capability().as_dict(),
-        verified_weight_files=verified_weights(state),
-    )
+    if getattr(state, "node_type", None) == "_orchestrator":
+        # Other nodes receive the register in the platform capability section.
+        # Give planning the same observations, without exposing grant contents.
+        try:
+            caps, error = capabilities.snapshot()
+            result["jobs"]["site_resources"] = [
+                {"kind": cap.kind, "status": cap.status, "detail": cap.detail} for cap in caps
+            ] if not error else None
+        except (OSError, ValueError, KeyError):
+            result["jobs"]["site_resources"] = None
+    if execution_target.current().is_local:
+        result["verified_weight_files"] = verified_weights(state)
     return result
 
 
@@ -226,6 +262,9 @@ def render(state: Any) -> str:
         return f"任务资源暂无法核实（{type(exc).__name__}）。在承诺实验前请先探测。"
     return (
         "本轮启动时的资源快照（null 为未知或未设，提交时重新核对）。"
+        "host 为执行主机实测，command 为普通命令预算，jobs 为作业能力与本次任务剩余额度。"
+        "GPU 可见数与当前可分配数分开报告。选题或缩小规模前，请让 Experiment 用 discover_resources "
+        "核实目标队列与作业可申请的核数、内存、GPU 和时长。未核实时保留候选方案，勿用命令上限排除。"
         "权重仅核对列出的文件摘要，仍须验证加载和评测。"
         "下载须逐跳核对，授权不足时改用合规来源或将缺口交回 Analysis，勿重复申请。\n"
         + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))

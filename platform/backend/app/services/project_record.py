@@ -155,6 +155,7 @@ async def commit_project_record(
                 "reporting_level": config.reporting_level.value if config else None,
                 "preferred_model": config.preferred_model if config else None,
                 "tool_whitelist": config.tool_whitelist if config else None,
+                "resource_budget": config.resource_budget if config else None,
                 "max_concurrent_branches": config.max_concurrent_branches if config else None,
                 "cycle_soft_limit": config.cycle_soft_limit if config else None,
                 "cycle_hard_limit": config.cycle_hard_limit if config else None,

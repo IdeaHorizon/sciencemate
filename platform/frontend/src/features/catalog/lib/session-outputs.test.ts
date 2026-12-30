@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { CatalogEntry } from "../../../lib/api.ts";
-import { outputPaths, sessionOutputs } from "./session-outputs.ts";
+import { matchesOutput, outputPaths, sessionOutputs } from "./session-outputs.ts";
 
 const entry = (patch: Partial<CatalogEntry> = {}): CatalogEntry => ({
   artifactId: "paper", kind: "manuscript", name: "Research paper", ownerNode: "writing", version: 3,
@@ -38,4 +38,13 @@ test("prefer the catalog's readable file and keep fallback records and companion
     ["paper/main.pdf", "paper/source.zip", "paper/manuscript.md"]);
   assert.deepEqual(outputPaths(entry({ files: [] })), ["paper/manuscript.md"]);
   assert.deepEqual(outputPaths(entry({ files: [], recordPath: "" })), []);
+});
+
+test("full catalog search includes working records, while the session list stays focused", () => {
+  const log = entry({ name: "温度记录", tier: "working", files: [], recordPath: "notes/Trace.MD" });
+  assert.ok(matchesOutput(log, " trace.md "));
+  assert.ok(matchesOutput(log, "温度"));
+  assert.equal(matchesOutput(log, "missing"), false);
+  assert.ok(matchesOutput(log, "  "));
+  assert.deepEqual(sessionOutputs([log], "温度"), { primary: [], figures: [], data: [], other: [] });
 });

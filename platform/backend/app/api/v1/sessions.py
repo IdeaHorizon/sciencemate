@@ -1,6 +1,7 @@
 """Canonical Research Session, driver, and membership endpoints."""
 
 import asyncio
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -56,7 +57,8 @@ from app.services.session_diagnostics import (
     known_secret_values,
     recent_activity,
 )
-from app.services import diagnostics_process
+from app.services import diagnostics_process, diagnostics_progress
+from app.services.sse import BinaryDownload
 from app.services.session_environment import current_environment
 from app.services.sessions import (
     create_session,
@@ -470,7 +472,7 @@ async def session_messages(
     }
     command_ids = {item.command_id for item in visible if item.command_id and item.role == "user"}
     command_ids.update(row.command_id for row in watched)
-    statuses = await turn_inputs.message_statuses(db, session_id, command_ids)
+    statuses, retries = await turn_inputs.message_statuses(db, session_id, command_ids)
     payload = []
     for item in visible:
         actor = actors.get(item.actor_user_id)
@@ -485,6 +487,7 @@ async def session_messages(
                 "actorUserId": item.actor_user_id,
                 "commandId": item.command_id,
                 "inputStatus": statuses.get(item.command_id) if item.role == "user" else None,
+                **({"routeRetry": retries[item.command_id]} if item.command_id in retries else {}),
                 "runId": item.run_id,
                 "offerId": item.offer_id,
                 "createdAt": item.created_at,
@@ -500,6 +503,7 @@ async def session_messages(
                 "sequence": row.sequence,
                 "runId": row.run_id,
                 "inputStatus": statuses.get(row.command_id),
+                **({"routeRetry": retries[row.command_id]} if row.command_id in retries else {}),
             }
             for row in watched
         ]
@@ -517,11 +521,11 @@ async def session_diagnostics(
     request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db), lang: Language = Depends(language_on_screen),
-) -> FileResponse:
+) -> Response:
     """收集指定的会话运行记录、环境状态和关联的后端日志。
 
     工具输出和对话仅允许有 drive_session 权限的人下载。
-    生成和脱敏在独立可终止进程，超时/取消后收敛原进程；同一时间只生成一个。
+    生成和脱敏在独立可终止进程，取消后收敛原进程；同一时间只生成一个。
     未完成脱敏不交付，原进程未确认退出不释放容量。科研执行不依赖诊断导出。
     """
     return await _download_diagnostics(
@@ -534,7 +538,7 @@ async def session_diagnostics_summary(
     project_id: str, session_id: str, request: Request,
     user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
     lang: Language = Depends(language_on_screen),
-) -> FileResponse:
+) -> Response:
     # A distinct path ensures an older server cannot silently return a full ZIP
     # to someone who asked for metadata only.
     return await _download_diagnostics(
@@ -545,18 +549,15 @@ async def session_diagnostics_summary(
 async def _download_diagnostics(
     db: AsyncSession, user: User, project_id: str, session_id: str,
     request: Request, lang: Language, *, summary_only: bool,
-) -> FileResponse:
+) -> Response:
     # This is a read. Check both permissions, without taking an active-session
     # write lock for the duration of the export or having to restore an archive.
     _, session = await get_session(db, user, project_id, session_id)
     await require_capability(db, user, project_id, "drive_session")
-    if not diagnostics_process.acquire_slot():
-        raise HTTPException(
-            status_code=429,
-            detail=say({"zh": "正在生成另一个诊断包，请稍后再试。",
-                        "en": "Another diagnostics bundle is being prepared; download again once it finishes."},
-                       lang),
-            headers={"Retry-After": "30"},
+    if request.headers.get("accept") == diagnostics_progress.MEDIA_TYPE:
+        return BinaryDownload(
+            _diagnostics_stream(db, project_id, session_id, session, lang, summary_only),
+            media_type=diagnostics_progress.MEDIA_TYPE,
         )
     return await _build_diagnostics_response(
         db, project_id, session_id, session, request, lang, summary_only=summary_only
@@ -580,14 +581,7 @@ class _DiagnosticsFileResponse(FileResponse):
 def _diagnostics_error(code: str, lang: Language, *, summary_only: bool) -> HTTPException:
     logger.warning("Diagnostics export failed code=%s scope=%s",
                    code, "summary" if summary_only else "detailed")
-    if code == "diagnostics_deadline":
-        message = say({
-            "zh": "打包超时，请稍后重试。", "en": "The export timed out. Try again later.",
-        } if summary_only else {
-            "zh": "打包超时。请改用「下载诊断摘要」，无需读取大型运行文件。",
-            "en": "The export timed out. Choose Diagnostics summary to skip large run files.",
-        }, lang)
-    elif code == "diagnostics_storage_full":
+    if code == "diagnostics_storage_full":
         message = say(
             {
                 "zh": "生成诊断包的机器磁盘空间不足，请清理空间后重试。",
@@ -636,10 +630,63 @@ def _diagnostics_error(code: str, lang: Language, *, summary_only: bool) -> HTTP
     )
 
 
+async def _diagnostics_stream(db, project_id, session_id, session, lang, summary_only):
+    """One request owns the build, progress and ZIP. No resumable download token."""
+    latest = ("preparing", 0.0)
+
+    def update(stage, percent):
+        nonlocal latest
+        latest = (stage, percent)
+
+    def frame(kind, **fields):
+        return (json.dumps({"type": kind, **fields}, separators=(",", ":")) + "\n").encode()
+
+    task = asyncio.create_task(_build_diagnostics_response(
+        db, project_id, session_id, session, None, lang,
+        summary_only=summary_only, on_progress=update,
+    ))
+    try:
+        # A short progress line also keeps forwards alive during a long native
+        # compression call. Only a verified completion may start binary data.
+        while not task.done():
+            yield frame("progress", stage=latest[0], percent=latest[1])
+            await asyncio.wait({task}, timeout=0.4)
+        try:
+            response = task.result()
+        except HTTPException as exc:
+            yield frame("error", status=exc.status_code, detail=exc.detail)
+            return
+        except Exception:
+            error = _diagnostics_error("diagnostics_worker_failed", lang, summary_only=summary_only)
+            yield frame("error", status=error.status_code, detail=error.detail)
+            return
+        path = Path(response.path)
+        with path.open("rb") as archive:
+            yield frame("zip", filename=response.filename, size=path.stat().st_size)
+            while chunk := await asyncio.to_thread(archive.read, 256 * 1024):
+                yield chunk
+    finally:
+        if not task.done():
+            task.cancel()
+        # The worker may have finished between our last yield and cancellation.
+        # This stream, rather than FileResponse.__call__, owns successful output.
+        result, = await asyncio.gather(task, return_exceptions=True)
+        if isinstance(result, FileResponse):
+            shutil.rmtree(Path(result.path).parent, ignore_errors=True)
+
+
 async def _build_diagnostics_response(
-    db: AsyncSession, project_id: str, session_id: str, session, request: Request, lang: Language,
-    *, summary_only: bool,
+    db: AsyncSession, project_id: str, session_id: str, session, request: Request | None,
+    lang: Language, *, summary_only: bool, on_progress=None,
 ) -> FileResponse:
+    if not diagnostics_process.acquire_slot():
+        raise HTTPException(
+            status_code=429,
+            detail=say({"zh": "正在生成另一个诊断包，请稍后再试。",
+                        "en": "Another diagnostics bundle is being prepared; download again once it finishes."},
+                       lang),
+            headers={"Retry-After": "30"},
+        )
     handed_to_owner = False
     bundle = None
     ready_to_deliver = False
@@ -650,53 +697,55 @@ async def _build_diagnostics_response(
         while (await request.receive()).get("type") != "http.disconnect":
             pass
 
-    disconnected = asyncio.create_task(listen_for_disconnect())
+    # BinaryDownload owns its receive loop. Direct ZIP clients use this one.
+    disconnected = asyncio.create_task(listen_for_disconnect()) if request else None
 
     async def client_disconnected():
-        return disconnected.done()
+        return disconnected is not None and disconnected.done()
 
     try:
-        async with asyncio.timeout(diagnostics_process.WORKER_DEADLINE_SECONDS):
-            secrets = await known_secret_values(db)
-            try:
-                timeline = await recent_activity(db, session)
-            except Exception as exc:
-                # A missing projection must not prevent collecting worker files.
-                logger.warning("Diagnostics timeline unavailable (%s)", type(exc).__name__)
-                timeline = {"unavailable": True}
-            facts = {
-                "lifecycle_status": session.lifecycle_status,
-                "created_at": session.created_at,
-                "updated_at": session.updated_at,
-                "model_backend_id": session.model_backend_id,
-            }
-            # 只提取与诊断相关的字段，环境探测失败时仍可导出。
-            try:
-                environment = await current_environment(db, project_id=project_id, session_id=session_id)
-            except Exception as exc:  # noqa: BLE001 —— 环境报告读不出不该让人拿不到诊断包
-                environment = {"unavailable": type(exc).__name__}
-            arguments = arguments_for_session(
-                project_id=project_id,
-                session_id=session_id,
-                session_facts=facts,
-                session_created_at=session.created_at,
-                secrets=secrets,
-                environment=environment,
-                timeline=timeline,
-                request_id=request_id_var.get(),
-                summary_only=summary_only,
-            )
-            if disconnected.done():
-                raise diagnostics_process.DiagnosticsUnavailable("diagnostics_client_disconnected")
-            handed_to_owner = True
-            bundle = await diagnostics_process.build_isolated(arguments, is_disconnected=client_disconnected)
-            response = _DiagnosticsFileResponse(
-                bundle.path, media_type="application/zip", filename=bundle.filename,
-                headers={"Cache-Control": "no-store"},
-            )
+        secrets = await known_secret_values(db)
+        try:
+            timeline = await recent_activity(db, session)
+        except Exception as exc:
+            # A missing projection must not prevent collecting worker files.
+            logger.warning("Diagnostics timeline unavailable (%s)", type(exc).__name__)
+            timeline = {"unavailable": True}
+        facts = {
+            "lifecycle_status": session.lifecycle_status,
+            "created_at": session.created_at,
+            "updated_at": session.updated_at,
+            "model_backend_id": session.model_backend_id,
+        }
+        # 只提取与诊断相关的字段，环境探测失败时仍可导出。
+        try:
+            environment = await current_environment(db, project_id=project_id, session_id=session_id)
+        except Exception as exc:  # noqa: BLE001 —— 环境报告读不出不该让人拿不到诊断包
+            environment = {"unavailable": type(exc).__name__}
+        arguments = arguments_for_session(
+            project_id=project_id,
+            session_id=session_id,
+            session_facts=facts,
+            session_created_at=session.created_at,
+            secrets=secrets,
+            environment=environment,
+            timeline=timeline,
+            request_id=request_id_var.get(),
+            summary_only=summary_only,
+        )
+        # Release the read transaction before starting potentially long work.
+        await db.close()
+        if disconnected is not None and disconnected.done():
+            raise diagnostics_process.DiagnosticsUnavailable("diagnostics_client_disconnected")
+        handed_to_owner = True
+        bundle = await diagnostics_process.build_isolated(
+            arguments, is_disconnected=client_disconnected, on_progress=on_progress,
+        )
+        response = _DiagnosticsFileResponse(
+            bundle.path, media_type="application/zip", filename=bundle.filename,
+            headers={"Cache-Control": "no-store"},
+        )
         ready_to_deliver = True
-    except TimeoutError:
-        raise _diagnostics_error("diagnostics_deadline", lang, summary_only=summary_only) from None
     except diagnostics_process.DiagnosticsUnavailable as exc:
         raise _diagnostics_error(exc.code, lang, summary_only=summary_only) from None
     finally:
@@ -704,13 +753,14 @@ async def _build_diagnostics_response(
             _DIAGNOSTICS_SLOT.release()
         if bundle is not None and not ready_to_deliver:
             shutil.rmtree(bundle.path.parent, ignore_errors=True)
-        disconnected.cancel()
-        try:
-            await asyncio.gather(disconnected, return_exceptions=True)
-        except BaseException:
-            if bundle is not None:
-                shutil.rmtree(bundle.path.parent, ignore_errors=True)
-            raise
+        if disconnected is not None:
+            disconnected.cancel()
+            try:
+                await asyncio.gather(disconnected, return_exceptions=True)
+            except BaseException:
+                if bundle is not None:
+                    shutil.rmtree(bundle.path.parent, ignore_errors=True)
+                raise
     return response
 
 

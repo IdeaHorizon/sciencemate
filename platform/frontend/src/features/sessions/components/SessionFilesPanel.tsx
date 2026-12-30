@@ -5,36 +5,39 @@ import { projectToolHref } from "@/features/research-state/lib/research-session"
 import { ArrowUpRight } from "lucide-react";
 import { ProjectFileTree } from "./ProjectFileTree";
 import { useT } from "@/shared/i18n";
+import { useWorkspacePanel } from "@/stores/workspace-panel";
 
 export function SessionFilesPanel({
   projectId,
   sessionId,
+  active,
   onOpenFile,
 }: {
   projectId: string;
   sessionId: string;
+  active: boolean;
   onOpenFile: (path: string) => void;
 }) {
   const t = useT();
+  const closePanel = useWorkspacePanel(state => state.close);
+  const popout = t({ zh: "打开完整文件页", en: "Open full files view" });
   return (
-    <section className="workspace-drawer-pane" aria-label={t({ zh: "项目文件", en: "Project files" })}>
-      <header className="workspace-drawer-head">
-        <div>
-          <h2>{t({ zh: "项目文件", en: "Project files" })}</h2>
-          <p>{t({ zh: "点击任意文件即可在右侧直接预览。", en: "Click any file to preview it directly in this panel." })}</p>
-        </div>
+    <ProjectFileTree
+      projectId={projectId}
+      sessionId={sessionId}
+      active={active}
+      onOpenFile={onOpenFile}
+      action={
         <Link
           href={projectToolHref(projectId, "files", sessionId)}
+          onNavigate={closePanel}
           className="workspace-drawer-popout"
-          title={t({ zh: "打开完整文件页", en: "Open full files view" })}
-          aria-label={t({ zh: "打开完整文件页", en: "Open full files view" })}
+          title={popout}
+          aria-label={popout}
         >
-          <ArrowUpRight size={14} />
+          <ArrowUpRight size={16} aria-hidden="true" />
         </Link>
-      </header>
-      <div className="workspace-drawer-scroll">
-        <ProjectFileTree projectId={projectId} sessionId={sessionId} onOpenFile={onOpenFile} />
-      </div>
-    </section>
+      }
+    />
   );
 }

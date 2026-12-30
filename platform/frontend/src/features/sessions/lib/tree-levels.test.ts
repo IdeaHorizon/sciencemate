@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { levelBatches, readTreeLevels } from "./tree-levels.ts";
+import { hasUncommittedFiles, levelBatches, readTreeLevels } from "./tree-levels.ts";
 import type { ProjectFileTree } from "../types.ts";
 
 const level = (path: string): ProjectFileTree => ({
@@ -36,4 +36,18 @@ test("large folder sets are split without dropping a path", () => {
   assert.deepEqual(batches.flat(), paths);
   assert.ok(batches.every(group => group.length <= 64));
   assert.ok(batches.every(group => new URLSearchParams(group.map(p => ["expanded", p])).toString().length <= 6000));
+});
+
+test("filter uncommitted files using folder totals, including unopened platform records", () => {
+  const file = {
+    path: "notes/x.md", name: "x.md", sizeBytes: 18, owner: "orchestrator",
+    kind: "file", status: "committed", bookkeeping: false, tracked: true,
+  } as const;
+  const folder = { ...file, kind: "directory", path: "notes", name: "notes", fileCount: 3 } as const;
+  assert.equal(hasUncommittedFiles(file), false);
+  assert.equal(hasUncommittedFiles({ ...file, status: "untracked", tracked: false }), true);
+  assert.equal(hasUncommittedFiles({ ...file, status: "modified" }), true);
+  assert.equal(hasUncommittedFiles({ ...folder, changedCount: 2, bookkeeping: true }), true);
+  assert.equal(hasUncommittedFiles({ ...folder, changedCount: 0 }), false);
+  assert.equal(hasUncommittedFiles({ ...folder, status: "modified" }), true);
 });

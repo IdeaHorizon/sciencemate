@@ -356,7 +356,8 @@ def _scheduler_facts(state: Any) -> str:
                 if clients else "未发现可用外部调度器客户端")
     selection = ("当前 submit_job 候选：" + "、".join(candidates)
                  if candidates else "当前没有可用的 submit_job 候选，不能自动回退 local")
-    return f"调度器：{presence}；{selection}。候选仍须通过当次授权、资源与启动检查。"
+    return (f"本机调度器探测：{presence}；{selection}。候选仍须通过当次授权、资源与启动检查。"
+            "项目 SSH 另见 discover_resources 的 project_resources，按 resource_id 查看 new_job_approval。")
 
 
 async def _classify_experiment_scope_for_bootstrap(state: Any, scope: dict[str, Any]) -> dict[str, Any]:
@@ -627,10 +628,9 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
               "- 只使用 Core 当前已提供的执行端和授权目录；已有授权不因位置在项目外而重复询问。探测与实际执行使用同一环境，宿主 PATH 未找到不等于所选环境没安装；缺执行能力时说明具体缺口。"]
     env = (established.get("envelope") or {}).get("limits") or {}
     if env:
-        lines.append("- 预授权包络：" + "、".join(f"{k}≤{v}" for k, v in sorted(env.items()))
-                     + "（之内不再问；越出或首次真实外部提交会问一次）")
-    else:
-        lines.append("- 预授权包络：调用方没给；首次真实外部提交与每个没有上限的维度都会问一次")
+        lines.append("- 资源上限：" + "、".join(f"{k}≤{v}" for k, v in sorted(env.items())))
+    lines.append("- 外部提交由 Core 核对授权。SSH 预告 unattended_would_deny 时，说明资源名称和 ID，请在交互模式批准单次或本会话同范围提交。"
+                 "已有匹配授权走 submit_job，不要换工具绕过拒绝。连接改绑后须恢复原连接查询旧作业，不要重投。")
     try:
         try:
             from .remote_admission import isolation_disclosure

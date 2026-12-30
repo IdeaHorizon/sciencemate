@@ -428,11 +428,18 @@ async def test_scoped_steering_refuses_the_previous_or_stopping_turn(tmp_path):
     session._inbox_consumers = 1
     async def steer(target):
         await _handle_management_op(session, "interject", {"run_id": target, "text": "note"}, "msg")
-    with pytest.raises(RequestError, match="no longer accepts"):
+    with pytest.raises(RequestError, match="no longer accepts") as stale:
         await steer("previous")
+    assert stale.value.details["reason"] == "run_mismatch"
+    session._inbox_consumers = 0
+    with pytest.raises(RequestError, match="no longer accepts") as closed:
+        await steer("run-1")
+    assert closed.value.details["reason"] == "inbox_closed"
+    session._inbox_consumers = 1
     await steer("run-1")
     assert len(session._inbox) == 1
     session.stop_now(author="user")
-    with pytest.raises(RequestError, match="no longer accepts"):
+    with pytest.raises(RequestError, match="no longer accepts") as stopping:
         await steer("run-1")
+    assert stopping.value.details["reason"] == "stopping"
     assert not session._inbox

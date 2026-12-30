@@ -23,9 +23,11 @@ from core.loop_hooks import HookContext, LoopHook, get_loop_hook, register_loop_
 try:
     from . import ledger as _ledger
     from . import obligations as _obligations
+    from .network_observations import network_note, web_receipt
 except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import ledger as _ledger  # type: ignore
     from tools import obligations as _obligations  # type: ignore
+    from tools.network_observations import network_note, web_receipt  # type: ignore
 
 #: 有副作用的模型面工具及其 effect 分类。
 EFFECTFUL_TOOLS: dict[str, str] = {
@@ -33,6 +35,8 @@ EFFECTFUL_TOOLS: dict[str, str] = {
     "cancel_job": "experiment", "safe_write_file": "support", "fetch_resource": "support",
     "save_artifact": "support", "freeze_artifact": "support", "dispatch_data_request": "support",
     "finish": "closure",
+    # External lookups can consume a user budget even on failure.
+    "web_search": "support", "web_fetch": "support",
 }
 _VIEW_MAX_CHARS = 1800
 
@@ -41,7 +45,9 @@ def _summarize_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
     keep = {
         "safe_run_bash": ("cmd", "cwd", "timeout"), "safe_execute_python": ("cwd", "timeout"),
         "submit_job": ("scheduler", "job_name", "workdir", "output_paths"), "cancel_job": ("scheduler", "job_id"),
-        "safe_write_file": ("path",), "fetch_resource": ("url", "destination", "kind"),
+        # The action already records a redacted source. Raw URL arguments
+        # can contain query credentials, even on a preflight rejection.
+        "safe_write_file": ("path",), "fetch_resource": ("destination", "kind", "max_http_attempts"),
         "save_artifact": ("artifact_type", "name"), "freeze_artifact": ("artifact_id",),
         "dispatch_data_request": ("spec_id",), "finish": ("outcome",),
     }.get(name, ())
@@ -74,7 +80,8 @@ def record_turn_effects(ctx: HookContext) -> int:
         if not klass:
             continue
         args = row.get("args") if isinstance(row.get("args"), dict) else {}
-        summary = _summarize_result(row.get("result"))
+        summary = (web_receipt(name, row.get("result")) if name in ("web_search", "web_fetch")
+                   else _summarize_result(row.get("result")))
         fields = dict(tool=name, effect_class=klass, turn=ctx.turn,
                       args=_summarize_args(name, args), result=summary)
         if row.get("execution_id"):
@@ -111,6 +118,8 @@ def build_delta_view(state: Any) -> str:
             f"{j.get('external_id') or j['nonce'][:8]}（{j['state']}，{j.get('scheduler') or '?'}）" for j in open_jobs[:6]))
     else:
         lines.append("开放作业：无")
+    if note := network_note(records):
+        lines.append(note)
     obligations = _obligations.frozen(state)
     if obligations:
         parts = []

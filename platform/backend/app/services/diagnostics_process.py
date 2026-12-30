@@ -12,10 +12,10 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
+
+from app.services import diagnostics_progress, lifecycle
 
 SLOT = threading.BoundedSemaphore(1)
-WORKER_DEADLINE_SECONDS = 45.0
 CLEANUP_GRACE_SECONDS = 5.0
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 _CLEANUPS: set[asyncio.Task] = set()  # Retain only unfinished physical cleanup owners.
@@ -158,7 +158,7 @@ def cancel_restart() -> None:
     _RESTARTING = False
 
 
-async def build_isolated(arguments: dict, *, is_disconnected=None):
+async def build_isolated(arguments: dict, *, is_disconnected=None, on_progress=None):
     """Caller owns SLOT. Release only after the original worker is confirmed dead.
 
     to_thread is used only for pipe I/O/waiting. All CPU/redaction/ZIP work is in
@@ -180,7 +180,9 @@ async def build_isolated(arguments: dict, *, is_disconnected=None):
             code = _STORAGE_ERRORS.get(_storage_status(exc), "diagnostics_temp_unavailable")
             raise DiagnosticsUnavailable(code) from None
         active.directory = directory
-        arguments = {**arguments, "destination_dir": str(directory)}
+        arguments = {
+            **arguments, "destination_dir": str(directory), "report_progress": on_progress is not None,
+        }
         payload = json.dumps(arguments, ensure_ascii=False, default=str).encode()
         if len(payload) > MAX_REQUEST_BYTES:
             raise DiagnosticsUnavailable("diagnostics_input_limit")
@@ -203,14 +205,20 @@ async def build_isolated(arguments: dict, *, is_disconnected=None):
         # process closes its stdin and lets communicate reap that exact process.
         communication = asyncio.create_task(asyncio.to_thread(process.communicate, payload))
         active.communication = communication
-        deadline = time.monotonic() + WORKER_DEADLINE_SECONDS
+        if on_progress:
+            on_progress("scanning", 0)
         while not communication.done():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise DiagnosticsUnavailable("diagnostics_deadline")
-            await asyncio.wait({communication}, timeout=min(0.1, remaining))
-            if not communication.done() and is_disconnected is not None and await is_disconnected():
+            await asyncio.wait({communication}, timeout=0.2)
+            if communication.done():
+                break
+            if lifecycle.is_shutting_down():
+                raise DiagnosticsUnavailable("diagnostics_interrupted_for_restart")
+            if is_disconnected is not None and await is_disconnected():
                 raise DiagnosticsUnavailable("diagnostics_client_disconnected")
+            if on_progress:
+                update = diagnostics_progress.read_progress(directory)
+                if update is not None:
+                    on_progress(*update)
         await communication
         if _RESTARTING:
             raise DiagnosticsUnavailable("diagnostics_interrupted_for_restart")
@@ -281,6 +289,8 @@ def _worker() -> int:
             args[name] = Path(args[name]) if args.get(name) is not None else None
         if args.get("session_created_at"):
             args["session_created_at"] = datetime.fromisoformat(args["session_created_at"])
+        if args.pop("report_progress", False):
+            args["progress"] = diagnostics_progress.Progress(args["destination_dir"])
         bundle = write_diagnostics_bundle(**args)
         done = {"redaction_complete": True, "file": bundle.path.name,
                 "filename": bundle.filename, "bytes": bundle.path.stat().st_size}

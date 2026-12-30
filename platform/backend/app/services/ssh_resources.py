@@ -211,9 +211,9 @@ def _job_response(record, request, redact):
 
 async def operate(
     db, user, project_id: str, resource_id: str, action: str, *,
-    lang: Language | None = None, **params,
+    lang: Language | None = None, expected_binding_sha256: str | None = None, **params,
 ):
-    from app.api.v1.resources import _get_resource
+    from app.api.v1.resources import _get_resource, _resource_response
 
     await require_capability(db, user, project_id, "drive_session")
     resource = await _get_resource(db, project_id=project_id, resource_id=resource_id)
@@ -223,6 +223,14 @@ async def operate(
         raise HTTPException(409, "SSH resource is disabled")
     if action not in ("probe", "exec", "submit", "lookup", "status", "cancel", "jobs", "put", "get"):
         raise HTTPException(422, "Unsupported SSH action")
+    # Check the registration used to open the connection, even when the ID was
+    # recycled between a worker metadata read and this dispatch. _transport also
+    # binds the saved credential to this same registration and its owner.
+    if expected_binding_sha256 is not None:
+        remote = harness_module("core.remote_resources")
+        current = remote.ssh_binding_sha256(_resource_response(resource))
+        if current != expected_binding_sha256:
+            raise HTTPException(409, "SSH resource binding changed")
     transport = await asyncio.to_thread(_transport, resource, user)
     request = {key: value for key, value in params.items() if value is not None}
     # Scope and ownership always come from the authenticated service, never
@@ -305,12 +313,21 @@ async def dispatch(db, user, project_id, action, **params):
     if action == "list":
         from app.api.v1.resources import list_project_resources
 
-        resources = await list_project_resources(project_id, "compute", False, user, db)
+        # Only an existing job needs to check a disabled registration. Keep
+        # discovery and the worker's list of new execution targets unchanged.
+        cleanup_id = params.get("cleanup_resource_id")
+        resources = await list_project_resources(project_id, "compute", bool(cleanup_id), user, db)
+        if cleanup_id:
+            resources = [row for row in resources if row["id"] == cleanup_id
+                         and row["provider"] == "ssh" and row["created_by_user_id"] == user.id]
         return dict(status="success", resources=resources)
     resource_id = params.pop("resource_id")
+    # Internal worker precondition only. Do not forward it to the remote command.
+    expected_binding = params.pop("expected_binding_sha256", None)
     validated = SSHOperationRequest.model_validate(dict(action=action, **params))
     return await operate(
-        db, user, project_id, resource_id, **validated.model_dump(exclude_none=True)
+        db, user, project_id, resource_id, expected_binding_sha256=expected_binding,
+        **validated.model_dump(exclude_none=True)
     )
 
 

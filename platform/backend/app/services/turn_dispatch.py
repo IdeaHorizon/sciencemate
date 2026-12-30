@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from app.services.turn_inputs import (
     PENDING,
     TERMINAL,
     close_failed_input,
+    deadline_expired,
     lock_inputs,
     pending_inputs,
     turn_settled,
@@ -103,15 +105,21 @@ async def _silent(_event):
 
 async def _dispatch_head(db, cmd) -> bool:
     """Return whether the queue advanced."""
+    if cmd.payload.get("routeWaiting") and cmd.payload.get("routeUntil", 0) > time.time():
+        if not deadline_expired(cmd.payload.get("researchDeadline")):
+            return False
     session_id, project_id, command_id = cmd.session_id, cmd.project_id, cmd.id
     if runtime.is_occupied(project_id, session_id) or runtime.paused_binding(
         project_id, session_id
     ):
         return False
     try:
+        actor = await db.get(User, cmd.actor_user_id)
+        if not actor or not actor.is_active:
+            raise HTTPException(403, "Account is no longer active")
         result = await run_ready(
             db,
-            user=await db.get(User, cmd.actor_user_id),
+            user=actor,
             project=await db.get(Project, project_id),
             conversation=await db.get(SessionProjection, session_id),
             command_id=command_id,

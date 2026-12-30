@@ -39,3 +39,9 @@ export async function readTreeLevels(
   }
   return result;
 }
+
+// A directory summarizes all descendants, including ones we have not loaded.
+export function hasUncommittedFiles(entry: ProjectFileTree["entries"][number]) {
+  if (entry.kind === "directory" && entry.changedCount != null) return entry.changedCount > 0;
+  return entry.status !== "committed";
+}

@@ -5,11 +5,16 @@ const REPORT_KINDS = new Set(["pre_registration", "search_protocol", "research_p
 const FIGURE_KINDS = new Set(["figure", "figure_package"]);
 const DATA_KINDS = new Set(["clean_results", "raw_results", "observation_results", "dataset_snapshot"]);
 
+/** Both output views search the displayed name and all paths, including companions. */
+export function matchesOutput(entry: CatalogEntry, query: string) {
+  const needle = query.trim().toLocaleLowerCase();
+  return !needle || [entry.name, entry.kind, entry.recordPath, ...entry.files]
+    .some((value) => value.toLocaleLowerCase().includes(needle));
+}
+
 /** Keep catalog retention decisions; group useful outputs without exposing internal working files. */
 export function sessionOutputs(entries: readonly CatalogEntry[], query = "") {
-  const needle = query.trim().toLocaleLowerCase();
-  const visible = entries.filter((entry) => entry.tier !== "working" && (!needle ||
-    [entry.name, entry.kind, entry.recordPath, ...entry.files].join(" ").toLocaleLowerCase().includes(needle)));
+  const visible = entries.filter((entry) => entry.tier !== "working" && matchesOutput(entry, query));
   const groups: Record<"primary" | "figures" | "data" | "other", CatalogEntry[]> = {
     primary: [], figures: [], data: [], other: [],
   };

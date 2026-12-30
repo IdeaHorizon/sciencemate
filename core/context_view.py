@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -100,8 +101,59 @@ def _recovery_pointer(result_ref: str) -> str:
             '这不会重跑原工具；历史状态不代表作业当前状态。\n')
 
 
-def _record_identity(key: str, tool_call_id: str, content: str) -> tuple[str, str, str]:
-    return key, tool_call_id, hashlib.sha256(content.encode("utf-8")).hexdigest()
+def _key_digest(key: str) -> bytes:
+    # A write tool's arguments can include an entire file.
+    return hashlib.sha256(key.encode("utf-8")).digest()
+
+
+def _signature(stat: os.stat_result) -> tuple:
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+class _ReceiptIndex:
+    """Derived locators only. A reference still has to pass read_receipt."""
+
+    def __init__(self):
+        self.signature: tuple | None = None
+        self.references: dict[tuple[bytes, str, str], str] = {}
+        self.latest: dict[bytes, str] = {}
+        self.archives: list[dict] = []
+        self.retained: dict[tuple, dict] = {}
+        self.catalogue: tuple[str, str] | None = None
+
+    def add(self, record: dict, reference: str) -> None:
+        key, content = record.get("key"), record.get("content")
+        if not isinstance(content, str) or not isinstance(key, str):
+            return
+        turn = record.get("turn")
+        digest = _key_digest(key)
+        if key == "context_history|{}":
+            self.archives.append(dict(turn=turn, result_ref=reference, total_chars=len(content)))
+        elif key == "context_history_index|{}":
+            self.catalogue = (content, reference)
+        else:
+            call_id = record.get("tool_call_id")
+            if isinstance(call_id, str):
+                content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                self.references[digest, call_id, content_hash] = reference
+            if _retained_read(key):
+                self._retain(content, turn)
+        self.latest[digest] = reference
+
+    def _retain(self, content: str, turn: int) -> None:
+        try:
+            page = json.loads(content)
+            if page.get("historical") and page.get("content") and page.get("result_ref"):
+                loc = (page["result_ref"], page.get("field"), page.get("offset", 0))
+                self.retained[loc] = dict(
+                    kind="retained", turn=turn, tool_name=page.get("tool_name"),
+                    result_ref=loc[0], field=loc[1], offset=loc[2], limit=len(page["content"]),
+                )
+        except (ValueError, AttributeError, TypeError):
+            pass  # Invalid pages cannot supply historical locators.
+
+    def content(self) -> str:
+        return json.dumps([*reversed(self.retained.values()), *self.archives], ensure_ascii=False)
 
 
 class ContextView:
@@ -119,10 +171,7 @@ class ContextView:
         #: tool_call_id -> {key, size, turn, evicted}
         self.entries: dict[str, dict] = {}
         self._log_path: Path | None = None
-        #: Exact record identities, lazily rebuilt from the existing append-only log.
-        self._logged_reference_cache: dict[tuple[str, str, str], str] | None = None
-        self._history_index_cache: tuple | None = None
-        self._history_receipt_cache: tuple[str, str] | None = None
+        self._receipts: _ReceiptIndex | None = None
 
     def fork(self) -> ContextView:
         """Prepare eviction on an isolated index; rendering commits the real index."""
@@ -130,9 +179,8 @@ class ContextView:
         planned.live = dict(self.live)
         planned.entries = deepcopy(self.entries)
         planned._log_path = self._log_path
-        planned._logged_reference_cache = (
-            dict(self._logged_reference_cache) if self._logged_reference_cache is not None else None
-        )
+        # Rendering is private. Durable records in this log are shared.
+        planned._receipts = self._receipts
         return planned
 
     # ── 磁盘：全保真 run log ────────────────────────────────────────────
@@ -183,76 +231,58 @@ class ContextView:
         # writes rollback-safe until the minimum supported reader accepts v2.
         return "v1"
 
-    def _reference(self, offset: int, raw: bytes) -> str:
+    def _reference_prefix(self) -> str:
         version = self._reference_version()
-        return f"{version}:{self._scope(version)}:{offset}:{len(raw)}:{hashlib.sha256(raw).hexdigest()}"
+        return f"{version}:{self._scope(version)}"
+
+    @staticmethod
+    def _reference(prefix: str, offset: int, raw: bytes) -> str:
+        return f"{prefix}:{offset}:{len(raw)}:{hashlib.sha256(raw).hexdigest()}"
+
+    def _receipt_index(self) -> _ReceiptIndex:
+        """One pass on cold start or external change. Only our own verified
+        appends can extend a warm index, never an increase in size alone.
+        """
+        path = self._log()
+        if path is None or not path.exists():
+            self._receipts = None
+            return _ReceiptIndex()
+        if self._receipts and self._receipts.signature == _signature(path.stat()):
+            return self._receipts
+        index = _ReceiptIndex()
+        prefix = self._reference_prefix()
+        with path.open("rb") as stream:
+            before = _signature(os.fstat(stream.fileno()))
+            offset = 0
+            for raw in stream:
+                start = offset
+                offset += len(raw)
+                if not raw.endswith(b"\n") or len(raw) > _MAX_RECORD_BYTES:
+                    continue
+                try:
+                    record = json.loads(raw)
+                    if isinstance(record, dict):
+                        index.add(record, self._reference(prefix, start, raw))
+                except ValueError:
+                    continue  # Malformed JSON or invalid Unicode in a legacy record.
+            if before != _signature(os.fstat(stream.fileno())) or before != _signature(path.stat()):
+                raise OSError("Receipt log changed while indexing")
+        index.signature = before
+        self._receipts = index
+        return index
 
     def history_index_ref(self) -> str | None:
         """An immutable ordinary receipt, readable by pre-upgrade releases too."""
         try:
-            content = self._history_index()
+            index = self._receipt_index()
         except OSError:
-            # The direct history receipt is already durable; a derived
-            # catalogue must not invalidate that successful archive.
+            # The direct archive remains valid if this derived catalogue fails.
             return None
-        if self._history_receipt_cache and self._history_receipt_cache[0] == content:
-            return self._history_receipt_cache[1]
-        reference = self._append_log(key="context_history_index|{}",
-                                     tool_call_id="history-index", turn=0,
-                                     content=content, durable=True)
-        if reference:
-            self._history_receipt_cache = (content, reference)
-        return reference
-
-    def _history_index(self) -> str:
-        records = []
-        retained = {}
-        catalogue = None
-        path = self._log()
-        if path is not None and path.exists():
-            signature = self._log_signature()
-            if self._history_index_cache and self._history_index_cache[0] == signature:
-                return self._history_index_cache[1]
-            with path.open("rb") as stream:
-                offset = 0
-                for raw in stream:
-                    try:
-                        if not raw.endswith(b"\n") or len(raw) > _MAX_RECORD_BYTES:
-                            continue
-                        record = json.loads(raw)
-                        if (record.get("key") == "context_history|{}"
-                                and isinstance(record.get("content"), str)):
-                            records.append({"turn": record.get("turn"),
-                                            "result_ref": self._reference(offset, raw),
-                                            "total_chars": len(record["content"])})
-                        elif _retained_read(record.get("key", "")):
-                            page = json.loads(record["content"])
-                            if page.get("historical") and page.get("content") and page.get("result_ref"):
-                                locator = (page["result_ref"], page.get("field"), page.get("offset", 0))
-                                retained[locator] = dict(
-                                    kind="retained", turn=record.get("turn"), tool_name=page.get("tool_name"),
-                                    result_ref=locator[0], field=locator[1], offset=locator[2],
-                                    limit=len(page["content"]),
-                                )
-                        elif (record.get("key") == "context_history_index|{}"
-                              and isinstance(record.get("content"), str)):
-                            catalogue = (record["content"], self._reference(offset, raw))
-                    except (ValueError, AttributeError, KeyError, TypeError):
-                        pass  # An interrupted append is never a historical receipt.
-                    finally:
-                        offset += len(raw)
-            # Store only original locators. Never promote quoted tool data to instructions.
-            content = json.dumps([*reversed(retained.values()), *records], ensure_ascii=False)
-            if catalogue and catalogue[0] == content:
-                self._history_receipt_cache = catalogue
-            self._history_index_cache = (signature, content)
-            return content
-        return "[]"
-
-    def _log_signature(self) -> tuple:
-        stat = self._log().stat()
-        return (stat.st_dev, stat.st_ino, stat.st_size,
-                stat.st_mtime_ns, stat.st_ctime_ns)
+        content = index.content()
+        if index.catalogue and index.catalogue[0] == content:
+            return index.catalogue[1]
+        return self._append_log(key="context_history_index|{}", tool_call_id="history-index",
+                                turn=0, content=content, durable=True)
 
     def _append_log(self, *, key: str, tool_call_id: str, turn: int, content: str,
                     durable: bool = False) -> str | None:
@@ -265,13 +295,14 @@ class ContextView:
         if p is None:
             return None
         try:
-            raw = (json.dumps(
-                    {"key": key, "tool_call_id": tool_call_id,
-                     "turn": turn, "content": content},
-                    ensure_ascii=False) + "\n").encode("utf-8")
+            record = dict(key=key, tool_call_id=tool_call_id, turn=turn, content=content)
+            raw = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
             if len(raw) > _MAX_RECORD_BYTES:
                 return None
+            index = self._receipts
             with p.open("a+b") as fh:
+                if index and index.signature != _signature(os.fstat(fh.fileno())):
+                    index = self._receipts = None
                 fh.seek(0, 2)
                 offset = fh.tell()
                 if offset:
@@ -283,11 +314,19 @@ class ContextView:
                         fh.write(b"\n")
                     offset = fh.tell()
                 fh.write(raw)
+                fh.flush()
                 if durable:
-                    import os
-                    fh.flush()
                     os.fsync(fh.fileno())
-            return self._reference(offset, raw)
+                reference = self._reference(self._reference_prefix(), offset, raw)
+                if index:
+                    after = _signature(os.fstat(fh.fileno()))
+                    if index.signature[2] == offset and after[2] == offset + len(raw):
+                        index.add(record, reference)
+                        index.signature = after
+                    else:
+                        # Another writer or a previously interrupted record.
+                        self._receipts = None
+            return reference
         except OSError:
             return None
 
@@ -308,40 +347,6 @@ class ContextView:
         return self._append_log(key='context_history|{}', tool_call_id=f'history-{turn}',
                                 turn=turn, content=content, durable=True)
 
-    def _logged_references(self) -> dict[tuple[str, str, str], str]:
-        """原文身份 → 字节引用（惰性建一次，之后由 note_result 增量维护）。
-
-        为的是 `adopt`：续跑/respawn 恢复的历史消息不是本进程写的，但同一个
-        run 目录的 log 里往往**躺着它们的原文**（session 级 run 目录活过 worker
-        重启）。不查一下就当"没备份"，等于把可无损驱逐的东西错判成不可驱逐 ——
-        issue #710 的豁免扩大化正是这么来的。
-        """
-        if self._logged_reference_cache is not None:
-            return self._logged_reference_cache
-        refs: dict[tuple[str, str, str], str] = {}
-        p = self._log()
-        if p is not None and p.exists():
-            try:
-                with p.open("rb") as fh:
-                    offset = 0
-                    for line in fh:
-                        try:
-                            if not line.endswith(b"\n") or len(line) > _MAX_RECORD_BYTES:
-                                offset += len(line)
-                                continue
-                            rec = json.loads(line)
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            offset += len(line)
-                            continue
-                        if isinstance(rec, dict) and isinstance(rec.get("content"), str):
-                            identity = _record_identity(rec.get("key"), rec.get("tool_call_id"), rec["content"])
-                            refs[identity] = self._reference(offset, line)
-                        offset += len(line)
-            except OSError:
-                pass
-        self._logged_reference_cache = refs
-        return refs
-
     def read_receipt(self, result_ref: str) -> dict:
         """Load a verified record from this run's immutable result log."""
         p = self._log()
@@ -354,12 +359,11 @@ class ContextView:
             if (scope != expected_scope or start < 0 or length <= 0
                     or length > _MAX_RECORD_BYTES or len(digest) != 64):
                 raise ValueError("Invalid tool result reference")
-            signature = self._log_signature()
             # A same-size rewrite can retain all observed stat fields. Read
             # and hash the durable record on every page; metadata alone cannot
             # prove that the original receipt is still recoverable.
             with p.open("rb") as fh:
-                if start + length > signature[2]:
+                if start + length > os.fstat(fh.fileno()).st_size:
                     raise ValueError("Tool result reference is outside the log")
                 if start:
                     fh.seek(start - 1)
@@ -385,7 +389,7 @@ class ContextView:
             _, version, scope = result_ref.split(":")
             if field is not None or scope != self._scope(version):
                 raise ValueError("Invalid history catalogue scope or field")
-            record = {"key": "context_history_index", "content": self._history_index()}
+            record = {"key": "context_history_index", "content": self._receipt_index().content()}
         else:
             record = self.read_receipt(result_ref)
         content = record["content"]
@@ -417,23 +421,16 @@ class ContextView:
 
     def recover(self, tool_name: str, args: dict | None) -> str | None:
         """从 run log 取回某个 key 的最新原文。取不到返回 None。"""
-        p = self._log()
-        if p is None or not p.exists():
-            return None
         key = canonical_key(tool_name, args)
-        found = None
         try:
-            with p.open(encoding="utf-8") as fh:
-                for line in fh:
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if rec.get("key") == key:
-                        found = rec.get("content")
-        except OSError:
-            return None
-        return found
+            reference = self._receipt_index().latest.get(_key_digest(key))
+            if reference:
+                record = self.read_receipt(reference)
+                if record["key"] == key:
+                    return record["content"]
+        except (OSError, ValueError):
+            pass  # A missing or corrupt receipt has no recoverable content.
+        return None
 
     def archive_tool_message(self, message) -> str | None:
         """Return the receipt for these exact producer bytes, including older checkpoints."""
@@ -450,9 +447,6 @@ class ContextView:
             )
             if reference:
                 entry.update(result_ref=reference, logged=True)
-                if self._logged_reference_cache is not None:
-                    identity = _record_identity(entry["key"], message.tool_call_id, message.content)
-                    self._logged_reference_cache[identity] = reference
         return reference
 
     def page_receipt(self, message, key: str) -> tuple[str, dict] | None:
@@ -516,8 +510,6 @@ class ContextView:
         key = canonical_key(tool_name, args)
         result_ref = self._append_log(key=key, tool_call_id=tool_call_id,
                                   turn=turn, content=content)
-        if result_ref and self._logged_reference_cache is not None:
-            self._logged_reference_cache[_record_identity(key, tool_call_id, content)] = result_ref
         prior = self.live.get(key)
         if prior is not None and prior != tool_call_id:
             self._evict(prior)
@@ -669,7 +661,11 @@ class ContextView:
             replayable = bool(replayable_of(name)) if (replayable_of and name) else False
             page_receipt = self.page_receipt(m, key)
             if page_receipt is None:
-                result_ref = self._logged_references().get(_record_identity(key, tcid, content))
+                try:
+                    identity = (_key_digest(key), tcid, content_hash)
+                    result_ref = self._receipt_index().references.get(identity)
+                except OSError:
+                    result_ref = None  # Keep the unverified original in the working set.
                 if previous and result_ref:
                     # An archived body may predate the current use of this ID.
                     continue

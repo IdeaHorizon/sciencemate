@@ -145,22 +145,30 @@ def _slot(message):
     return slot
 
 
-def _project_duplicate_work_receipts(messages):
+def _project_duplicate_work_receipts(messages, *, before=None):
     """Show a previous delegation's exact work-note/registration payload once.
 
     The original typed arguments remain verbatim beside the confirmation. Only
     framework fields with a known echo contract qualify. Keep observed results,
-    all receipt metadata, errors, pending calls and the current delegation intact.
+    all receipt metadata, errors and pending calls intact. For compaction
+    the current delegation is protected. A disposable view supplies its own
+    recent-exchange boundary.
     """
-    boundary = next((i for i in range(len(messages) - 1, -1, -1)
-                     if messages[i].origin == "delegation" and is_primary_input(messages[i])), 0)
+    from .conversation_store import tool_result_is_unconfirmed
+
+    boundary = before
+    if boundary is None:
+        boundary = next(
+            (i for i in range(len(messages) - 1, -1, -1)
+             if messages[i].origin == "delegation" and is_primary_input(messages[i])), 0,
+        )
     candidate = list(messages)
     changed = False
     fields = {"write_scratchpad": ("board", "content"),
               "report_scientific_assessment": ("direction_choice", "direction_choice")}
     for i in range(1, boundary):
         call, receipt = messages[i - 1:i + 1]
-        if (call.role != "assistant" or len(call.tool_calls or []) != 1 or
+        if (call.role != "assistant" or is_primary_input(call) or len(call.tool_calls or []) != 1 or
                 receipt.role != "tool" or is_primary_input(receipt) or receipt.name not in fields):
             continue
         tool = call.tool_calls[0]
@@ -173,7 +181,8 @@ def _project_duplicate_work_receipts(messages):
             arguments = parse_tool_arguments(function["arguments"])
         except (KeyError, TypeError, ValueError):
             continue
-        if not isinstance(result, dict) or result.get("status") != "success":
+        if (not isinstance(result, dict) or result.get("status") != "success"
+                or tool_result_is_unconfirmed(result) or result.get("do_not_resubmit")):
             continue
         result_key, argument_key = fields[receipt.name]
         original = arguments.get(argument_key)
@@ -191,9 +200,40 @@ def _project_duplicate_work_receipts(messages):
         if len(exact) <= len(json.dumps(pointer)) or exact != json.dumps(result.get(result_key), ensure_ascii=False, sort_keys=True):
             continue
         result[result_key] = pointer
-        candidate[i] = replace(receipt, content=json.dumps(result, ensure_ascii=False))
+        updated = replace(receipt, content=json.dumps(result, ensure_ascii=False))
+        if before is not None:
+            from .summarizer import estimate_tokens
+            if estimate_tokens([updated]) >= estimate_tokens([receipt]):
+                continue
+        candidate[i] = updated
         changed = True
     return candidate if changed else None
+
+
+def project_long_request(harness, state, messages, *, output_tokens):
+    """Remove exact echoes early only in a disposable, replayable request.
+
+    Keep the configured recent exchanges (at least three) unchanged. No
+    summary call, mutation of canonical receipts, or new archival dependency.
+    """
+    from .summarizer import estimate_tokens
+
+    config = harness.summarizer
+    if not config.enabled or config.trigger_type != "token_threshold":
+        return messages
+    if not any(m.role == "tool" and m.name in {"write_scratchpad", "report_scientific_assessment"}
+               for m in messages):
+        return messages
+    threshold = min(65536, target_tokens(harness, state, output_tokens) // 2)
+    if estimate_tokens(messages) < threshold:
+        return messages
+    keep = max(3, config.keep_last_n_turns)
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].role == "assistant":
+            keep -= 1
+            if not keep:
+                return _project_duplicate_work_receipts(messages, before=i) or messages
+    return messages
 
 
 def _working_projection(messages, reference):

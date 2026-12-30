@@ -387,6 +387,7 @@ export function FeedHome() {
         <button
           type="button"
           className={pane === "recommendations" ? "feed-tab feed-tab-on" : "feed-tab"}
+          aria-pressed={pane === "recommendations"}
           onClick={() => setPane("recommendations")}
         >
           <Sparkles size={14} aria-hidden /> {fc("pane.today", lang)}
@@ -394,6 +395,7 @@ export function FeedHome() {
         <button
           type="button"
           className={pane === "saved" ? "feed-tab feed-tab-on" : "feed-tab"}
+          aria-pressed={pane === "saved"}
           onClick={() => setPane("saved")}
         >
           <Bookmark size={14} aria-hidden /> {fc("pane.saved", lang)}
@@ -401,6 +403,7 @@ export function FeedHome() {
         <button
           type="button"
           className={pane === "search" ? "feed-tab feed-tab-on" : "feed-tab"}
+          aria-pressed={pane === "search"}
           onClick={() => setPane("search")}
         >
           <Search size={14} aria-hidden /> {fc("pane.search", lang)}
@@ -414,14 +417,14 @@ export function FeedHome() {
 
       {pane === "saved" && (
         <section className="feed-section">
-          <h2 className="feed-section-title">{fc("home.saved.title", lang)}</h2>
+          <h2 className="sr-only">{fc("home.saved.title", lang)}</h2>
           <SavedFolderToolbar selected={savedFolder} onSelect={setSavedFolder} />
           {saved.isLoading && <Skeleton height={200} />}
           {saved.isError && <Empty title={say({ zh: "收藏加载失败", en: "Saved articles could not be loaded" }, lang)} action={<Button onClick={() => void saved.refetch()}>{say({ zh: "重试", en: "Retry" }, lang)}</Button>} />}
           {saved.data && saved.data.length === 0 && (
             <Empty title={fc("home.saved.empty", lang)} hint={fc("home.saved.empty_hint", lang)} />
           )}
-          <div className="feed-list">
+          <div className="feed-list feed-saved-list">
             {(saved.data ?? []).map((item) => (
               <FeedItemCard
                 key={item.id}

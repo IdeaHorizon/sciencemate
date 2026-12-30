@@ -376,3 +376,43 @@ async def test_a_docked_worker_does_not_keep_a_finished_parents_child_alive(
     assert observed[child.id] == RunStatus.STALE_UNKNOWN.value, (
         "父 run 已 failed，却因为 worker 还停靠着就把子 run 报成「在跑」"
     )
+
+
+@pytest.mark.asyncio
+async def test_child_only_views_follow_the_current_root_lease_across_restart(db_session, monkeypatch):
+    from app.services.harness_sessions import harness_session_manager
+
+    root = _run("running")
+    parent = _run("running", run_id="child", parent=root.id)
+    leaf = _run("retrying", run_id="nested", parent=parent.id)
+    attempt = _attempt(ended=False, lease_offset_minutes=1)
+    db_session.add_all([root, parent, leaf, attempt])
+    await db_session.flush()
+    monkeypatch.setattr(harness_session_manager, "live_binding", lambda *_: None)
+    views = run_liveness.observed_status_map
+    assert (await views(db_session, [leaf], now=NOW))[leaf.id] == "retrying"
+    later = NOW + timedelta(minutes=2)
+    assert (await views(db_session, [leaf], now=later))[leaf.id] == "stale_unknown"
+    assert set((await views(db_session, [leaf, parent, root], now=later)).values()) == {"stale_unknown"}
+    assert (root.status, parent.status, leaf.status) == ("running", "running", "retrying")
+
+    monkeypatch.setattr(harness_session_manager, "live_binding", lambda *_: type("Binding", (), {"run_id": root.id})())
+    assert (await views(db_session, [leaf], now=later))[leaf.id] == "retrying"
+
+
+@pytest.mark.asyncio
+async def test_incomplete_or_invalid_parent_links_cannot_borrow_another_sessions_status(
+    db_session, monkeypatch,
+):
+    from app.services.harness_sessions import harness_session_manager
+
+    other = _run("failed", run_id="other")
+    other.session_id = "elsewhere"
+    foreign = _run("running", run_id="foreign", parent=other.id)
+    cycle = _run("running", run_id="cycle", parent="cycle")
+    missing = _run("running", run_id="missing", parent="absent")
+    db_session.add_all([other, foreign, cycle, missing])
+    await db_session.flush()
+    monkeypatch.setattr(harness_session_manager, "live_binding", lambda *_: None)
+    observed = await run_liveness.observed_status_map(db_session, [foreign, cycle, missing], now=NOW)
+    assert observed == {"foreign": "running", "cycle": "running", "missing": "running"}

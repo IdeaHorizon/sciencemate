@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core import artifact_provenance as _provenance
+from core import transcript_notifications
 from core.cancellation import Execution
 from core.paths import org_root as _paths_org_root
 from core.paths import project_dir as _paths_project_dir
@@ -959,6 +960,7 @@ class State:
         line = encode_workspace_record(record, self.transcript_path)
         with self.transcript_path.open("a", encoding="utf-8") as f:
             f.write(line.decode("utf-8"))
+        transcript_notifications.appended(self.transcript_path)
 
     # ── Summary ─────────────────────────────────────────────────────────────
     def write_summary(self, summary: dict) -> None:

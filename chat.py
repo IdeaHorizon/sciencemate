@@ -1750,6 +1750,7 @@ async def _run_one_turn_raw(state: State, harness,
         from core.research_intake import record_human_input
         record_human_input(state, user_text)
         state.hook_state.pop("_assignment_dispatches", None)
+        state.hook_state.pop("_assignment_writes", None)
         state.hook_state.pop("_assignment_study", None)
 
     science = getattr(state, "science_goal", None)
@@ -1788,7 +1789,10 @@ async def _run_one_turn_raw(state: State, harness,
         from core.agent_loop import _inject_notice
         from core.workspace_routing import scope_notice
 
-        state.hook_state["_assignment_study"] = {k: scope[k] for k in ("title", "objective") if k in scope}
+        state.hook_state["_assignment_study"] = {
+            k: scope[k] for k in ("title", "objective", "registered_question", "direction_changes")
+            if k in scope
+        }
         _inject_notice(state, messages, turn=0, source="research_scope", text=scope_notice(scope))
     user_text = _preprocess_user_input(state, messages, user_text)
     if state.node_type == "_orchestrator" and state.hook_state.get("human_intake_ref"):

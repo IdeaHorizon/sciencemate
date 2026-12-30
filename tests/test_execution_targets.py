@@ -245,6 +245,7 @@ def test_the_orientation_says_a_wall_that_cannot_stand_up_is_unreachable() -> No
     text = ecf.render_section(ecf.gather(snapshot=snapshot, platform="win32", target=target,
                                          os_text="Windows-11"))
     assert "到不了" in text and "sudo apt install bubblewrap" in text
+    assert "Windows-11" not in text
     assert "interop" not in text, "墙没立起来时不该再念那几条「在发行版里怎么用」"
 
 

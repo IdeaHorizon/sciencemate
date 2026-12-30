@@ -49,7 +49,10 @@ export function workspaceTargetOf(raw: string): string | null {
   if (value.includes("#") || value.includes("?")) return null;
 
   // 目录引用（`paper/figures/`）：尾部斜杠不是一段路径，去掉一个；再多的空段下面照拦。
-  const normalized = value.replace(/^\.\//, "").replace(/\/$/, "");
+  // 工具路径 project/ 指向消息所属的研究。去掉前缀后仍需检查完整路径。
+  const relative = value.replace(/^\.\//, "").replace(/^project\//, "");
+  if (relative.startsWith("/") || HAS_SCHEME.test(relative)) return null;
+  const normalized = relative.replace(/\/$/, "");
   if (!normalized || normalized === "." || normalized === "..") return null;
 
   const parts = normalized.split("/");

@@ -794,6 +794,7 @@ def _parse_gmsh_msh2_quality(
                       "Signed corner volumes do not establish high-order Jacobian validity.",
             "edge_min": min(tet_edges), "edge_mean": sum(tet_edges) / len(tet_edges),
             "edge_max": max(tet_edges), "min_signed_corner_volume": min(tet_volumes),
+            "signed_volume_sum": math.fsum(tet_volumes),
             "cell_max_edge_min": min(tet_max_edges),
             "cell_max_edge_mean": sum(tet_max_edges) / len(tet_max_edges),
             "cell_max_edge_max": max(tet_max_edges),
@@ -1370,6 +1371,19 @@ async def _review_gmsh_mesh(
         checks["has_3d_elements"] = n_3d >= int(thresholds["min_3d_elements"])
         if not checks["has_3d_elements"]:
             add_issue("missing_3d_elements", "critical", f"Only {n_3d} 3D elements detected.")
+    if requested.get("element_family") == "tetrahedron":
+        stats = quality.get("tetrahedral_measurements") or {}
+        tet_checks = {"tetrahedral_volume": (
+            n_3d > 0 and n_3d == quality.get("n_tets")
+            and stats.get("nonpositive_corner_volumes") == 0
+            and (stats.get("min_signed_corner_volume") or 0) > 0
+        )}
+        for key in ("duplicate_nodes", "duplicate_elements", "isolated_nodes"):
+            tet_checks["no_" + key] = quality.get(key) == 0
+        checks.update(tet_checks)
+        if not all(tet_checks.values()):
+            add_issue("invalid_tetrahedral_mesh", "critical",
+                      "Check tetrahedral cell types, signed volumes, duplicate nodes/elements and isolated nodes.")
 
     # Mesh-convergence levels must remain members of one mesh family. Only
     # density controls may vary; geometry source, domain semantics and the
@@ -2151,8 +2165,8 @@ async def _generate_gmsh_mesh_with_review(
         attempts.append(attempt_record)
         last_result = result
         if review["status"] == "pass":
+            script_content = None
             if require_executable_script and result.get("geo_file") and result.get("mesh_file"):
-                case_root = Path(str(result["case_dir"]))
                 geo_name = Path(str(result["geo_file"])).name
                 mesh_name = Path(str(result["mesh_file"])).name
                 dimension = (
@@ -2160,22 +2174,25 @@ async def _generate_gmsh_mesh_with_review(
                     if int((result.get("quality") or {}).get("n_3d_elements") or 0)
                     else "-2"
                 )
-                script = case_root / "reproduce_mesh.sh"
                 conversion = ""
                 if result.get("polyMesh_dir"):
                     conversion = (
                         '\nopenfoam gmshToFoam "$mesh_file"'
                         '\nopenfoam checkMesh -case "$case_dir" -allTopology -allGeometry'
                     )
-                script.write_text(
+                script_content = (
                     "#!/bin/sh\nset -eu\n"
                     'script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
                     'case_dir=$(CDPATH= cd -- "$script_dir/../.." && pwd)\n'
                     f'geo_file="$script_dir/{geo_name}"\nmesh_file="$script_dir/{mesh_name}"\n'
                     f'"${{GMSH_BIN:-gmsh}}" {dimension} "$geo_file" -format msh2 -o "$mesh_file"'
-                    f"{conversion}\n",
-                    encoding="utf-8",
+                    f"{conversion}\n"
                 )
+            elif require_executable_script and result.get("mesh_file"):
+                script_content = render_cad_mesh_reproduction(result, bundled=True)
+            if script_content:
+                script = Path(result["case_dir"]) / "reproduce_mesh.sh"
+                script.write_text(script_content, encoding="utf-8")
                 script.chmod(0o755)
                 result["generator_script"] = str(script.resolve())
                 result["written_files"] = list(dict.fromkeys([
@@ -2748,6 +2765,8 @@ async def _cad_entity_bounds(
                 + (f'Geometry.OCCTargetUnit={json.dumps(length_unit.upper())};\n' if length_unit else "")
                 + f'Merge {json.dumps(str(source.resolve()), ensure_ascii=False)};\n'
                 + 'v()=Volume{:}; s()=Surface{:};\n'
+                + 'If (#v()>0)\n val=0;\n For i In {0:#v()-1}\n  val+=Mass Volume{v(i)};\n EndFor\n'
+                  ' Printf("DATA_VOLUME %.17g",val);\nEndIf\n'
                 + '\n'.join(
                     f'Geometry.OCCBoundsUseStl={mode};\n'
                     'If (#v()>0)\n b()=BoundingBox Volume{v()};\n'
@@ -2767,6 +2786,9 @@ async def _cad_entity_bounds(
                         or any(a > b for a, b in zip(values[:3], values[3:]))):
                     raise ValueError("Gmsh did not return finite CAD entity bounds: " + result.stderr[-500:])
                 bounds[name] = {"min": values[:3], "max": values[3:]}
+            volume = re.search(r"^DATA_VOLUME (\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)$", result.stdout, re.MULTILINE)
+            if volume and math.isfinite(value := float(volume[1])):
+                bounds["volume"] = value
             return {"status": "success", "length_unit": length_unit or "native",
                     "method": "Gmsh/OpenCASCADE imported volumes, or surfaces when no volume exists. "
                               "Conservative bounds include CAD tolerances; tessellated bounds approximate "
@@ -2899,6 +2921,10 @@ async def generate_geometry_file_gmsh_mesh(
         gmsh_cmd = [str(gmsh_path), dim_flag, str(copied_geometry), "-format", "msh2", "-o", str(msh_path)]
         if length_unit:
             gmsh_cmd.extend(["-setstring", "Geometry.OCCTargetUnit", str(length_unit).upper()])
+        if dim_flag == "-3" and domain_params.get("element_family") == "tetrahedron" and suffix in {".step", ".stp"}:
+            info = await run_data_command(state, [str(gmsh_path), "-info"], timeout=min(timeout, 10))
+            if re.search(r"\bHxt\b", info.stdout + info.stderr, re.I):
+                gmsh_cmd.extend(["-setnumber", "Mesh.Algorithm3D", "10"])
         if characteristic_length is not None:
             gmsh_cmd.extend(["-clmax", str(float(characteristic_length))])
         if minimum_length is not None:
@@ -3004,10 +3030,14 @@ async def generate_geometry_file_gmsh_mesh(
         solver_path = out_dir / f"{copied_geometry.stem}.{solver_suffix}"
         if solver_path.resolve() in {src.resolve(), copied_geometry.resolve()}:
             solver_path = out_dir / f"{copied_geometry.stem}_export.{solver_suffix}"
-        export_cmd = [
-                str(gmsh_path), str(msh_path), "-format", solver_format,
-                "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-save", "-o", str(solver_path),
-            ]
+        export_cmd = [str(gmsh_path), str(msh_path), "-format", solver_format]
+        if solver_format == "msh4":
+            # Gmsh 5 defaults to 4.2. Use 4.1 for an unspecified MSH4 minor
+            # version so meshio can also read the export and its bundled replay.
+            export_cmd.extend(["-setnumber", "Mesh.MshFileVersion", "4.1"])
+        export_cmd.extend([
+            "-setnumber", "Mesh.SaveGroupsOfNodes", "1", "-save", "-o", str(solver_path),
+        ])
         export_proc = await run_data_command(state,
             export_cmd,
             cwd=str(out_dir),
@@ -3172,7 +3202,7 @@ async def generate_geometry_file_gmsh_mesh(
     }
 
 
-def render_cad_mesh_reproduction(execution: dict[str, Any]) -> str | None:
+def render_cad_mesh_reproduction(execution: dict[str, Any], *, bundled: bool = False) -> str | None:
     """Replay a completed CAD import/export, preserving its actual options."""
     command = execution.get("gmsh_cmd") or []
     source = str(execution.get("geometry_file") or "")
@@ -3188,13 +3218,27 @@ def render_cad_mesh_reproduction(execution: dict[str, Any]) -> str | None:
                     destination: '"$output"'}
     def replay(args):
         return '"$gmsh" ' + " ".join(replacements.get(arg, shlex.quote(arg)) for arg in args[1:])
+    defaults = ["default_geometry=" + shlex.quote(source)]
+    if bundled:
+        name = Path(copied).name
+        defaults = [
+            'script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
+            'default_geometry="$script_dir"/' + shlex.quote(name),
+        ]
+        digest = ((execution.get("quality") or {}).get("source_geometry") or {}).get("sha256")
+        if digest:  # Flat delivery directories prefix each file with its digest.
+            defaults.append('test -f "$default_geometry" || default_geometry="$script_dir"/'
+                            + shlex.quote(digest[:16] + "_" + name))
+        if Path(command[0]).is_absolute():
+            defaults.append('export PATH="$PATH":' + shlex.quote(str(Path(command[0]).parent)))
     return "\n".join([
         "#!/bin/sh", "set -eu",
         "# Generated from the successful native Gmsh command, including CAD units.",
-        "# Usage: sh generate_mesh.sh [source.step] [output.msh]",
-        "default_geometry=" + shlex.quote(source),
+        "# Usage: sh " + ("reproduce_mesh.sh" if bundled else "generate_mesh.sh") + " [source.step] [output.msh]",
+        *defaults,
         'geometry=${1:-${GEOMETRY_FILE:-$default_geometry}}',
         'output=${2:-${OUTPUT_MESH:-mesh.msh}}', 'gmsh=${GMSH:-gmsh}',
+        *(['if [ -e "$output" ]; then echo "Choose a new output path: $output" >&2; exit 1; fi'] if bundled else []),
         'test -f "$geometry"', 'work=$(mktemp -d)', 'trap \'rm -rf "$work"\' EXIT HUP INT TERM',
         replay(command), *([replay(export)] if export else []), 'test -s "$output"', "",
     ])
@@ -6853,6 +6897,7 @@ async def _generate_computational_mesh(
                 "length_unit",
                 "element_order",
                 "element_type",
+                "element_family",
                 "mesh_size_factor",
                 "pitch",
                 "pitch_chord_ratio",

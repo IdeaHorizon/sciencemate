@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import json
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
@@ -94,16 +95,28 @@ _AWS_ACCESS_KEY = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 #: GitHub 的个人 / OAuth / 应用 token 与细粒度 PAT（``ghp_…``、``github_pat_…``）。
 _GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b")
 _WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+_BEARER_PREFIX = re.compile("[Bb][Ee][Aa][Rr][Ee][Rr]")
+
+
+def _may_have_bearer(text: str) -> bool:
+    if "B" not in text and "b" not in text:
+        return False
+    if text.isascii():
+        return "bearer" in text.lower()
+    return _BEARER_PREFIX.search(text) is not None
 
 
 #: 「长得像密钥的值」按这个次序替换。界面入库（``RedactionPolicy``）与诊断包
 #: （``session_diagnostics``）共用这一张表 —— 两边各写一份，新加的形状就只有一边认得。
-_SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (_AWS_ACCESS_KEY, REDACTED),
-    (_GITHUB_TOKEN, REDACTED),
-    (_CONNECTION, REDACTED_CONNECTION),
-    (_BEARER, REDACTED),
-    (_API_TOKEN, REDACTED),
+# Each guard is a necessary condition, never a replacement for its rule.
+# Search literal substrings in C before running word-boundary regexes over
+# megabytes of ordinary text. Re-check after each substitution.
+_SECRET_VALUE_PATTERNS = (
+    (_AWS_ACCESS_KEY, REDACTED, lambda s: "AKIA" in s),
+    (_GITHUB_TOKEN, REDACTED, lambda s: "g" in s and ("gh" in s or "github_pat_" in s)),
+    (_CONNECTION, REDACTED_CONNECTION, lambda s: "/" in s and "://" in s),
+    (_BEARER, REDACTED, _may_have_bearer),
+    (_API_TOKEN, REDACTED, lambda s: "k" in s and ("sk_" in s or "pk_" in s or "sk-" in s)),
 )
 # Input and recursive decoded-string budgets are fail-closed, not evidence
 # truncation. Diagnostics also runs this work in an independently killable process.
@@ -111,14 +124,7 @@ MAX_TEXT_REDACTION_CHARS = 64 * 1024 * 1024
 MAX_DECODED_STRING_DEPTH = 12
 
 
-def _json_fragment(text: str) -> bool:
-    fragment = text.lstrip()
-    if fragment.startswith("{"):
-        return fragment[1:].lstrip().startswith(('"', "}"))
-    if fragment.startswith("["):
-        first = fragment[1:].lstrip()
-        return bool(first) and (first[0] in '"{[]-0123456789' or first.startswith(("true", "false", "null")))
-    return False
+_JSON_FRAGMENT = re.compile(r'\s*(?:\{\s*["}]|\[\s*(?:["{\[\]0-9-]|true|false|null))')
 
 
 def is_sensitive_key(key: object) -> bool:
@@ -127,7 +133,8 @@ def is_sensitive_key(key: object) -> bool:
 
 
 def _scrub_private_keys(text: str) -> tuple[str, int]:
-    chunks, cursor, count = [], 0, 0
+    chunks: list[str] = []
+    cursor, count = 0, 0
     for header in _PRIVATE_KEY_START.finditer(text):
         if header.start() < cursor:
             continue
@@ -142,32 +149,46 @@ def _scrub_private_keys(text: str) -> tuple[str, int]:
 
 
 def scrub_secret_values(text: str) -> tuple[str, int]:
-    text, count = _scrub_private_keys(text)
-    for pattern, replacement in _SECRET_VALUE_PATTERNS:
+    count = 0
+    if "-----BEGIN " in text:
+        text, count = _scrub_private_keys(text)
+    for pattern, replacement, possible in _SECRET_VALUE_PATTERNS:
+        if not possible(text):
+            continue
         text, hits = pattern.subn(replacement, text)
         count += hits
     return text, count
 
 
-def _string_end(text: str, start: int) -> int | None:
-    """Consume a quoted token once; escaped quotes never start suffix rescans."""
-    position = start + 1
+def _scan_damaged(text: str, start: int) -> tuple[str | None, int | None]:
+    """After a syntax error, isolate tokens before decoding further quotations.
+
+    JSONDecodeError counts newlines from the beginning of its input. Bound
+    that work to one token and never restart at an escaped quote.
+    """
+    position = start
     while position < len(text):
         char = text[position]
         if char == '"':
-            return position + 1
+            try:
+                return json.loads(text[start - 1:position + 1]), position + 1
+            except (ValueError, RecursionError):
+                return None, position + 1
         position += 2 if char == "\\" else 1
-    return None
+    return None, None
 
 
 @cache
-def _literal_redactor():
+def _literal_redactor() -> Callable[[str, tuple[str, ...]], tuple[str, int]]:
     # Resolve the shared implementation once in this process. Re-locating the
     # harness on disk for every JSON key/value exhausted the worker deadline.
     # Never cache credentials, source text, or redacted results.
     from app.services.harness_imports import harness_module
 
-    return harness_module("shared.lib.secret_values").redact_values_counted
+    redact: Callable[[str, tuple[str, ...]], tuple[str, int]] = (
+        harness_module("shared.lib.secret_values").redact_values_counted
+    )
+    return redact
 
 
 def _finish_scrub(text: str, count: int, known_secrets: tuple[str, ...]) -> tuple[str, int]:
@@ -180,83 +201,120 @@ def _finish_scrub(text: str, count: int, known_secrets: tuple[str, ...]) -> tupl
     return safe, count + hits
 
 
-def _scrub_text(text: str, known_secrets: tuple[str, ...], depth: int, *, strict_fragment: bool | None = None) -> tuple[str, int]:
+def _plain_check(
+    text: str, known_secrets: tuple[str, ...],
+) -> Callable[[str], object] | None:
+    """Only rescan plain tokens for rules which could apply to this document."""
+    # A quoted plain token has the same word boundaries as a standalone
+    # string. PEM headers can also match at end-of-string, so use the marker.
+    checks: list[Callable[[str], object]] = []
+    literals = tuple(value for value in known_secrets if value in text)
+    if len(literals) == 1:
+        checks.append(lambda s: literals[0] in s)
+    elif literals:
+        checks.append(lambda s: any(value in s for value in literals))
+    if "-----BEGIN " in text:
+        checks.append(lambda s: "-----BEGIN " in s)
+    for pattern, _, possible in _SECRET_VALUE_PATTERNS:
+        if possible(text) and pattern.search(text):
+            checks.append(pattern.search)
+    if not checks:
+        return None
+    if len(checks) == 1:
+        return checks[0]
+    return lambda s: any(check(s) for check in checks)
+
+
+def _scrub_text(
+    text: str, known_secrets: tuple[str, ...], depth: int,
+    progress: Callable[[float], None] | None = None,
+) -> tuple[str, int]:
     if depth > MAX_DECODED_STRING_DEPTH or len(text) > MAX_TEXT_REDACTION_CHARS:
         return REDACTED, 1
-    if strict_fragment is None:
-        # A quote in a PDF/PNG or an unfinished ordinary log quotation is not
-        # evidence of a secret. Malformed declared JSON remains fail-closed;
-        # an identified sensitive field below always masks its whole value.
-        strict_fragment = _json_fragment(text)
-    count = 0
     if '"' not in text:
-        return _finish_scrub(text, count, known_secrets)
-    chunks, cursor, position = [], 0, 0
+        return _finish_scrub(text, 0, known_secrets)
+
+    check_plain = _plain_check(text, known_secrets)
+    # Only malformed JSON fragments fail closed on an unpaired quote.
+    # Ordinary log quotations and binary files keep their original bytes.
+    strict = _JSON_FRAGMENT.match(text) is not None
+    ordinary_keys: set[str] = set()
+    chunks: list[str] = []
+    cursor, position, count = 0, 0, 0
     decoder = json.JSONDecoder()
-    while position < len(text):
-        if text[position] != '"':
-            position += 1
-            continue
-        stop = _string_end(text, position)
-        if stop is None:
-            if not strict_fragment:
-                chunks.append(text[cursor:])
-                return _finish_scrub("".join(chunks), count, known_secrets)
-            chunks.extend((text[cursor:position], REDACTED))
-            return _finish_scrub("".join(chunks), count + 1, known_secrets)
-        token = text[position:stop]
+    # Prefer the same C scanner as json.loads, with a bounded portable fallback.
+    scan: Callable[[str, int], tuple[str | None, int | None]] = getattr(
+        json.decoder, "scanstring", _scan_damaged,
+    )
+    next_report = 256 * 1024 if progress else len(text)
+    while (position := text.find('"', position)) >= 0:
+        if position >= next_report and progress is not None:
+            progress(position / len(text))
+            next_report = position + 256 * 1024
         try:
-            decoded = json.loads(token)
+            decoded, stop = scan(text, position + 1)
         except (ValueError, RecursionError):
-            if not strict_fragment:
-                position = stop
-                continue
-            chunks.extend((text[cursor:position], json.dumps(REDACTED)))
-            cursor, position, count = stop, stop, count + 1
+            scan = _scan_damaged
+            decoded, stop = scan(text, position + 1)
+        if stop is None:
+            if strict:
+                chunks.extend((text[cursor:position], REDACTED))
+                cursor, count = len(text), count + 1
+            break
+        if decoded is None:
+            if strict:
+                chunks.extend((text[cursor:position], json.dumps(REDACTED)))
+                cursor, count = stop, count + 1
+            position = stop
             continue
         after = stop
         while after < len(text) and text[after].isspace():
             after += 1
-        if after < len(text) and text[after] == ":":
-            sensitive_value = is_sensitive_key(decoded)
-            safe_key, hits = _scrub_text(decoded, known_secrets, depth + 1,
-                                         strict_fragment=_json_fragment(decoded))
-            if hits:
-                chunks.extend((text[cursor:position], json.dumps(safe_key, ensure_ascii=False)))
-                cursor, count = stop, count + hits
-            if sensitive_value:
-                value_start = after + 1
-                while value_start < len(text) and text[value_start].isspace():
-                    value_start += 1
-                try:
-                    _, value_end = decoder.raw_decode(text, value_start)
-                except (ValueError, RecursionError):
-                    value_end = len(text)  # No raw fallback for a partial sensitive value.
-                chunks.extend((text[cursor:value_start], json.dumps(REDACTED)))
-                cursor, position, count = value_end, value_end, count + 1
-                continue
-        else:
-            # Values and array members may themselves contain escaped JSON or
-            # ordinary diagnostic text. Decode only in this bounded recursion;
-            # original spelling is retained when nothing needed redaction.
-            safe, hits = _scrub_text(decoded, known_secrets, depth + 1,
-                                     strict_fragment=_json_fragment(decoded))
+        sensitive = False
+        if after < len(text) and text[after] == ":" and decoded not in ordinary_keys:
+            # Check the original field name even if it is itself a credential.
+            sensitive = is_sensitive_key(decoded)
+            if not sensitive and len(decoded) <= 64 and len(ordinary_keys) < 256:
+                ordinary_keys.add(decoded)
+        # Every JSON escape shortens the decoded token. Never apply the
+        # plain-text shortcut to escaped content or bypass the nesting limit.
+        if (
+            len(decoded) != stop - position - 2
+            or depth == MAX_DECODED_STRING_DEPTH
+            or (check_plain and check_plain(decoded))
+        ):
+            safe, hits = _scrub_text(decoded, known_secrets, depth + 1)
             if hits:
                 chunks.extend((text[cursor:position], json.dumps(safe, ensure_ascii=False)))
                 cursor, count = stop, count + hits
+        if sensitive:
+            value_start = after + 1
+            while value_start < len(text) and text[value_start].isspace():
+                value_start += 1
+            try:
+                _, stop = decoder.raw_decode(text, value_start)
+            except (ValueError, RecursionError):
+                stop = len(text)  # No raw fallback for a partial sensitive value.
+            chunks.extend((text[cursor:value_start], json.dumps(REDACTED)))
+            cursor, count = stop, count + 1
         position = stop
+    if not count:
+        return _finish_scrub(text, 0, known_secrets) if check_plain else (text, 0)
     chunks.append(text[cursor:])
     return _finish_scrub("".join(chunks), count, known_secrets)
 
 
-def scrub_secrets_in_text(text: str, *, known_secrets=()) -> tuple[str, int]:
+def scrub_secrets_in_text(
+    text: str, *, known_secrets: Iterable[str] = (),
+    progress: Callable[[float], None] | None = None,
+) -> tuple[str, int]:
     """Bounded lexical redaction for text/JSON/arrays/escaped JSON, without backtracking.
 
     Any processing error fails closed. It never restores unredacted original
     text because a diagnostic fragment is malformed or exceeds a budget.
     """
     try:
-        return _scrub_text(text, tuple(secret for secret in known_secrets if secret), 0)
+        return _scrub_text(text, tuple(secret for secret in known_secrets if secret), 0, progress)
     except Exception:
         return REDACTED, 1
 

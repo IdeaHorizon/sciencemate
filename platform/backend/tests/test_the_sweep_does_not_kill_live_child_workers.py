@@ -162,3 +162,53 @@ def test_only_startup_asks_for_the_kill() -> None:
     assert askers == ["main.py"], (
         f"这些地方也在要求杀进程，而只有启动时那个推理才成立：{askers}"
     )
+
+
+@pytest.mark.asyncio
+async def test_startup_owns_one_worker_per_session_and_never_refreshes_history(db_session, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from app.services import harness_sessions as hs
+
+    await _seed(db_session, parent_id="old", child_id="old-child")
+    current = Run(id="current", tenant_id=settings.runtime_tenant_id, workspace_id="w",
+                  project_id="p-sweep", session_id="s-sweep", status="running", summary={},
+                  created_at=datetime.now(UTC) - timedelta(minutes=15))
+    db_session.add(current)
+    await db_session.flush()
+    history = [await db_session.get(Run, key) for key in ("old", "old-child")]
+    before = [(r.updated_at, r.summary) for r in history]
+    adopt = AsyncMock(return_value=False)
+    monkeypatch.setattr(hs.harness_session_manager, "adopt_live_worker", adopt)
+    monkeypatch.setattr(hs.harness_session_manager, "live_binding", lambda *_: None)
+    reaps = []
+    monkeypatch.setattr(hs, "reap_orphaned_session_worker", lambda *args: reaps.append(args))
+    assert await hs.mark_orphaned_harness_runs(db_session, reap_workers=True) == 1
+    assert [(r.updated_at, r.summary) for r in history] == before
+    assert adopt.await_count == len(reaps) == 1
+    witness = current.summary["runtimeWitness"]
+    assert await hs.mark_orphaned_harness_runs(db_session, reap_workers=True) == 0
+    assert current.summary["runtimeWitness"] == witness
+    assert len(reaps) == 1
+
+
+@pytest.mark.asyncio
+async def test_completed_newer_turn_hides_old_running_root(db_session, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from app.services import harness_sessions as hs
+
+    await _seed(db_session, parent_id="old", child_id="old-child")
+    db_session.add(Run(
+        id="done", tenant_id=settings.runtime_tenant_id, workspace_id="w",
+        project_id="p-sweep", session_id="s-sweep", status=RunStatus.COMPLETED.value, summary={},
+    ))
+    await db_session.flush()
+    adopt, reap = AsyncMock(return_value=False), Mock(return_value=None)
+    monkeypatch.setattr(hs.harness_session_manager, "adopt_live_worker", adopt)
+    monkeypatch.setattr(hs, "reap_orphaned_session_worker", reap)
+    assert await hs.mark_orphaned_harness_runs(db_session, reap_workers=True) == 0
+    adopt.assert_not_awaited()
+    reap.assert_not_called()
+    assert (await db_session.get(Run, "old")).summary == {}

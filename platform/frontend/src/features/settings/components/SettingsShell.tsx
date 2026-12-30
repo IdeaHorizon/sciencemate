@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useHasCapability } from "@/features/capabilities";
 import { cn } from "@/shared/ui";
+import { SettingsNavPanel } from "./SettingsNavPanel";
 import { useT, type Phrase } from "@/shared/i18n";
 
 type SettingsNavigationItem = {
@@ -74,7 +75,7 @@ function SettingsNavigationLink({ item, pathname }: { item: SettingsNavigationIt
     ? pathname === item.href || Boolean(item.alsoMatch?.some((prefix) => pathname.startsWith(prefix)))
     : pathname.startsWith(item.href);
   return (
-    <Link className={cn("settings-nav-link", active && "is-active")} href={item.href}>
+    <Link className={cn("settings-nav-link", active && "is-active")} href={item.href} aria-current={active ? "page" : undefined}>
       <item.Icon size={15} aria-hidden="true" />
       <span><strong>{t(item.label)}</strong></span>
     </Link>
@@ -99,19 +100,21 @@ export function SettingsShell({ children }: { children: React.ReactNode }) {
       <aside className="settings-center-sidebar">
         <Link className="settings-back-link" href="/projects"><ArrowLeft size={14} />{t({ zh: "回到工作区", en: "Back to app" })}</Link>
         <div className="settings-center-title"><strong>{t({ zh: "设置", en: "Settings" })}</strong></div>
-        <label className="settings-search">
-          <Search size={14} aria-hidden="true" />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t({ zh: "搜索设置", en: "Search settings" })} aria-label={t({ zh: "搜索设置", en: "Search settings" })} />
-        </label>
-        <nav aria-label={t({ zh: "设置导航", en: "Settings navigation" })}>
-          {research.length > 0 && <span className="settings-nav-heading">{t({ zh: "研究配置", en: "Research" })}</span>}
-          {research.map((item) => <SettingsNavigationLink key={item.href} item={item} pathname={pathname} />)}
-          {preferences.length > 0 && <span className="settings-nav-heading settings-section-nav-heading">{t({ zh: "应用与偏好", en: "Preferences" })}</span>}
-          {preferences.map((item) => <SettingsNavigationLink key={item.href} item={item} pathname={pathname} />)}
-          {system.length > 0 && <span className="settings-nav-heading settings-section-nav-heading">{t({ zh: "系统", en: "System" })}</span>}
-          {system.map((item) => <SettingsNavigationLink key={item.href} item={item} pathname={pathname} />)}
-          {research.length === 0 && preferences.length === 0 && system.length === 0 && <p className="settings-search-empty">{t({ zh: "没有匹配的设置项。", en: "No matching settings." })}</p>}
-        </nav>
+        <SettingsNavPanel>
+          <label className="settings-search">
+            <Search size={14} aria-hidden="true" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t({ zh: "搜索设置", en: "Search settings" })} aria-label={t({ zh: "搜索设置", en: "Search settings" })} />
+          </label>
+          <nav aria-label={t({ zh: "设置导航", en: "Settings navigation" })}>
+            {research.length > 0 && <span className="settings-nav-heading">{t({ zh: "研究配置", en: "Research" })}</span>}
+            {research.map((item) => <SettingsNavigationLink key={item.href} item={item} pathname={pathname} />)}
+            {preferences.length > 0 && <span className="settings-nav-heading settings-section-nav-heading">{t({ zh: "应用与偏好", en: "Preferences" })}</span>}
+            {preferences.map((item) => <SettingsNavigationLink key={item.href} item={item} pathname={pathname} />)}
+            {system.length > 0 && <span className="settings-nav-heading settings-section-nav-heading">{t({ zh: "系统", en: "System" })}</span>}
+            {system.map((item) => <SettingsNavigationLink key={item.href} item={item} pathname={pathname} />)}
+            {research.length === 0 && preferences.length === 0 && system.length === 0 && <p className="settings-search-empty">{t({ zh: "没有匹配的设置项。", en: "No matching settings." })}</p>}
+          </nav>
+        </SettingsNavPanel>
       </aside>
       <section className="settings-center-main">{children}</section>
     </main>

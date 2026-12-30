@@ -5,18 +5,19 @@
 09:23 切成「连续」，worker 当场收到 `["*"]`。此后 09:38、09:47、16:04、16:07 每一张
 post-node 决策卡照样停下问人。`auto_resume_pauses`（连续档就地消化非高危 pause）
 散在三处才有意义的地方（等后台子节点、turn 逃逸、answer 逃逸），只接通了第一处。
-散着判就一定漏：正解是每一种操作都从同一个出口（`_operation_end`）出去，在那里判一次。
+所有操作在发布结果前通过同一个入口处理审批。
 """
 from __future__ import annotations
 
 import ast
 import pathlib
-from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-import platform_runtime
-from core import session_driver
+from core import pause, session_driver
+from core.bootstrap import bootstrap
+from tests.test_execution_lifecycle import Answers, call, session
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -29,80 +30,51 @@ def _calls_in(fn: ast.AST) -> set[str]:
     }
 
 
-def _method(cls_name: str, name: str) -> ast.AsyncFunctionDef:
+def test_operations_share_one_inbox_lifetime_and_one_approval_policy() -> None:
     tree = ast.parse((_ROOT / "platform_runtime.py").read_text(encoding="utf-8"))
-    cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == cls_name)
-    return next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+    session_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PlatformSession")
+    calls = {fn.name: _calls_in(fn) for fn in session_cls.body
+             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert {name for name, body in calls.items() if "_operation_start" in body} == {"_run_operation"}
+    assert {"_inbox_consumer", "_finish_work"} <= calls["_run_operation"]
+    assert {name for name, body in calls.items() if "_auto_resume_pauses" in body} == {"_finish_work"}
 
-
-def test_the_single_operation_exit_consults_the_tier() -> None:
-    assert "_auto_resume_pauses" in _calls_in(_method("PlatformSession", "_operation_end"))
-
-
-def test_no_operation_consults_the_tier_on_its_own() -> None:
-    """turn / answer / run_unattended / rejoin 都不许各自再判一遍 —— 判一次的地方只有出口。"""
-    for name in ("turn", "answer", "run_unattended", "rejoin"):
-        try:
-            method = _method("PlatformSession", name)
-        except StopIteration:
-            continue
-        assert "_auto_resume_pauses" not in _calls_in(method), f"{name}() 自己又判了一遍"
     tree = ast.parse((_ROOT / "core" / "session_driver.py").read_text(encoding="utf-8"))
     run_turn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_turn")
     assert "auto_resume_pauses" not in _calls_in(run_turn), "脊柱里又长出了一处散着的判断"
 
 
-def _session(monkeypatch, resumed):
-    import chat
-
-    session = platform_runtime.PlatformSession.__new__(platform_runtime.PlatformSession)
-    session.state = SimpleNamespace(
-        append_transcript=lambda *a, **k: None, run_id="r", root=None, hook_state={},
-        execution=__import__("core.cancellation", fromlist=["Execution"]).Execution()
-    )
-    session.messages = []
-    session._tailer = None
-    session._activity = None
-    session._suppress_terminal_result = False
-    session._operation_active = True
-    session.request_id = "req-1"
-    emitted: list[tuple] = []
-    session.emit = lambda *a, **k: emitted.append((a, k))
-    seen: dict = {}
-
-    async def fake_auto():
-        seen["asked"] = True
-        return resumed
-
-    session._auto_resume_pauses = fake_auto
-    session._result = lambda **kw: {
-        "status": kw["status"], "final_text": kw["final_text"],
-        "pause_event": {"question": "q"}, "pause_id": "p", "pause_pending_path": None,
-    }
-    monkeypatch.setattr(chat, "_save_conversation", lambda *a, **k: None)
-    monkeypatch.setattr(session_driver, "checkpoint_session", lambda *a, **k: None)
-    monkeypatch.setattr("core.project_workspace.request_completion_checkpoint", lambda *a, **k: None)
-    return session, seen, emitted
-
-
 @pytest.mark.asyncio
-async def test_a_paused_result_is_consumed_before_it_leaves_the_worker(monkeypatch) -> None:
-    session, seen, _emitted = _session(monkeypatch, resumed=("completed", "auto-answered"))
-    result = await session._operation_end(
-        operation="answer", status="paused", final_text="", before_artifacts={}, tokens_used_before=0
-    )
-    assert seen.get("asked") is True
-    assert (result["status"], result["final_text"]) == ("completed", "auto-answered")
-
-
-@pytest.mark.asyncio
-async def test_outside_continuous_the_pause_still_leaves_for_the_human(monkeypatch) -> None:
-    session, seen, _emitted = _session(monkeypatch, resumed=None)
-    result = await session._operation_end(
-        operation="turn", status="paused", final_text="", before_artifacts={}, tokens_used_before=0
-    )
-    assert seen.get("asked") is True
-    assert result["status"] == "paused"
+@pytest.mark.parametrize("resume", [False, True])
+async def test_each_pause_consults_the_current_policy_once_before_publication(tmp_path, resume):
+    bootstrap()
+    ask = call("request_human_input", {
+        "question": "Which data?", "options": ["Local", "Public"], "recommended_option_index": 0,
+    })
+    worker = session(tmp_path, Answers(ask), ["request_human_input"])
+    policy = AsyncMock(return_value=None)
+    worker._auto_resume_pauses = policy
+    published = []
+    worker._event_sink = lambda kind, **kw: published.append(kind)
+    first = await worker.turn("turn", "Study the data")
+    policy.assert_awaited_once_with()
+    assert first["status"] == "paused" and published.count("pause_required") == 1
+    policy.reset_mock()
+    published.clear()
+    if resume:
+        async def accept():
+            pause.clear_pause(pause.get_deepest_paused().run_id)
+            return "completed", "auto-answered"
+        policy.side_effect = accept
+    result = await worker.answer("review", first["pause_id"], "", review_pending=True)
+    policy.assert_awaited_once_with()
+    assert published.count("result") == 1
+    if resume:
+        assert (result["status"], result["final_text"]) == ("completed", "auto-answered")
+        assert "pause_required" not in published
+    else:
+        assert result["status"] == "paused" and result["pause_id"] == first["pause_id"]
+        assert published.count("pause_required") == 1
 
 
 def test_the_platform_no_longer_ships_a_dead_environment_switch() -> None:

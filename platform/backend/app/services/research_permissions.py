@@ -133,6 +133,21 @@ def check_permissions(choice, text, brief):
         *((False, ref) for ref in choice.references),
         *((True, ref) for ref in choice.materials),
     ]:
+        mentioned = ref.workspace_id == brief.get("resolved_mention")
+        if (
+            mentioned
+            and not transfer
+            and re.search(
+                _DENY
+                + r".{0,6}?"
+                + _READ
+                + r"\s*(?:它|该研究|那项|前者|后者|第|that|it|the (?:former|latter)|"
+                + r"(?:阅|取|询)?(?:了|任何文件)?(?:[，。,；;.！!\n]|$))",
+                text,
+                re.I,
+            )
+        ):
+            raise ScopeError("SOURCE_FORBIDDEN")
         if _blocked(
             text,
             _IMPORT if transfer else _READ,
@@ -141,7 +156,12 @@ def check_permissions(choice, text, brief):
             all_codes,
         ):
             raise ScopeError("SOURCE_FORBIDDEN")
-        if named and labels.get(ref.workspace_id) and ref.workspace_id not in named:
+        if (
+            named
+            and labels.get(ref.workspace_id)
+            and ref.workspace_id not in named
+            and not mentioned
+        ):
             # A current-study comparison may also refer to the current study by pronoun.
             if ref.workspace_id != brief.get("current") or not re.search(
                 r"当前|这篇|本研究|这里|这个研究|current|this stud", text, re.I
@@ -157,7 +177,15 @@ def check_permissions(choice, text, brief):
                 re.search(_READ, text, re.I)
                 or Path(ref.name).name in text
                 or choice.action == "read"
-                and ref.workspace_id in named
+                and (
+                    ref.workspace_id in named
+                    or (
+                        mentioned
+                        and ref.name in brief.get("resolved_files", ())
+                        and re.search(r"多少|什么|哪|呢|[?？]|\bwhat\b", text, re.I)
+                        and not re.search(_DENY + r".{0,6}?" + _READ, text, re.I)
+                    )
+                )
             ):
                 raise ScopeError("REFERENCE_NOT_REQUESTED")
     if choice.action == "use":

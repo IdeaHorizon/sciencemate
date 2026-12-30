@@ -17,13 +17,15 @@ import sys
 import tempfile
 import zipfile
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.services.diagnostics_progress import Progress
 
 #: 日志目录在数据根下的名字。壳（`platform/desktop/*`）把后端输出接到这里。
 LOGS_DIRNAME = "logs"
@@ -69,10 +71,15 @@ class Redactor:
         self._rule = harness_module("shared.lib.secret_values")
         self._values = self._rule.secret_values(secrets)
 
-    def __call__(self, data: bytes) -> tuple[bytes, int]:
+    def __call__(
+        self, data: bytes, progress: Callable[[float], None] | None = None,
+    ) -> tuple[bytes, int]:
         from app.services.redaction import scrub_secrets_in_text
 
-        text, hits = scrub_secrets_in_text(data.decode("utf-8", errors="surrogateescape"), known_secrets=self._values)
+        text, hits = scrub_secrets_in_text(
+            data.decode("utf-8", errors="surrogateescape"),
+            known_secrets=self._values, progress=progress,
+        )
         if hits:
             data = text.encode("utf-8", errors="surrogateescape")
         return data, hits
@@ -206,6 +213,7 @@ def _add(
     original_bytes: int,
     modified: datetime,
     note: str | None = None,
+    progress: Progress | None = None,
 ) -> bool:
     """放进包里并记账。整包到了上限就不放、记进 skipped，返回 False。
 
@@ -224,7 +232,11 @@ def _add(
     if redact(name_bytes)[1]:
         ledger.skipped.append({"path": "[REDACTED]", "reason": "文件名含敏感信息"})
         return False
-    data, hits = redact(data)
+    if progress:
+        progress.redacting(0)
+    data, hits = redact(data, progress.redacting if progress else None)
+    if progress:
+        progress.compressing()
     info = zipfile.ZipInfo(arcname, date_time=_zip_time(modified))
     info.compress_type = zipfile.ZIP_DEFLATED
     archive.writestr(info, data)
@@ -278,11 +290,11 @@ def _run_files(runs_root: Path) -> tuple[list[Path], list[tuple[Path, OSError]]]
     ), unreadable
 
 
-_RUNTIME_METADATA = (
+_RUNTIME_METADATA = frozenset({
     "transcript_path", "state_dir", "runtime_root", "workspace_dir", "project_root",
     "runtime_identity", "durable_sink", "conversation_path", "pause_pending_path",
     "system_prompt", "reasoning_content", "base_url",
-)
+})
 
 
 def _trim_record(line: bytes, *, session_id: str, activity: bool = False) -> bytes:
@@ -310,10 +322,10 @@ def _trim_record(line: bytes, *, session_id: str, activity: bool = False) -> byt
             continue
         if item.get("session_id") and item["session_id"] != session_id:
             return omitted("different_session")
-        for key in _RUNTIME_METADATA:
-            if key in item:
+        if not _RUNTIME_METADATA.isdisjoint(item):
+            for key in _RUNTIME_METADATA.intersection(item):
                 del item[key]
-                changed = True
+            changed = True
         binding = item.get("model_binding")
         if isinstance(binding, dict) and "base_url" in binding:
             del binding["base_url"]
@@ -345,11 +357,43 @@ def _trim_record(line: bytes, *, session_id: str, activity: bool = False) -> byt
         return omitted("invalid_record")
 
 
+def _read_jsonl(
+    path: Path, size: int, session_id: str, remaining: int, progress: Progress | None = None,
+) -> tuple[bytes | None, int]:
+    """Read the original file window only, even if a running session appends data."""
+    limit = min(size, FILE_CAP_BYTES)
+    filtered = io.BytesIO()
+    with path.open("rb") as handle:
+        handle.seek(size - limit)
+        line = handle.readline(limit)
+        if size > limit and len(line) < limit and line.endswith(b"\n"):
+            # As in _read_tail, skip the first partial line when another follows.
+            limit -= len(line)
+            line = handle.readline(limit)
+        left = limit
+        next_report = limit - 512 * 1024
+        while line:
+            filtered.write(_trim_record(line, session_id=session_id))
+            # Even a very large tail may shrink enough to fit after removing
+            # injected context. Once the retained prefix is too big, stop I/O.
+            if filtered.tell() > remaining:
+                return None, limit
+            left -= len(line)
+            if left <= next_report and progress:
+                progress.reading(1 - left / limit)
+                next_report = left - 512 * 1024
+            line = handle.readline(left)
+    return filtered.getvalue(), limit - left
+
+
 def _collect_runs(
     archive: zipfile.ZipFile, ledger: _Ledger, redact: Redactor, runs_root: Path | None,
-    *, session_id: str,
+    *, session_id: str, progress: Progress | None, logs_dir: Path,
 ) -> None:
     if runs_root is None or runs_root.is_symlink() or not runs_root.is_dir():
+        if progress:
+            progress.plan([], FILE_CAP_BYTES, logs_dir / BACKEND_LOG_NAME,
+                          BACKEND_LOG_SCAN_BYTES)
         ledger.skipped.append({"path": "runs/", "reason": "这个会话在这台机器上没有运行记录目录"})
         return
     files, unreadable = _run_files(runs_root)
@@ -366,7 +410,12 @@ def _collect_runs(
         ledger.skipped.append(
             {"path": "runs/", "reason": "可收集的记录为空，没有任何 run 文件符合收集范围"}
         )
-    for path in files:
+    if progress:
+        progress.plan(files, FILE_CAP_BYTES, logs_dir / BACKEND_LOG_NAME,
+                      BACKEND_LOG_SCAN_BYTES)
+    for index, path in enumerate(files):
+        if progress:
+            progress.start_file(index)
         arcname = "runs/" + path.relative_to(runs_root).as_posix()
         try:
             info = os.lstat(path)
@@ -379,38 +428,36 @@ def _collect_runs(
             continue
         size = info.st_size
         note = None
+        remaining = TOTAL_CAP_BYTES - ledger.total_bytes
+        if size > FILE_CAP_BYTES and path.suffix not in _TAIL_READABLE_SUFFIXES:
+            ledger.skipped.append({"path": arcname, "reason": "超过单文件上限", "bytes": size})
+            continue
+        data = None
         try:
-            if size > FILE_CAP_BYTES:
-                if path.suffix not in _TAIL_READABLE_SUFFIXES:
-                    ledger.skipped.append(
-                        {"path": arcname, "reason": "超过单文件上限", "bytes": size}
-                    )
-                    continue
-                data = _read_tail(path, size, FILE_CAP_BYTES)
-                note = f"只留了最后 {len(data)} 字节"
-            else:
-                if ledger.total_bytes + size > TOTAL_CAP_BYTES:
-                    ledger.skipped.append(
-                        {"path": arcname, "reason": "整包到了上限", "bytes": size}
-                    )
-                    continue
-                with path.open("rb") as handle:
-                    data = handle.read(size)
+            if size <= remaining or (size > FILE_CAP_BYTES and remaining > 0):
+                if path.suffix == ".jsonl":
+                    data, retained = _read_jsonl(path, size, session_id, remaining, progress)
+                    if size > FILE_CAP_BYTES:
+                        note = f"只留了最后 {retained} 字节"
+                elif size > FILE_CAP_BYTES:
+                    data = _read_tail(path, size, FILE_CAP_BYTES)
+                    note = f"只留了最后 {len(data)} 字节"
+                else:
+                    with path.open("rb") as handle:
+                        data = handle.read(size)
         except OSError as exc:
             ledger.skipped.append({"path": arcname, "reason": _read_error(exc)})
             continue
-        if path.suffix == ".jsonl":
-            filtered = io.BytesIO()
-            for line in io.BytesIO(data):
-                filtered.write(_trim_record(line, session_id=session_id))
-            data = filtered.getvalue()
-        elif path.name == "activity.json":
+        if data is None:
+            ledger.skipped.append({"path": arcname, "reason": "整包到了上限", "bytes": size})
+            continue
+        if path.name == "activity.json":
             data = _trim_record(data, session_id=session_id, activity=True)
         _add(
             archive, ledger, redact, arcname, data,
             original_bytes=size,
             modified=datetime.fromtimestamp(info.st_mtime),
-            note=note,
+            note=note, progress=progress,
         )
 
 
@@ -421,6 +468,7 @@ def slice_backend_log(
     naming: tuple[str, ...] | None,
     cap_bytes: int = BACKEND_LOG_CAP_BYTES,
     scan_bytes: int = BACKEND_LOG_SCAN_BYTES,
+    progress: Progress | None = None,
 ) -> tuple[bytes, dict]:
     """从后端日志里截出 `since_local` 之后的记录。
 
@@ -441,13 +489,11 @@ def slice_backend_log(
 
     session_route = re.compile(rb"(?:/sessions/|\bsession_id=)([a-zA-Z0-9_-]+)")
     target = naming[0].encode() if naming else None
+    single_id = target if naming and len(naming) == 1 else None
 
-    def settle(record: list[bytes] | None, in_window: bool) -> None:
+    def settle(record: list[bytes] | None) -> None:
         nonlocal kept_bytes, dropped_for_cap, records_in_window
-        if not record or not in_window:
-            return
-        # A traceback mentioning our ID must not pull in another session.
-        if named is not None and not named.search(record[0]):
+        if not record:
             return
         text = b"".join(record)
         if target and any(match[1] != target for match in session_route.finditer(text)):
@@ -463,24 +509,38 @@ def slice_backend_log(
             dropped_for_cap += 1
 
     record: list[bytes] | None = None
-    in_window = False
     with path.open("rb") as handle:
         handle.seek(start)
         if start:
             handle.readline()  # 从中间开始读，第一行多半是半截
+        scanned = 0
+        next_report = 1024 * 1024
         for line in handle:
+            if progress:
+                scanned += len(line)
+                if scanned >= next_report:
+                    progress.scanning_logs(min(1, scanned / max(1, size - start)))
+                    next_report = scanned + 1024 * 1024
             match = _LOG_TIMESTAMP.match(line)
             if match:
-                settle(record, in_window)
-                record = [line]
+                settle(record)
+                record = None
+                # Most headers belong to other sessions. Discard those before
+                # parsing dates or retaining their traceback continuations.
+                if named is not None:
+                    if single_id is not None and single_id not in line:
+                        continue
+                    if not named.search(line):
+                        continue
                 try:
-                    moment = datetime.strptime(match.group(1).decode(), "%Y-%m-%d %H:%M:%S")
+                    moment = datetime.fromisoformat(match.group(1).decode())
                 except ValueError:
                     moment = since_local
-                in_window = moment >= since_local
+                if moment >= since_local:
+                    record = [line]
             elif record is not None:
                 record.append(line)
-    settle(record, in_window)
+    settle(record)
     facts = {
         "window_start_local": since_local.isoformat(sep=" ", timespec="seconds"),
         "records": records_in_window,
@@ -501,6 +561,7 @@ def _collect_logs(
     since_local: datetime,
     naming: tuple[str, ...],
     include_permissions: bool,
+    progress: Progress | None,
 ) -> dict:
     facts: dict = {}
     if logs_dir.is_symlink():
@@ -512,7 +573,13 @@ def _collect_logs(
         if not stat.S_ISREG(info.st_mode):
             raise OSError("Not a regular file")
         modified = datetime.fromtimestamp(info.st_mtime)
-        data, slice_facts = slice_backend_log(backend_log, since_local=since_local, naming=naming)
+        if progress:
+            progress.scanning_logs(0)
+        data, slice_facts = slice_backend_log(
+            backend_log, since_local=since_local, naming=naming, progress=progress,
+        )
+        if progress:
+            progress.scanning_logs(1)
     except FileNotFoundError:
         ledger.skipped.append({
             "path": f"logs/{BACKEND_LOG_NAME}",
@@ -650,7 +717,7 @@ def _readme(manifest: dict) -> str:
 
 
 def _environment_summary(environment: dict) -> dict:
-    """manifest 里的 environment 节：来源、能力位、每条警告的 code / 严重度 / 路径；原文在 logs/。"""
+    """环境来源、能力位和警告摘要。原文在 logs/。"""
     if "unavailable" in environment:
         return {"unavailable": environment["unavailable"], "file": f"logs/{ENVIRONMENT_FILENAME}"}
     warnings = environment.get("warnings") if isinstance(environment.get("warnings"), list) else []
@@ -658,7 +725,8 @@ def _environment_summary(environment: dict) -> dict:
         "source": environment.get("source"),
         "capabilities": environment.get("capabilities"),
         "warnings": [
-            {k: w.get(k) for k in ("code", "severity", "path")} for w in warnings if isinstance(w, dict)
+            {k: w.get(k) for k in ("code", "severity", "path")}
+            for w in warnings if isinstance(w, dict)
         ],
         "escalated": environment.get("escalated"),
         "file": f"logs/{ENVIRONMENT_FILENAME}",
@@ -683,6 +751,7 @@ def write_diagnostics_bundle(
     timeline: dict | None = None,
     request_id: str | None = None,
     summary_only: bool = False,
+    progress: Progress | None = None,
 ) -> DiagnosticsBundle:
     """Write a redacted temporary ZIP; HTTP runs this inside its owned process."""
     generated = now or datetime.now(UTC)
@@ -707,7 +776,10 @@ def write_diagnostics_bundle(
             if summary_only:
                 environment_facts = _summary_environment(environment)
             else:
-                _collect_runs(archive, ledger, redact, runs_root, session_id=session_id)
+                _collect_runs(
+                    archive, ledger, redact, runs_root, session_id=session_id,
+                    progress=progress, logs_dir=logs_dir,
+                )
                 if environment is None:
                     environment = {"unavailable": "这次打包没有拿到环境报告"}
                 environment = _detailed_environment(environment)
@@ -717,7 +789,7 @@ def write_diagnostics_bundle(
                     redact,
                     logs_dir,
                     since_local=since_local,
-                    naming=naming,
+                    naming=naming, progress=progress,
                     include_permissions=not shared_log
                     and any(
                         w["code"] == "data_root_permissions_changed"
@@ -734,6 +806,8 @@ def write_diagnostics_bundle(
                     note="会话环境告警与能力状态",
                 ):
                     environment_facts.pop("file", None)
+            if progress:
+                progress.finalizing()
             manifest = {
                 "format": 1,
                 "scope": "summary" if summary_only else "detailed",

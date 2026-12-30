@@ -31,6 +31,22 @@ test("cold opens read only the tail; pending inputs do not move the history boun
   assert.equal(merged.items[0].inputStatus, "queued");
 });
 
+test("an outage stays withdrawable and clears when the same command starts", async () => {
+  const first = { ...row(1), inputStatus: "queued", routeRetry: 1, runId: null };
+  const initial = await readMessageWindow("s", async () => ({ items: [first], hasOlder: false }), { signal });
+  assert.equal(splitSessionInputs(initial.items).queue[0].routeRetry, 1);
+  const waiting = await readMessageWindow("s", async () => ({
+    items: [], updates: [{ ...first, routeRetry: 2 }],
+  }), { signal, current: () => initial });
+  assert.equal(waiting.items[0].routeRetry, 2);
+  assert(unsettledInput(waiting.items[0]));
+  const done = await readMessageWindow("s", async () => ({
+    items: [], updates: [{ ...row(1), inputStatus: "started", runId: "r" }],
+  }), { signal, current: () => waiting });
+  assert.equal(done.items[0].routeRetry, undefined);
+  assert.equal(splitSessionInputs(done.items).queue.length, 0);
+});
+
 test("incremental polls apply promotions, withdrawals, and newly appended messages exactly once", async () => {
   const baseline = await readMessageWindow("s", async () => ({
     items: [1, 4].map(n => ({ ...row(n), inputStatus: "queued" })), hasOlder: false,

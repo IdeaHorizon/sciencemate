@@ -21,7 +21,7 @@ def _sha(path: Path) -> str:
 
 async def deliver_data(state: Any, files: list[str] | None = None, summary: str = "",
                        findings: list[str] | None = None, outcome: str = "success",
-                       delivery_kind: str | None = None, **_: Any) -> dict:
+                       delivery_kind: str | None = None, dispatch_feedback: str = "", **_: Any) -> dict:
     """Copy available files and write a manifest plus dataset/document record.
 
     This is persistent publication, including when files name unchanged originals.
@@ -80,7 +80,21 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
             continue
         materialized.append({"path": str(target), "sha256": digest, "bytes": target.stat().st_size,
                              "source_path": str(source), "verification": "unverified"})
+    prepared = state.hook_state.get("_data_initial_mesh_receipt") or {}
+    reviews = {}
+    solid = prepared.get("solid")
+    if solid and prepared.get("dispatch_id") == state.parent_dispatch_id:
+        delivered = {item["source_path"]: item["sha256"] for item in materialized}
+        expected = prepared["source_sha256"]
+        if expected.items() <= delivered.items():
+            source = solid["measurement_source"]
+            reviews[source["path"]] = {"status": "measured", "file_sha256": source["sha256"], **solid}
+        elif expected.items() & delivered.items():
+            missing.append("Deliver the matching mesh and measurement report together, or recheck the revised pair.")
     observations = [str(f) for f in findings or []] + missing
+    dispatch_feedback = str(dispatch_feedback or "").strip()[:500]
+    if dispatch_feedback:
+        observations.append(dispatch_feedback)
     if missing:
         outcome = "partial" if materialized else "failed"
     node_inputs = state.hook_state.get("node_inputs") or {}
@@ -108,6 +122,8 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
         "data_handoff": handoff_receipt,
         "note": "Files and byte hashes are observed; scientific checks are not certified by publication.",
     }
+    if reviews:
+        payload["mesh_reviews"] = reviews
     manifest = destination / "manifest.json"
     if not manifest.resolve(strict=False).is_relative_to(destination.resolve()):
         return {"status": "error", "error": "Delivery manifest escapes its directory"}
@@ -147,6 +163,14 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
             "example": observations[0], "artifact_id": artifact["id"], "field": "/findings",
         } if observations else None,
     )
+    if (dispatch_feedback and effective_outcome == "success" and handoff_receipt["satisfies_formal_spec"]
+            and handoff_receipt["delivery_kind"] == "dataset_materialized"):
+        report = manifest.relative_to(project) if project and manifest.is_relative_to(project) else manifest
+        state.hook_state["node_task_outcome"].update(
+            dispatch_action="review_scope", artifact_id=artifact["id"],
+            dispatch_feedback={"reason": dispatch_feedback, "audit_ref": report.as_posix()})
+        if reviews and not envelope:
+            state.hook_state["node_task_outcome"]["redispatch_required"] = False
     state.append_transcript(
         "data_files_delivered",
         artifact_id=artifact["id"],
@@ -201,6 +225,8 @@ register_tool(ToolDefinition(
         "findings": {"type": "array", "items": {"type": "string"},
                      "description": "Lead with the most consequential observation and its source location, including on a successful delivery."},
         "outcome": {"type": "string", "enum": ["success", "partial", "failed"]},
+        "dispatch_feedback": {"type": "string",
+            "description": "Optional objection to a caller-added requirement. Cite the user scope and file evidence. Real defects and mandatory checks still require repair."},
         "delivery_kind": {
             "type": "string",
             "enum": [

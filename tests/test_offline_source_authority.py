@@ -231,9 +231,9 @@ def test_snapshot_clamps_hardware_to_remaining_reservations_and_closeout(context
         "closeout_at": (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
     }
     facts = offline_resources.snapshot(context)
-    assert facts["budget_remaining"] == {"core_hours": 3, "concurrent_jobs": 0, "disk_bytes": 7}
-    assert 0 < facts["command_walltime_seconds"] <= 60
-    assert facts["disk_bytes"] == 7
+    assert facts["jobs"]["budget_remaining"] == {"core_hours": 3, "concurrent_jobs": 0, "disk_bytes": 7}
+    assert 0 < facts["command"]["walltime_seconds"] <= 60
+    assert facts["command"]["disk_bytes"] == 7
 
 
 def test_unreadable_machine_preserves_policy_and_marks_capacity_unknown(context, monkeypatch):
@@ -245,4 +245,66 @@ def test_unreadable_machine_preserves_policy_and_marks_capacity_unknown(context,
     capabilities.write_grants_file({"operator": [_source()]})
     facts = offline_resources.snapshot(context)
     assert facts["exact_hosts"] == ["hf-mirror.com"]
-    assert facts["disk_bytes"] is facts["memory_bytes"] is facts["cpu_limit"] is None
+    command = facts["command"]
+    assert command["disk_bytes"] is command["memory_bytes"] is command["cpu_limit"] is None
+
+
+def test_planning_preserves_hardware_command_job_and_allocation_scopes(context, monkeypatch):
+    import json
+    from core import resource_budget, sandbox
+    from shared.lib import hostinfo
+
+    gib = 1024**3
+    monkeypatch.delenv("HARNESS_SANDBOX_CEILING", raising=False)
+    monkeypatch.setattr(hostinfo, "logical_cpus", lambda: 128)
+    monkeypatch.setattr(hostinfo, "available_cpus", lambda: 96)
+    monkeypatch.setattr(hostinfo, "memory", lambda: hostinfo.Memory(236*gib, 175*gib))
+    monkeypatch.setattr(hostinfo, "disk", lambda _: hostinfo.Disk(15000*gib, 4700*gib))
+    monkeypatch.setattr(sandbox, "availability", lambda: (True, ""))
+    monkeypatch.setattr(sandbox, "gpu_capability", lambda: sandbox.GpuCapability(
+        visible=4, available_count=0, schedulable=False, isolated=False, reason="check site UUID"))
+    resource_budget.declare(context, {"core_hours": 300, "disk_bytes": 100*gib})
+    resource_budget.reserve(context, job_key="j", cores=10, walltime_hours=5)
+    facts = json.loads(offline_resources.render(context).splitlines()[-1])
+    assert facts["host"]["logical_cpus"] == 128
+    assert facts["host"]["affinity_cpus"] == 96
+    assert facts["host"]["memory"] == {"total_bytes": 236*gib, "available_bytes": 175*gib}
+    assert facts["host"]["disk"]["free_bytes"] == 4700*gib
+    assert facts["host"]["managed_gpu"]["visible"] == 4
+    assert facts["host"]["managed_gpu"]["available_count"] == 0
+    assert facts["host"]["managed_gpu"]["reason"] == "check site UUID"
+    assert facts["command"]["ceiling"]["cpus"] == 8
+    assert facts["command"]["ceiling"]["memory_bytes"] == 32*gib
+    assert facts["command"]["ceiling"]["walltime_seconds"] == 14400
+    assert facts["jobs"]["local_write_boundary"] is True
+    assert facts["jobs"]["scheduler_limits"] is None
+    assert facts["jobs"]["budget_remaining"]["core_hours"] == 250
+    assert "cpu_limit" not in facts and "memory_bytes" not in facts
+    assert "discover_resources" in offline_resources.render(context)
+
+
+def test_selected_wsl_does_not_inherit_windows_capacity(context, monkeypatch):
+    from core import execution_target, resource_budget
+    from shared.lib import hostinfo
+
+    monkeypatch.setattr(execution_target, "current", lambda: execution_target.parse("wsl:Ubuntu"))
+    monkeypatch.setattr(hostinfo, "logical_cpus", lambda: pytest.fail("host queried"))
+    resource_budget.declare(context, {"core_hours": 20})
+    facts = offline_resources.snapshot(context)
+    assert "host" not in facts and facts["target"] == "wsl:Ubuntu"
+    assert facts["jobs"]["budget_remaining"]["core_hours"] == 20
+
+
+def test_planning_checks_sites_without_turning_probe_failures_into_capacity(context, monkeypatch):
+    from core.context_engine import build_messages
+    from core.harness import NodeHarness
+
+    context.node_type = "_orchestrator"
+    site = capabilities.Capability(kind="slurm", status="probe_failed",
+                                   grant={"probe_cmd": "private command"}, detail="queue not verified")
+    monkeypatch.setattr(capabilities, "snapshot", lambda: ([site], None))
+    harness = NodeHarness(node_type=context.node_type, system_prompt="Planning", tools=[])
+    prompt = build_messages(harness, context, {})[0].content
+    assert "queue not verified" in prompt and "private command" not in prompt
+    assert '"scheduler_limits":null' in prompt
+    assert "discover_resources" in prompt

@@ -52,11 +52,11 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from core.naming import artifact_id_aliases, canonical_artifact_name, canonical_artifact_type
 
@@ -342,7 +342,9 @@ class RecordStore:
                     amendment=dict(row["amendment"]) if isinstance(row.get("amendment"), dict) else None,
                 )
                 previous = heads.get(artifact_id)
-                head.saves = [*(previous.saves if previous else []), row]
+                # Only the final head escapes this fold. Extend its history in place.
+                head.saves = previous.saves if previous else []
+                head.saves.append(row)
                 if previous and previous.frozen and head.amendment is None:
                     # 不该发生：冻结后的覆盖必须带 amendment（State 在写入前拒绝）。
                     # 账本里若真出现，如实保留冻结状态在旧版上，head 是未冻结的新版。
@@ -480,6 +482,17 @@ class RecordStore:
         （按账本里那一版的 sha256 在这条路径的历史里找同哈希的 blob）。都找不到
         时 `content` 为空串 —— 但 `content_hash` 永远在，消费方按哈希核对即可。
         """
+        return [{**record, "content": read() or ""} for record, read in
+                self.version_headers(artifact_id, only_version=only_version)]
+
+    def version_headers(
+        self, artifact_id: str, *, only_version: int | None = None,
+    ) -> Iterator[tuple[dict, Callable[[], str | None]]]:
+        """Yield metadata and its exact body reader from the same ledger fold.
+
+        A header has no content field. The bound reader retains the original
+        digest and save row even if another writer publishes a newer head.
+        """
         index = self._read_index()
         if index is None:
             rows = self.rows()
@@ -488,9 +501,9 @@ class RecordStore:
             rows, heads = index
         head = next((heads[key] for key in artifact_id_aliases(artifact_id) if key in heads), None)
         if head is None:
-            return []
+            return
         artifact_id = head.artifact_id
-        out: list[dict] = []
+        patches = _freeze_patches(rows, artifact_id)
         for row in head.saves:
             version = int(row.get("version") or 1)
             if only_version is not None and version != only_version:
@@ -513,9 +526,11 @@ class RecordStore:
             )
             # 每一版各自折进冻结它那一行的补丁：v1 冻过、v2 修订、v3 再冻，历史里
             # v1 仍是冻结过的那一版。
-            frame.metadata = {**frame.metadata, **_freeze_patch(head.saves, rows, artifact_id, version)}
-            out.append(self.assemble(frame, self.body_for_save(head, row)))
-        return copy.deepcopy(out) if index is not None else out
+            frame.metadata = {**frame.metadata, **patches.get(version, {})}
+            header = self.assemble(frame, None)
+            del header["content"]
+            yield (copy.deepcopy(header) if index is not None else header,
+                   partial(self.body_for_save, head, row))
 
     def body_for_save(self, head: Head, row: dict) -> str | None:
         """Read only the immutable bytes of a selected ledger save."""
@@ -896,14 +911,15 @@ class RecordStore:
             raise ValueError(f"record must live under the store root {self.root}: {target}") from exc
 
 
-def _freeze_patch(saves: list[dict], rows: list[dict], artifact_id: str, version: int) -> dict:
-    """账本里冻结第 `version` 版时写下的 metadata 补丁（给 versions() 折进历史版）。"""
+def _freeze_patches(rows: list[dict], artifact_id: str) -> dict[int, dict]:
+    """Index the first freeze patch per version, preserving ledger order."""
+    patches = {}
     for row in rows:
-        if (row.get("event") == "freeze" and str(row.get("id")) == artifact_id
-                and int(row.get("version") or 0) == version):
+        if row.get("event") == "freeze" and str(row.get("id")) == artifact_id:
             patch = row.get("metadata_patch")
-            return dict(patch) if isinstance(patch, dict) else {"frozen": True}
-    return {}
+            patches.setdefault(int(row.get("version") or 0),
+                               patch if isinstance(patch, dict) else {"frozen": True})
+    return patches
 
 
 # ── 工作区级便捷入口 ───────────────────────────────────────────────────────

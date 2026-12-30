@@ -246,3 +246,47 @@ def test_does_not_slurp_whole_file(state, many_big_lines, monkeypatch):
     monkeypatch.setattr(Path, "read_text", _spy)
     _read(state, many_big_lines)
     assert not any(str(many_big_lines) in c for c in called)
+
+
+def test_across_blocks_preserve_lines_digest_and_whole_line_budget(state, tmp_path, monkeypatch):
+    import hashlib
+    from shared.lib import source_text
+    from shared.tools import builtin
+
+    path = tmp_path / "source.txt"
+    data = b"\xef\xbb\xbf" + "A\r\n测试\rB\n\nend".encode()
+    path.write_bytes(data)
+    for size in range(4, len(data)):
+        monkeypatch.setattr(source_text, "_TEXT_BLOCK", size)
+        result = _read(state, path, offset=1, limit=2)
+        assert result["content"] == "2\t测试\n3\tB"
+        assert result["total_lines"] == 5
+        assert result["next_offset"] == 3
+        assert result["sha256"] == hashlib.sha256(data).hexdigest()
+        assert _read(state, path, offset=3)["content"] == "4\t\n5\tend"
+    monkeypatch.setattr(builtin, "_MAX_READ_BYTES", 7)
+    first = _read(state, path)
+    assert first["content"] == "1\tA" and first["next_offset"] == 1
+    assert first["bytes_capped"] and not first["partial_line"]
+    second = _read(state, path, offset=1)
+    assert second["partial_line"] and second["content"] == "2\t测"
+
+
+@pytest.mark.parametrize("bad", [b"\x00", b"\x1b", b"\xff", b"\xe6\xb5"])
+def test_a_finished_page_still_validates_the_tail(state, tmp_path, bad):
+    path = tmp_path / "large.log"
+    path.write_bytes(b"ok\n" + b"a" * 600_000 + bad)
+    assert _read(state, path, limit=1)["status"] == "error"
+    assert not state.files_read
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_scan_does_not_grant_edit_access(state, tmp_path):
+    path = tmp_path / "partial.txt"
+    path.write_bytes(b"z" * 2_000_000)
+    task = asyncio.create_task(_read_file(state, str(path), limit=1))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not state.files_read

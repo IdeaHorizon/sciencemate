@@ -185,3 +185,58 @@ async def test_duplicate_reads_still_hit_cache_not_amplified(tmp_path):
     # 真实执行次数靠 span 记录数判不出（同 key 覆盖）——直接数 transcript：
     cache_hits = _events(state, "tool_call_cache_hit")
     assert len(cache_hits) == 3, f"4 次同参读应 1 真跑 + 3 缓存，实际缓存 {len(cache_hits)}"
+
+
+@pytest.mark.asyncio
+async def test_parallel_reads_commit_together_before_a_write(tmp_path, monkeypatch):
+    from core import conversation_store
+
+    state = State.new("literature", tmp_path / "batch")
+    calls = [_call("probe_read", key, key) for key in "abc"] + [_call("probe_write", "w", "w")]
+    writes = []
+    save = conversation_store.write_snapshot
+
+    def observe(path, payload):
+        receipts = [m["tool_call_id"] for m in payload["messages"] if m["role"] == "tool"]
+        writes.append((payload["tool_dispatch"], receipts))
+        save(path, payload)
+
+    monkeypatch.setattr(conversation_store, "write_snapshot", observe)
+    result = await run_loop(_harness(), state, [LLMMessage("user", "go")], _OneTurn(calls))
+    assert result.status == "completed"
+    assert writes[:4] == [
+        (None, []), (None, list("abc")), ("w", list("abc")), (None, list("abcw"))
+    ]
+    assert [row["tool_call_id"] for row in _events(state, "tool_result")] == list("abcw")
+
+
+@pytest.mark.asyncio
+async def test_crash_during_batch_replays_only_current_receipts(tmp_path, monkeypatch):
+    from core.agent_loop import load_messages_checkpoint
+    from core.child_dispatch import checkpoint
+    from core.conversation_store import (
+        restore_recorded_tool_results, retire_undispatched_calls, unresolved_tool_calls,
+    )
+
+    state = State.new("literature", tmp_path / "interrupted")
+    calls = [_call("probe_read", key, key) for key in "abc"] + [_call("probe_write", "w", "w")]
+    append = state.append_transcript
+    append("tool_result", tool_call_id="b", content='{"key":"stale"}', at="2001-01-01T00:00:00Z")
+
+    def interrupt(event, **payload):
+        if event == "tool_result" and payload["tool_call_id"] == "b":
+            raise OSError("interrupted before second receipt")
+        append(event, **payload)
+
+    monkeypatch.setattr(state, "append_transcript", interrupt)
+    with pytest.raises(OSError, match="interrupted before second receipt"):
+        await run_loop(_harness(), state, [LLMMessage("user", "go")], _OneTurn(calls))
+    assert "write:w" not in _SPANS
+    saved = checkpoint(state)
+    messages, turn = load_messages_checkpoint(state)
+    restore_recorded_tool_results(state, messages, turn=turn, checkpoint=saved)
+    assert json.loads(messages[-1].content)["key"] == "a"
+    assert set(unresolved_tool_calls(messages)) == set("bcw")
+    assert retire_undispatched_calls(state, messages, turn=turn, checkpoint=saved, selected_wait=None)
+    assert not unresolved_tool_calls(messages)
+    assert all(json.loads(m.content)["executed"] is False for m in messages[-3:])

@@ -263,26 +263,6 @@
 }
 .chat-run-failure-raw code { font-size: 0.72rem; }
 
-/* Project files 独立页：计数是页面副标题，不是可点的折叠头。 */
-.project-files-count {
-  margin: 0 0 0.75rem;
-  font-size: 0.8125rem;
-  color: var(--color-fg-subtle);
-}
-
-/* 平台记账：列出来但默认收起，且视觉上退到后面。 */
-.project-files-bookkeeping {
-  margin-top: 1rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid var(--color-border);
-}
-.project-files-bookkeeping > summary {
-  cursor: pointer;
-  font-size: 0.8125rem;
-  color: var(--color-fg-subtle);
-}
-.project-files-bookkeeping > summary small { margin-left: 0.4rem; opacity: 0.8; }
-
 /* agent 每轮写的人话：工具名之上的那一层"它为什么这么做"。 */
 .chat-run-narration { margin: 0 0 0.5rem; }
 .chat-run-narration p {

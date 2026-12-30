@@ -175,3 +175,49 @@ async def test_tool_accepts_names_only(machine):
     env, state, *_ = machine
     for bad in (["../Documents"], ["/"], ["$(whoami)"], ["a"] * 33, "torch"):
         assert (await env.inspect_environment(state, commands=bad))["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_registered_distros_are_not_probed_or_authorized(machine, monkeypatch):
+    from core import execution_context_facts as facts, isolation
+    from core.isolation import wsl
+
+    env, state, *_ = machine
+    monkeypatch.setattr(facts, "sys", SimpleNamespace(platform="win32", executable="test"))
+    monkeypatch.setattr(wsl, "registered_distros", lambda **_: ["Ubuntu", "docker-desktop", "bad input"])
+    monkeypatch.setattr(wsl.WslBackend, "_probe", lambda _: pytest.fail("unselected target started"))
+    monkeypatch.setattr(isolation, "enforcement_snapshot", lambda: {
+        "target": "local", "backend": "win32", "enforced": ["write_boundary"]})
+    result = await env.inspect_environment(state)
+    options = result["execution_targets"]
+    assert options["bound"] == "local" and not options["automatic_switch"]
+    assert set(options["candidates"]) == {"local", "wsl:Ubuntu", "wsl:docker-desktop"}
+    assert options["candidates"]["local"]["write_boundary"] is True
+    other = options["candidates"]["wsl:Ubuntu"]
+    assert other["registered"] and not other["enabled"] and other["write_boundary"] is None
+    text = facts.render_section(facts.gather(os_text="win", shell="bash", gpu="", job_tcp=""))
+    assert "wsl:Ubuntu" in text and "未验证" in text and "不要重试" in text
+    monkeypatch.setattr(wsl, "registered_distros", lambda **_: None)
+    assert (await env.inspect_environment(state, refresh=True))["execution_targets"]["wsl_inventory"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_bound_wsl_probe_failure_keeps_target_reason_and_never_falls_back(machine, monkeypatch):
+    from core import execution_context_facts as facts, isolation
+    from core.isolation import wsl
+
+    env, state, *_ = machine
+    monkeypatch.setattr(facts, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(wsl, "registered_distros", lambda **_: ["Ubuntu"])
+    monkeypatch.setattr(execution_target, "current", lambda: execution_target.parse("wsl:Ubuntu"))
+    monkeypatch.setattr(isolation, "enforcement_snapshot", lambda: {
+        "backend": "wsl", "target": "wsl:Ubuntu", "enforced": []})
+    monkeypatch.setattr(isolation, "target_facts", lambda: {
+        "target": "wsl:Ubuntu", "reason": "missing bubblewrap", "write_boundary": False})
+    result = await env.inspect_environment(state)
+    assert "host" not in result
+    assert result["status"] == "success" and result["local_inventory"] == "not_applicable"
+    targets = result["execution_targets"]["candidates"]
+    assert not targets["local"]["enabled"] and targets["local"]["write_boundary"] is None
+    assert targets["wsl:Ubuntu"]["write_boundary"] is False
+    assert targets["wsl:Ubuntu"]["reason"] == "missing bubblewrap"

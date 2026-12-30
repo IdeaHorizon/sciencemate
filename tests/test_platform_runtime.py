@@ -596,6 +596,7 @@ async def test_serve_resumes_pause_in_memory_then_accepts_second_turn(tmp_path: 
             "home_dir": str(tmp_path / "isolated-home"),
         },
         {"op": "turn", "request_id": "turn-1", "message": "开始研究"},
+        {"op": "retire_idle", "request_id": "retire-paused"},
         {
             "op": "answer",
             "request_id": "answer-1",
@@ -615,6 +616,7 @@ async def test_serve_resumes_pause_in_memory_then_accepts_second_turn(tmp_path: 
 
     await serve_jsonl(stream, emit, llm=llm)
 
+    assert any(e["type"] == "retained" and e["request_id"] == "retire-paused" for e in events)
     assert events[0]["type"] == "ready"
     assert events[0]["request_id"] == "init-1"
     assert Path(events[0]["runtime_root"]).as_posix().endswith("/projects/project-rpc/sessions/session-rpc/runs")

@@ -221,6 +221,9 @@ class ProjectConfig(Base):
     #: 冻进 RunAttempt 的 manifest（RFC_WINDOWS_EXECUTION_TARGETS D1/D2）。
     execution_target: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
+    # Optional defaults for each run tree's existing shared job ledger.
+    resource_budget: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
+
     # LLM preferences
     preferred_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
 

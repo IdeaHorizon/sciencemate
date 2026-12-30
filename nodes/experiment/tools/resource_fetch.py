@@ -663,12 +663,22 @@ def _network_failure_details(
     elif http_code in (404, 410):
         code, cause = "http_not_found", "当前地址未提供请求资源"
         recovery = "核对产品、版本、日期、路径与归档目录。" + _SOURCE_CHECK
+    elif not http_code and kind == "git" and re.search(
+        r"(?im)^(?:fatal: |error: )?could not read (?:username|password) (?:for |from )", detail,
+    ):
+        code = "git_credentials_unavailable"
+        cause = "Git 无法读取凭据，仓库是否存在、是否允许访问均未核实"
+        recovery = "请核对公开地址与访问条件。未取得 HTTP 状态，不能推断仓库不存在。不要传入凭据。"
+        detail = _url_for_human(url)
     elif http_code or returncode == 22 or "returned error" in text:
         code, cause = "http_error", "HTTP 请求失败"
         recovery = "核对请求参数和服务状态，遵守站点重试条件。"
     elif returncode in (5, 6) or "could not resolve host" in text:
         code, cause = "dns_error", "域名解析失败（DNS）"
         recovery = "检查域名、DNS 和代理配置。" + _SOURCE_CHECK
+    elif "connection was reset" in text or "connection reset by peer" in text:
+        code, cause = "connection_error", "连接被重置，未确认资源可用性"
+        recovery = "核对网络和代理状态，未收到可核实的 HTTP 状态。" + _SOURCE_CHECK
     elif returncode == 7 or "failed to connect" in text or "connection refused" in text:
         code, cause = "connection_error", "无法建立连接"
         recovery = "核对网络连接、代理及服务状态。" + _SOURCE_CHECK
@@ -833,8 +843,11 @@ async def _fetch_resource(
     # Count calls into the controlled downloader, not inferred packets or
     # project-wide quota. A dispatch of unknown outcome is never a free retry.
     http_attempts = 0
+    git_network_invocations = 0
 
     def attempt_facts() -> dict[str, Any]:
+        if kind == "git":
+            return {"git_network_invocations": git_network_invocations}
         if kind != "file":
             return {}
         facts: dict[str, Any] = {"http_attempts": http_attempts}
@@ -845,6 +858,20 @@ async def _fetch_resource(
 
     def allowance_used() -> bool:
         return max_http_attempts is not None and http_attempts >= max_http_attempts
+
+    def settle_transfer(error: Exception | None = None, *, result: dict[str, Any] | None = None) -> dict[str, Any]:
+        # Persist at the action boundary. A subsequent pause in the same
+        # assistant turn can prevent on_turn_end from ever seeing this call.
+        evidence = attempt_facts()
+        fields = result or (error.fields if isinstance(error, AcquisitionError) else {})
+        for key in ("error_code", "http_code", "transfer_returncode"):
+            if key in fields:
+                evidence[key] = fields[key]
+        return _v3_settle_action(
+            state, _v3_handle, outcome="failed" if error is not None else "settled",
+            exit_code=None if error is not None else 0,
+            stderr_text=str(error)[:400] if error is not None else "", transfer=evidence,
+        )
 
     def exhausted() -> AcquisitionError:
         return AcquisitionError(
@@ -1010,7 +1037,7 @@ async def _fetch_resource(
                 network: bool = True, ok_codes: tuple[int, ...] = (0,),
                 readonly_roots: tuple[Path, ...] = (),
             ) -> bytes:
-                nonlocal http_attempts
+                nonlocal http_attempts, git_network_invocations
                 is_curl = network and argv[:1] == ["curl"]
                 attempts = _MAX_CURL_ATTEMPTS if is_curl else 1
                 for attempt in range(attempts):
@@ -1030,6 +1057,9 @@ async def _fetch_resource(
                         if allowance_used():
                             raise exhausted()
                         http_attempts += 1
+                    elif network and argv[:1] == ["git"]:
+                        # Count dispatches, never treat one clone as one HTTP request.
+                        git_network_invocations += 1
                     status, returncode, out, err = await spawn_and_wait(
                         *argv,
                         state=state,
@@ -1088,7 +1118,10 @@ async def _fetch_resource(
                         message = (f"受控 {kind} 取回之后的本地验证失败（未联网，status={status}, "
                                    f"rc={returncode}）：{detail}")
                         code = recovery = ""
-                    raise AcquisitionError(message, code, recovery, http_code)
+                    failure = AcquisitionError(message, code, recovery, http_code)
+                    if network:
+                        failure.fields["transfer_returncode"] = returncode
+                    raise failure
                 raise AssertionError("curl retry loop exhausted without a result")
 
             if kind == "file":
@@ -1231,15 +1264,15 @@ async def _fetch_resource(
                     "recursive": recursive,
                 }
 
-        _v3_recorded = _v3_settle_action(state, _v3_handle, outcome="settled", exit_code=0)
+        _v3_recorded = settle_transfer()
         result.update(attempt_facts())
         state.append_transcript("resource_acquisition_completed", **result)
         if _v3_recorded.get("status") == "effect_recording_uncertain":
             return {**result, **_v3_recorded}
         return result
     except MaxBytesExceeded as exc:
-        _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
         result = exc.as_result(kind=kind)
+        settle_transfer(exc, result=result)
         result.update(attempt_facts())
         try:
             state.append_transcript(
@@ -1258,12 +1291,12 @@ async def _fetch_resource(
             pass
         return result
     except NetworkAccessRequired as exc:
-        _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
         result = exc.as_result(kind=kind)
+        settle_transfer(exc, result=result)
         result.update(attempt_facts())
-        if http_attempts:
+        if http_attempts or git_network_invocations:
             # request_sent=False describes the blocked host only, not the
-            # redirecting server(s) that already responded to this call.
+            # previous transfer(s) before this redirect or submodule.
             result["request_sent_scope"] = "blocked_host_only"
         try:
             event = {
@@ -1284,7 +1317,7 @@ async def _fetch_resource(
             pass
         return result
     except AcquisitionError as exc:
-        _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
+        settle_transfer(exc)
         fields = {**exc.fields, **attempt_facts()}
         if fields.get("error_code") in {"http_attempt_limit_reached", "http_attempt_limit_unsupported"}:
             fields["request_sent"] = http_attempts > 0
@@ -1308,7 +1341,7 @@ async def _fetch_resource(
             pass
         return {"status": "error", "error": str(exc), "kind": kind, **fields}
     except Exception as exc:
-        _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
+        settle_transfer(exc)
         try:
             state.append_transcript(
                 "resource_acquisition_failed",

@@ -666,6 +666,7 @@ class AutonomyPolicy:
     #: **每次派发**读一次、随每条请求送到 worker 的会话属性，所以放在同一份投影里。
     execution_target: str = "local"
     deliverable_target: dict | None = None
+    resource_budget: dict | None = None
 
     @property
     def resume_after_restart(self) -> bool:
@@ -700,6 +701,7 @@ async def project_autonomy_policy(
         return AutonomyPolicy()
     target = str(getattr(config, "execution_target", None) or "local")
     deliverable_target = getattr(config, "deliverable_target", None)
+    budget = getattr(config, "resource_budget", None)
     mode = OperationMode(config.operation_mode)
     classes: tuple[str, ...] = ()
     if mode in AUTOMATIC_MODES:
@@ -727,11 +729,11 @@ async def project_autonomy_policy(
         # A weak execution boundary disables only the continuation loop.
         return AutonomyPolicy(
             unattended=False, authorized_risk_classes=classes, blocked_reason=verdict.reason,
-            mode=mode.value, execution_target=target, deliverable_target=deliverable_target,
+            mode=mode.value, execution_target=target, deliverable_target=deliverable_target, resource_budget=budget,
         )
     return AutonomyPolicy(
         unattended=True, authorized_risk_classes=classes, resource_wall_note=verdict.note,
-        mode=mode.value, execution_target=target, deliverable_target=deliverable_target,
+        mode=mode.value, execution_target=target, deliverable_target=deliverable_target, resource_budget=budget,
     )
 
 
@@ -1300,6 +1302,9 @@ async def execute_local_turn(
     project_id = str(project.id) if project else f"global-{user.id[:8]}"
     # Startup validates the same selection that the worker resolves per request.
     role_bindings = await resolve_session_role_bindings(db, user, conversation)
+    if admitted_command and admitted_command.payload.get("routeFallback"):
+        from app.services.research_recovery import apply_standby
+        await apply_standby(db, user, role_bindings, admitted_command.payload["routeFallback"])
     backend = role_bindings[REASONING_ROLE]
     backend_id = str(backend.id)
     if project:

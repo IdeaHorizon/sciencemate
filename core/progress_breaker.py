@@ -229,6 +229,7 @@ def _tool_step(records: list[dict]) -> tuple[str, str, str]:
         observations.append({k: result[k] for k in (
             "status", "state", "returncode", "stdout", "stderr", "stdout_tail", "stderr_tail",
             "content", "output", "progress", "observations", "data", "runtime_ref",
+            "results", "matches", "records", "next_offset", "content_hash", "version",
         ) if k in result} if isinstance(result, dict) else result)
         args = row.get("args")
         path = args.get("path") if isinstance(args, dict) else None
@@ -285,14 +286,16 @@ class ProgressBreaker:
     _steps: deque[tuple[str, str, str]] = field(
         default_factory=lambda: deque(maxlen=_MAX_PERIOD), init=False)
     _matches: dict[int, int] = field(default_factory=dict, init=False)
+    _same_action: int = field(default=0, init=False)
 
-    def _cycle(self, records: list[dict] | None, reset: bool) -> ProgressDecision | None:
-        if reset or not records:
+    def _cycle(self, step, reset: bool) -> ProgressDecision | None:
+        if reset or not step:
             self._steps.clear()
             self._matches.clear()
-        if not records:
+            self._same_action = 0
+        if not step:
             return None
-        step = _tool_step(records)
+        self._same_action = self._same_action + 1 if self._steps and self._steps[-1] == step else 1
         for period in range(2, len(self._steps) + 1):
             matches = self._matches.get(period, 0) + 1 if self._steps[-period] == step else 0
             self._matches[period] = matches
@@ -329,6 +332,12 @@ class ProgressBreaker:
         else:
             self.stall_streak += 1
 
+        step = _tool_step(records) if records else None
+        if step and self._steps and self._steps[-1][0] == step[0] and self._steps[-1][1] != step[1]:
+            # The same question can produce genuinely new scientific evidence.
+            self._last_response = None
+            self.stall_streak = 0
+
         # 复读只在**没有留下任何持久变化**时才算。一个模型可以连说两轮同样的话，
         # 但只要它落了盘，那两轮就不是原地转。
         if response == self._last_response and not moved:
@@ -336,7 +345,7 @@ class ProgressBreaker:
         else:
             self.repeat_streak = 1 if response == self._last_response else 0
         self._last_response = response
-        cycle = self._cycle(records, moved or first)
+        cycle = self._cycle(step, moved or first)
         if cycle is not None:
             return cycle
 
@@ -345,6 +354,26 @@ class ProgressBreaker:
         should_warn = (not should_abort
                        and self.repeat_warn_at > 0
                        and self.repeat_streak >= self.repeat_warn_at)
+        if (not should_abort and not should_warn and self.repeat_warn_at > 0
+                and self._same_action >= self.repeat_warn_at and self.repeat_streak == 0
+                and self._same_action % self.repeat_warn_at == 0):
+            # Varying narration with the same arguments and observations. This
+            # evidence is advisory only. Never interrupt a trial or a job wait.
+            from .research_progress import defer_poll
+
+            if all(isinstance(row.get("args"), dict)
+                   and not defer_poll(row["name"], row["args"])
+                   and isinstance(row.get("result"), dict)
+                   and row["result"].get("status") == "success"
+                   and not row["result"].get("do_not_resubmit")
+                   and row["result"].get("state") not in ("running", "queued", "pending")
+                   for row in records):
+                return ProgressDecision(
+                    cycle_period=1, repeat_streak=self._same_action, stall_streak=self.stall_streak,
+                    should_warn=True,
+                    diagnosis=f"最近 {self._same_action} 轮工具参数与观测相同，未见持久变化。"
+                              "请核对已有结果，改变查证方法或说明缺口。若正在做独立重复实验，请按计划继续。",
+                )
         stall_notice = (not should_abort and not should_warn
                         and self.stall_notice_every > 0
                         and self.stall_streak > 0

@@ -8,19 +8,36 @@
  * 两条测试在守这件事，而且写死的色值在暗色主题下必然出错。
  */
 
+.feed-page > .page-header { margin-bottom: var(--space-3); }
 .feed-home {
   display: flex;
   flex-direction: column;
-  gap: var(--space-6);
+  gap: var(--space-4);
 }
 
 /* ── 视图切换 ─────────────────────────────────────────────── */
 
 .feed-tabs {
   display: flex;
-  gap: var(--space-2);
+  gap: var(--space-6);
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--color-hairline);
-  padding-bottom: var(--space-3);
+}
+.feed-tabs > .feed-tab {
+  min-height: 42px;
+  padding-inline: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+.feed-tabs > .feed-tab-on { border-color: currentColor; }
+.feed-tabs > .feed-tab:hover { color: var(--color-accent); background: transparent; }
+@media (max-width: 600px) {
+  .feed-page > .page-header { margin-bottom: 0; }
+  .feed-tabs { gap: 0 var(--space-3); }
+  .feed-tabs > .feed-tab { flex: 1; gap: var(--space-1); justify-content: center; }
+  :lang(en).feed-tabs > .feed-tab { flex: auto; font-size: var(--font-size-meta); }
+  :lang(en).feed-tabs > .feed-tab svg { display: none; }
 }
 
 .feed-tab {
@@ -784,6 +801,7 @@ a.feed-card-title:hover {
 
 .feed-section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-4);
@@ -1124,7 +1142,7 @@ a.feed-dialog-title:hover {
 
 /* 推荐页控制与期刊/学者订阅 */
 .feed-recommendation-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.feed-source-filters { display: flex; flex-wrap: wrap; align-items: center; column-gap: 16px; row-gap: 8px; margin-inline: 8px; }
+.feed-source-filters { font-size: var(--font-size-control); display: flex; flex-wrap: wrap; align-items: center; column-gap: 16px; row-gap: 8px; margin-inline: 8px; }
 .feed-source-filters label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; }
 .feed-source-filters input { margin: 0; }
 .feed-interest-dialog { width: min(920px, 100%); }
@@ -1195,8 +1213,96 @@ a.feed-dialog-title:hover {
 .feed-save-dialog select, .feed-save-dialog input, .feed-saved-folders select, .feed-folder-create input { min-width: 0; border: 1px solid var(--color-border); border-radius: 6px; padding: 8px 10px; color: var(--color-fg); background: var(--color-bg); font: inherit; }
 .feed-save-dialog p, .feed-saved-folders p { margin: 0; color: var(--color-fg-muted); font-size: var(--font-size-label); }
 .feed-save-dialog footer { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
-.feed-saved-folders { display: grid; gap: 12px; margin: 16px 0 20px; }
+.feed-saved-folders { display: grid; gap: var(--space-3); font-size: var(--font-size-control); color: var(--color-fg-muted); }
+.feed-saved-folder-controls select, .feed-saved-folder-controls .ui-button { min-height: 36px; }
+.feed-saved-folder-controls select { border-color: var(--color-border); }
+.feed-saved-folder-controls .ui-button-secondary { margin-inline-start: auto; }
 .feed-saved-folder-controls, .feed-folder-create { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .feed-saved-folder-controls label, .feed-folder-create label { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .feed-saved-folder-controls select { max-width: min(340px, 65vw); }
 .feed-folder-create input { width: min(240px, 50vw); }
+
+/* Saved articles share a reading column. Keep the image grid and the
+   recommendation rationale in their own layouts. */
+.feed-saved-list {
+  container-type: inline-size;
+  gap: 0;
+  border-top: 1px solid var(--color-hairline);
+}
+.feed-saved-list .feed-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(34%);
+  align-items: start;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-4) 0;
+  border: 0;
+  border-bottom: 1px solid var(--color-hairline);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .feed-saved-list .feed-card:hover {
+    background: var(--color-bg-elevated);
+    box-shadow: 12px 0 var(--color-bg-elevated), -12px 0 var(--color-bg-elevated);
+  }
+}
+.feed-saved-list .feed-card > * { grid-column: 1 / -1; }
+.feed-saved-list .feed-card-head { grid-area: 1 / 2; justify-content: flex-end; padding-top: 2px; }
+.feed-saved-list .ui-badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-meta);
+}
+.feed-saved-list .feed-card-time { margin: 0; font-size: var(--font-size-meta); font-variant-numeric: tabular-nums; }
+.feed-saved-list .feed-card-title { grid-area: 1 / 1; justify-self: start; font-size: var(--font-size-title); }
+.feed-saved-list .feed-card-title > svg { color: var(--color-fg-subtle); }
+.feed-saved-list .feed-card-foot { gap: var(--space-2); margin: 0; }
+.feed-saved-list .feed-card-attribution {
+  display: flex;
+  align-items: baseline;
+  flex: 1 1 16rem;
+  gap: var(--space-2);
+  font-size: var(--font-size-meta);
+}
+.feed-saved-list .feed-card-attribution > span:first-child { flex-shrink: 0; max-width: 48%; color: var(--color-fg-muted); }
+.feed-saved-list .feed-card-attribution > span:only-child { max-width: 100%; }
+.feed-saved-list .feed-card-attribution > span:last-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.feed-saved-list .feed-card-actions { gap: var(--space-1); }
+.feed-saved-list .feed-card-actions:has(.feed-handoff) { flex-basis: 100%; }
+.feed-saved-list .feed-handoff { order: 1; margin-top: var(--space-1); }
+.feed-saved-list .feed-action { min-height: 32px; font-size: var(--font-size-meta); border-radius: var(--radius-sm); }
+.feed-saved-list .feed-action[aria-pressed="true"] { color: var(--color-fg-muted); }
+.feed-saved-list .feed-action[aria-pressed="true"] svg { color: var(--color-accent); }
+.feed-saved-list .feed-discuss { color: var(--color-accent-fill-fg); background: var(--color-accent-fill); }
+@container (max-width: 680px) {
+  .feed-saved-list .feed-card { display: flex; align-items: stretch; }
+  .feed-saved-list .feed-card-head { justify-content: flex-start; padding: 0; }
+  .feed-saved-list .feed-card-time { margin-inline-start: auto; }
+  .feed-saved-list .feed-card-foot { flex-direction: column; align-items: stretch; }
+  .feed-saved-list .feed-card-attribution { flex: none; }
+  .feed-saved-list .feed-card-attribution > span { white-space: normal; overflow-wrap: anywhere; }
+  .feed-saved-list .feed-card-actions { justify-content: space-between; }
+  .feed-saved-list .feed-action { min-height: 36px; padding-inline: var(--space-1); }
+}
+@media (max-width: 600px) {
+  .feed-source-filters { margin: 0; gap: var(--space-2) var(--space-3); }
+  .feed-recommendation-controls .feed-source-filters { order: -1; flex-basis: 100%; }
+  .feed-source-filters label { min-height: 32px; }
+  .feed-saved-folder-controls { gap: var(--space-2); }
+  .feed-saved-folder-controls label { flex: 1 1 150px; gap: var(--space-2); }
+  .feed-saved-folder-controls select { flex: 1; padding: var(--space-2); }
+  .feed-saved-folder-controls:lang(en) label { flex-basis: 210px; }
+}

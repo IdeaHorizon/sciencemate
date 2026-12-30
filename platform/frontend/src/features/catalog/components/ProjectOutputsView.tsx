@@ -3,8 +3,9 @@
 import { FeedbackButton } from "@/features/feedback/FeedbackButton";
 import { outputTarget } from "@/features/feedback/report";
 
-import { useMemo } from "react";
-import { FileText, FlaskConical, Image as ImageIcon, Package, Snowflake } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ChevronDown } from "lucide-react";
+import { WorkspaceFileIcon } from "@/shared/icons/WorkspaceFileIcon";
 
 import { WorkspacePanelHost } from "@/features/file-preview/components/WorkspacePanelHost";
 import { useProjectTruthSession } from "@/features/research-state/hooks/useProjectTruthSession";
@@ -14,8 +15,8 @@ import { useWorkspacePanel } from "@/stores/workspace-panel";
 import { useProjectCatalog } from "../hooks/useCatalog";
 import { artifactKindLabel } from "../lib/kind-label";
 import { TIER_ORDER, groupByTier } from "../lib/group-by-tier";
-import { OUTPUT_STATUS_LABEL, outputStatus } from "../lib/output-status";
-import { nodeDisplayName } from "@/features/execution/lib/display-names";
+import { matchesOutput } from "../lib/session-outputs";
+import { OutputDetails, OutputSearch, type OutputProps } from "./OutputDetails";
 import { useT, type Phrase, useLanguage } from "@/shared/i18n";
 
 /**
@@ -48,19 +49,6 @@ const TIER_LABEL: Record<CatalogTier, Phrase> = {
   working: { zh: "过程文件", en: "Working files" },
 };
 
-const TIER_HINT: Record<CatalogTier, Phrase> = {
-  deliverable: { zh: "已交付的论文、图、预注册和结果数据；草稿与待补研究状态单独标明。", en: "Delivered papers, figures, pre-registrations and result data; draft and research gaps are labeled." },
-  output: { zh: "还没定稿的成果，以及作为证据使用的材料。", en: "Outputs not yet finalized, and material used as evidence." },
-  working: { zh: "研究过程中自动生成的记录、快照和日志，一般不需要查看。", en: "Records, snapshots and logs generated automatically during research. You usually don't need to open these." },
-};
-
-function iconFor(entry: CatalogEntry) {
-  if (entry.kind === "figure") return ImageIcon;
-  if (entry.kind.includes("results") || entry.kind.includes("experiment")) return FlaskConical;
-  if (entry.files.some((path) => /\.(zip|tar|gz)$/i.test(path))) return Package;
-  return FileText;
-}
-
 export function ProjectOutputsView({ projectId, sessionId: requestedId }: { projectId: string; sessionId?: string }) {
   const t = useT();
   const workspace = useProjectTruthSession(projectId, requestedId);
@@ -68,11 +56,17 @@ export function ProjectOutputsView({ projectId, sessionId: requestedId }: { proj
   const catalog = useProjectCatalog(projectId, sessionId, !workspace.isLoading);
   const openFile = useWorkspacePanel((state) => state.openFile);
 
+  const [query, setQuery] = useState("");
   const grouped = useMemo(
     () => groupByTier(catalog.data?.entries ?? []),
     [catalog.data],
   );
 
+  const searching = Boolean(query.trim());
+  const results = TIER_ORDER.map(tier => ({
+    tier, entries: searching ? grouped[tier].filter(entry => matchesOutput(entry, query)) : grouped[tier],
+  }));
+  const count = results.reduce((sum, group) => sum + group.entries.length, 0);
   return (
     <WorkspacePanelHost projectId={projectId} mainClassName="project-outputs-main">
       {workspace.isLoading || (catalog.isLoading && !catalog.data) ? (
@@ -83,12 +77,20 @@ export function ProjectOutputsView({ projectId, sessionId: requestedId }: { proj
         <p className="muted">{t({ zh: "还没有研究成果。助手在会话中生成成果后，会显示在这里。", en: "No research outputs yet. Outputs the assistant creates in a session will appear here." })}</p>
       ) : (
         <div className="project-outputs">
-          {TIER_ORDER.map((tier) => (
+          <div className="project-outputs-tools">
+            <OutputSearch query={query} onChange={setQuery} />
+            <span role="status">{t({ zh: "共 {n} 项", en: "Items: {n}" }, { n: count })}</span>
+          </div>
+          {!count && <p className="session-outputs-empty">
+            {t({ zh: "没有匹配的成果。", en: "No matching outputs." })}
+            <button type="button" onClick={() => setQuery("")}>{t({ zh: "清除搜索", en: "Clear search" })}</button>
+          </p>}
+          {results.map(({ tier, entries }) => (
             <TierSection
               projectId={projectId} sessionId={sessionId}
               key={tier}
               tier={tier}
-              entries={grouped[tier]}
+              entries={entries} searching={searching}
               onOpenFile={(path) => openFile({ projectId, sessionId, path })}
             />
           ))}
@@ -99,81 +101,45 @@ export function ProjectOutputsView({ projectId, sessionId: requestedId }: { proj
 }
 
 function TierSection({
-  tier,
-  entries,
-  onOpenFile,
-  projectId, sessionId,
-}: {
-  projectId: string; sessionId: string;
+  tier, entries, searching, onOpenFile, projectId, sessionId,
+}: Omit<OutputProps, "entry"> & {
   tier: CatalogTier;
   entries: CatalogEntry[];
-  onOpenFile: (path: string) => void;
+  searching: boolean;
 }) {
   const t = useT();
-  if (entries.length === 0 && tier === "working") return null;
-  // 交付物默认展开：那是用户来这一页要看的东西。过程文件默认收起。
-  const open = tier !== "working";
+  if (!entries.length) return null;
+  const open = tier !== "working" || searching;
   return (
     <details className={`project-outputs-tier is-${tier}`} open={open}>
-      <summary>
-        <span>{t(TIER_LABEL[tier])}</span>
-        <small>{entries.length}</small>
-      </summary>
-      <p className="project-outputs-hint">{t(TIER_HINT[tier])}</p>
-      {entries.length === 0 ? (
-        <p className="muted">{t({ zh: "这一组还没有内容。", en: "Nothing here yet." })}</p>
-      ) : (
-        <ul className="project-outputs-list">
-          {entries.map((entry) => (
-            <OutputRow projectId={projectId} sessionId={sessionId} key={entry.recordPath} entry={entry} onOpenFile={onOpenFile} />
-          ))}
-        </ul>
-      )}
+      <summary><ChevronDown size={16} aria-hidden />{t(TIER_LABEL[tier])}<small>{entries.length}</small></summary>
+      <ul className="project-outputs-list">
+        {entries.map((entry) => (
+          <OutputRow projectId={projectId} sessionId={sessionId} key={entry.recordPath} entry={entry} onOpenFile={onOpenFile} />
+        ))}
+      </ul>
     </details>
   );
 }
 
-function OutputRow({
-  entry,
-  onOpenFile,
-  projectId, sessionId,
-}: {
-  projectId: string; sessionId: string;
-  entry: CatalogEntry;
-  onOpenFile: (path: string) => void;
-}) {
+function OutputRow(props: OutputProps) {
+  const { entry, onOpenFile, projectId, sessionId } = props;
   const t = useT();
   const lang = useLanguage();
-  const Icon = iconFor(entry);
-  const kind = artifactKindLabel(entry.kind, lang);
-  const status = outputStatus(entry);
   return (
     <li className="project-outputs-row">
-      <Icon size={14} />
-      <div className="project-outputs-identity">
-        <strong>{entry.name}</strong>
-        <small>
-          {kind} · v{entry.version}
-          {entry.ownerNode ? ` · ${nodeDisplayName(entry.ownerNode, lang)}` : ""}
-          {status !== "working" ? ` · ${t(OUTPUT_STATUS_LABEL[status])}` : ""}
-        </small>
-      </div>
-      {status === "finalized" && <Snowflake size={12} className="project-outputs-frozen" />}
-      <div className="project-outputs-files">
-        {/* 点得开的东西排在前面（后端已按可呈现性排过序）。记录本身放最后 ——
-            用户要的是论文，不是那份 JSON 信封。 */}
+      <OutputDetails {...props} kind={artifactKindLabel(entry.kind, lang)} />
+      <div className="output-actions">
         {entry.files.map((path) => (
-          <button key={path} type="button" onClick={() => onOpenFile(path)} title={path}>
-            {path.split("/").pop()}
+          <button className="output-file" key={path} type="button" onClick={() => onOpenFile(path)} title={path}>
+            <WorkspaceFileIcon path={path} /><span>{path.split("/").pop()}</span>
           </button>
         ))}
-        <button
-          type="button"
-          className="is-record"
-          onClick={() => onOpenFile(entry.recordPath)}
-          title={entry.recordPath}
-        >{t({ zh: "记录", en: "Record" })}</button>
-        <FeedbackButton target={outputTarget(projectId, sessionId, entry)} />
+        {entry.recordPath && <button type="button" className="output-record"
+          onClick={() => onOpenFile(entry.recordPath)} title={entry.recordPath}>
+          {t({ zh: "记录", en: "Record" })}
+        </button>}
+        <FeedbackButton compact target={outputTarget(projectId, sessionId, entry)} />
       </div>
     </li>
   );

@@ -110,3 +110,22 @@ def test_budget_shared_across_parent_child_and_thread_safe(tmp_path):
     assert len(succeeded) == 2
     assert len(exhausted) == 4
     assert resource_budget.usage(parent)["active_jobs"] == 2
+
+
+def test_dispatch_and_reassessment_keep_reservations_and_cannot_expand_an_active_run(tmp_path):
+    from types import SimpleNamespace
+
+    import platform_runtime
+    from core import offline_resources
+
+    state = State.new("_orchestrator", tmp_path)
+    session = SimpleNamespace(state=state)
+    platform_runtime._apply_request_scope(session, {"resource_budget": {"core_hours": 16}})
+    child = State.new("experiment", tmp_path)
+    resource_budget.inherit(child, state)
+    assert resource_budget.reserve(child, job_key="j", cores=2, walltime_hours=3) is None
+    for cap in [12, 24]:
+        platform_runtime._apply_request_scope(session, {"resource_budget": {"core_hours": cap}})
+        assert offline_resources.snapshot(state)["jobs"]["budget_remaining"]["core_hours"] == 6
+    exhausted = resource_budget.reserve(child, job_key="j2", cores=4, walltime_hours=2)
+    assert exhausted and exhausted["kind"] == "core_hours"

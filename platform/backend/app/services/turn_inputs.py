@@ -73,9 +73,9 @@ def input_status(command: Command) -> str | None:
     return "started" if command.idempotency_key.startswith("input:") else None
 
 
-async def message_statuses(db: AsyncSession, session_id: str, command_ids: set[str]) -> dict:
+async def message_statuses(db: AsyncSession, session_id: str, command_ids: set[str]) -> tuple[dict, dict]:
     if not command_ids:
-        return {}
+        return {}, {}
     rows = await db.execute(
         select(Command, Run.status)
         .outerjoin(Run, Run.id == Command.run_id)
@@ -85,9 +85,11 @@ async def message_statuses(db: AsyncSession, session_id: str, command_ids: set[s
             Command.idempotency_key.startswith("input:"),
         )
     )
-    result = {}
+    result, retries = {}, {}
     for command, run_status in rows:
         status = input_status(command)
+        if command.kind == PENDING and command.payload.get("routeWaiting"):
+            retries[command.id] = command.payload["routeWaiting"]["attempt"]
         if (
             command.kind == STEER
             and run_status in TERMINAL
@@ -95,7 +97,7 @@ async def message_statuses(db: AsyncSession, session_id: str, command_ids: set[s
         ):
             status = "unconfirmed"
         result[command.id] = status
-    return result
+    return result, retries
 
 
 async def lock_inputs(db: AsyncSession, session: SessionProjection):
@@ -500,6 +502,8 @@ async def interject_queued(db, session, user, command_id, run_id):
         raise HTTPException(409, "This input is already being processed")
     if command.payload.get("uploadIds"):
         raise HTTPException(409, "Queued attachments require research selection")
+    if command.payload.get("routeWaiting"):
+        raise HTTPException(409, "Pending research selection cannot be bypassed")
     key = (session.project_id, session.session_id)
     binding = runtime.live_binding(*key)
     if not (binding and binding.run_id == run_id and runtime.is_occupied(*key)):

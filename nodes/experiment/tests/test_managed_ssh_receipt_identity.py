@@ -35,8 +35,10 @@ def scenario(tmp_path, monkeypatch):
     async def bridge(current, action, params):
         facts["calls"].append(action)
         if action == "list":
-            return {"status": "success", "resources": [{"id": RESOURCE,
-                    "provider": "ssh", "resource_type": "compute", "is_enabled": True}]}
+            if facts.get("disabled") and params.get("cleanup_resource_id") != RESOURCE:
+                return {"status": "success", "resources": []}
+            return {"status": "success", "resources": [{"id": RESOURCE, "endpoint": facts.get("endpoint"),
+                    "provider": "ssh", "resource_type": "compute", "is_enabled": not facts.get("disabled")}]}
         if action == "probe":
             return {"status": "success", "isolation": {"process_group": True, "walltime": True}}
         assert params["resource_id"] == RESOURCE
@@ -75,6 +77,8 @@ def scenario(tmp_path, monkeypatch):
                     "state": "running", "pid": 123,
                 }
         record = deepcopy(facts["record"])
+        if action == "lookup" and facts.get("rebind_on_lookup"):
+            facts["endpoint"] = "second.invalid"
         if facts["redact"]:
             record["command"] = record["command"].replace("fixture-user", "<redacted>")
             record["cwd"] = record["cwd"].replace("remote", "<redacted>")
@@ -165,6 +169,50 @@ async def test_failed_collection_retries_the_frozen_job_without_resubmission(sce
 
 
 @pytest.mark.asyncio
+async def test_reconnect_during_lookup_does_not_freeze_another_hosts_outputs(scenario):
+    state, facts = scenario
+    facts.update(output_bytes=b"original frozen result\n", endpoint="first.invalid")
+    assert (await submit(state, output_paths=["logs/result.txt"]))["state"] == "running"
+    finish(facts)
+    facts.update(rebind_on_lookup=True)
+    facts["calls"].clear()
+    blocked = await status(state)
+    assert blocked["reason"] == "ssh_resource_binding_changed" and blocked["do_not_resubmit"]
+    assert not set(facts["calls"]).intersection({"exec", "get"})
+    assert not any(r["kind"] == "job_terminal" for r in ledger.open_ledger(state).records())
+    facts.update(endpoint="first.invalid", rebind_on_lookup=False)
+    recovered = await status(state)
+    assert recovered["state"] == "succeeded" and recovered["output_collection"]["status"] == "complete"
+    assert facts["physical_starts"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_local", [True, False])
+async def test_frozen_job_uses_local_mirror_but_never_downloads_from_rebound_host(scenario, already_local):
+    state, facts = scenario
+    facts.update(output_bytes=b"original frozen result\n", endpoint="first.invalid")
+    assert (await submit(state, output_paths=["logs/result.txt"]))["state"] == "running"
+    finish(facts)
+    facts["get_fault"] = None if already_local else "offline"
+    first = await status(state)
+    assert first["output_collection"]["status"] == ("complete" if already_local else "partial")
+    facts.update(endpoint="second.invalid", get_fault=None)
+    facts["calls"].clear()
+    resumed = await status(state)
+    assert resumed["terminal_settlement"] == first["terminal_settlement"]
+    assert not set(facts["calls"]).intersection({"get", "exec", "lookup", "submit"})
+    if already_local:
+        assert resumed["output_collection"]["files"] == first["output_collection"]["files"]
+        assert not facts["calls"]
+    else:
+        assert resumed["output_collection"]["status"] == "partial"
+        assert "ssh_resource_binding_changed" in resumed["output_collection"]["unavailable"][0]["reason"]
+    facts["endpoint"] = "first.invalid"
+    assert (await status(state))["output_collection"]["status"] == "complete"
+    assert facts["physical_starts"] == 1
+
+
+@pytest.mark.asyncio
 async def test_existing_modified_local_mirror_is_reported_without_overwrite(scenario):
     from pathlib import Path
     state, facts = scenario
@@ -179,3 +227,23 @@ async def test_existing_modified_local_mirror_is_reported_without_overwrite(scen
     assert not repeated['output_collection']['files']
     assert local.read_bytes() == b'user changed this mirror'
     assert facts['calls'].count('get') == facts['physical_starts'] == 1
+
+
+@pytest.mark.asyncio
+async def test_terminal_observation_survives_disable_until_outputs_can_be_collected(scenario):
+    state, facts = scenario
+    facts["output_bytes"] = b"result"
+    assert (await submit(state, output_paths=["logs/result.txt"]))["state"] == "running"
+    finish(facts)
+    facts["disabled"] = True
+    facts["calls"].clear()
+    pending = await status(state)
+    assert pending["state"] == "succeeded" and pending["do_not_resubmit"]
+    assert not pending["terminal_settlement"]["settled"]
+    assert not set(facts["calls"]).intersection({"exec", "get"})
+    assert not any(r["kind"] == "job_terminal" for r in ledger.open_ledger(state).records())
+    facts["disabled"] = False
+    recovered = await status(state)
+    assert recovered["terminal_settlement"]["settled"]
+    assert recovered["output_collection"]["status"] == "complete"
+    assert facts["physical_starts"] == 1

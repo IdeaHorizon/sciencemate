@@ -23,12 +23,14 @@ export function FeedbackHost() {
   return context ? <FeedbackDialog {...context} close={() => useDraft.setState({ context: undefined })} /> : null;
 }
 
-export function FeedbackButton({ target, version }: FeedbackContext) {
+export function FeedbackButton({ target, version, compact }: FeedbackContext & { compact?: boolean }) {
   const t = useT();
+  const label = t({ zh: "反馈问题", en: "Report a problem" });
   return <button type="button" className="feedback-action" aria-haspopup="dialog"
+    aria-label={compact ? label : undefined} title={compact ? label : undefined}
     onClick={() => openFeedback({ target, version })}>
     <MessageSquareWarning size={13} aria-hidden />
-    {t({ zh: "反馈问题", en: "Report a problem" })}
+    {!compact && label}
   </button>;
 }
 

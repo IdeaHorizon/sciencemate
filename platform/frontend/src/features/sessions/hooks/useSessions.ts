@@ -121,8 +121,9 @@ export function useSessionProjectTree(
   projectId: string,
   sessionId: string,
   paths: readonly string[],
+  active = true,
 ) {
-  const enabled = !!projectId;
+  const enabled = !!projectId && active;
   return useQuery({
     queryKey: qk.sessionProjectTree(projectId, sessionId, paths),
     queryFn: ({ signal }) => readTreeLevels(paths,

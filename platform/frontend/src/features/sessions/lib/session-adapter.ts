@@ -61,6 +61,7 @@ export interface CanonicalMessagePayload {
   content: string;
   commandId?: string | null;
   inputStatus?: string | null;
+  routeRetry?: number;
   runId?: string | null;
   offerId?: string | null;
   createdAt: string;
@@ -299,6 +300,7 @@ export function adaptCanonicalMessages(messages: CanonicalMessagePayload[]): Ses
       content: message.content,
       commandId: message.commandId ?? null,
       inputStatus: message.inputStatus,
+      ...(message.routeRetry ? { routeRetry: message.routeRetry } : {}),
       runId: message.runId ?? null,
       offerId: message.offerId ?? null,
       createdAt: message.createdAt,

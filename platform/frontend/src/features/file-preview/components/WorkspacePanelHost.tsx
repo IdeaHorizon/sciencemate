@@ -48,7 +48,7 @@ export type WorkspacePanelHostProps = {
   /** 会话页提供；文件页没有这一栏。 */
   researchTab?: { render: () => ReactNode };
   outputsTab?: { render: (active: boolean) => ReactNode };
-  filesTab?: { render: () => ReactNode };
+  filesTab?: { render: (active: boolean) => ReactNode };
   progressTab?: { render: () => ReactNode };
   memoryTab?: { render: () => ReactNode };
   /**
@@ -308,6 +308,12 @@ export function WorkspacePanelHost({
                   {outputsTab.render(resolvedTabId === OUTPUTS_TAB_ID)}
                 </div>
               )}
+              {/* Preserve expanded folders and scroll position while previewing a file. */}
+              {filesTab && sectionTabId === FILES_TAB_ID && (
+                <div className="workspace-panel-files" hidden={resolvedTabId !== FILES_TAB_ID}>
+                  {filesTab.render(resolvedTabId === FILES_TAB_ID)}
+                </div>
+              )}
               {activeFile ? (
                 <FilePreview
                   // key 让换文件时组件重建：不重建的话上一份 blob 的 object
@@ -318,8 +324,6 @@ export function WorkspacePanelHost({
                   runId={activeFile.runId}
                   path={activeFile.path}
                 />
-              ) : resolvedTabId === FILES_TAB_ID ? (
-                filesTab?.render()
               ) : resolvedTabId === PROGRESS_TAB_ID ? (
                 progressTab?.render()
               ) : resolvedTabId === MEMORY_TAB_ID ? (

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import HARNESS_HOME_VARIABLE, data_root, settings, the_data_root, the_org_home, the_projects_home
@@ -895,6 +895,7 @@ async def reattach_session(
     session.legacy_research_worker = row.get("supports_continuous_research") is not True
     session.supports_science_goal = row.get("supports_science_goal") is True
     session.supports_mount_identity = row.get("supports_mount_identity") is True
+    session.supports_idle_retirement = row.get("supports_idle_retirement") is True
     activity = read_worker_activity(project_id, session_id)
     if activity is None:
         # 老 worker（不写活动文件）：退回 status 探针。它跑轮中答不上来，
@@ -1093,6 +1094,7 @@ async def _probe_worker_status(session: _ProjectHarnessSession) -> dict | None:
         session.legacy_research_worker = status.get("supports_continuous_research") is not True
         session.supports_science_goal = status.get("supports_science_goal") is True
         session.supports_mount_identity = status.get("supports_mount_identity") is True
+        session.supports_idle_retirement = status.get("supports_idle_retirement") is True
         return status
     except (HarnessSessionError, OSError, asyncio.IncompleteReadError):
         return None
@@ -1392,9 +1394,14 @@ class _ProjectHarnessSession:
         self.legacy_research_worker = False
         self.supports_science_goal = False
         self.supports_mount_identity = False
+        self.supports_idle_retirement = False
+        self._last_use = time.monotonic()
+        self._idle_retirement: asyncio.Task | None = None
+        self._idle_exit_unconfirmed = False
         self.science_goal: dict | None = None
         #: 模型命令在哪里跑（`project_configs.execution_target`），随每条请求送到 worker。
         self.execution_target: str = "local"
+        self.resource_budget: dict | None = None
         #: 结构化项目最终交付目标（#1528），随每条请求送到 worker。
         self.deliverable_target: dict | None = None
 
@@ -1440,6 +1447,8 @@ class _ProjectHarnessSession:
                 self.session_id,
             )
         self.execution_target = str(getattr(autonomy, "execution_target", "") or "local")
+        budget = getattr(autonomy, "resource_budget", None)
+        self.resource_budget = dict(budget) if budget else None
         dt = getattr(autonomy, "deliverable_target", None)
         self.deliverable_target = dict(dt) if isinstance(dt, dict) else None
 
@@ -1494,7 +1503,46 @@ class _ProjectHarnessSession:
         try:
             yield self
         finally:
+            self._last_use = time.monotonic()
             self._operation_lock.release()
+
+    def _idle_candidate(self, cutoff: float) -> bool:
+        return (
+            getattr(self, "supports_idle_retirement", False) and self._last_use <= cutoff
+            and self._idle_retirement is None and not self.conversation_in_flight
+            and not self._pending and not self._conversation_request_id
+            and not self.inflight_request_id and not self.paused and not self.pause_id
+            and self.binding is None and self.private_runtime_root is None
+            and bool(self.spawn_token) and self.channel.usable and self.alive
+        )
+
+    async def _retire_idle(self) -> bool:
+        # Never use terminate() here. Explicit termination is allowed to stop
+        # work and force-kill on timeout. Idle collection has neither privilege.
+        self._idle_exit_unconfirmed = True
+        reply = await self._rpc_locked(
+            {"op": "retire_idle", "request_id": f"idle-{uuid4().hex}"},
+            terminal_types={"retained", "terminated"},
+            on_progress=_noop_callback, on_protocol_event=_noop_callback,
+            timeout_seconds=10, conversation=False, include_binding=False,
+        )
+        if reply.get("type") != "terminated":
+            self._idle_exit_unconfirmed = False
+            logger.info("Worker %s retained (%s)", self.session_id, reply.get("reason"))
+            return False
+        # Wait for the old socket and single-writer lock to disappear before
+        # another turn can start a replacement at the same address.
+        if not await self.worker.wait_exit(_GRACEFUL_EXIT_WAIT_S):
+            logger.warning("Idle worker %s has not exited yet", self.session_id)
+            return False
+        self._idle_exit_unconfirmed = False
+        self.closed = True
+        self.channel.close()
+        self.worker.release()
+        await self._cancel(self._reader)
+        await self._cancel(self.stderr_task)
+        self._provider_secrets = []
+        return True
 
     def _redact(self, text: str) -> str:
         """把**任何一个**角色凭据从要交给人看的文本里抹掉。
@@ -1684,6 +1732,11 @@ class _ProjectHarnessSession:
         conversation: bool = True,
         include_binding: bool = True,
     ) -> dict:
+        if getattr(self, "supports_idle_retirement", False):
+            if self._idle_retirement is not None and payload.get("op") != "retire_idle":
+                raise HarnessSessionStaleError("The idle worker is closing")
+            if self._idle_exit_unconfirmed and payload.get("op") not in {"retire_idle", "status"}:
+                raise HarnessSessionStaleError("Idle exit has not been reconciled")
         if not self.alive or not getattr(self.channel, "usable", False):
             error = await self._closed_control_error()
             # This is the only boundary where we know no write was attempted.
@@ -1716,6 +1769,7 @@ class _ProjectHarnessSession:
             **({"science_goal": payload.get("science_goal") or self.science_goal}
                if self.science_goal else {}),
             "execution_target": self.execution_target,
+            **({"resource_budget": dict(self.resource_budget)} if self.resource_budget else {}),
             **({"deliverable_target": dict(self.deliverable_target)} if self.deliverable_target else {}),
         }
         if include_binding and self.binding is not None:
@@ -1791,6 +1845,7 @@ class _ProjectHarnessSession:
         try:
             yield queue
         finally:
+            self._last_use = time.monotonic()
             self._pending.pop(request_id, None)
             self._ingest_errors.pop(request_id, None)
             if conversation and self._conversation_request_id == request_id:
@@ -2176,6 +2231,7 @@ class _ProjectHarnessSession:
             self.legacy_research_worker = ready.get("supports_continuous_research") is not True
             self.supports_science_goal = ready.get("supports_science_goal") is True
             self.supports_mount_identity = ready.get("supports_mount_identity") is True
+            self.supports_idle_retirement = ready.get("supports_idle_retirement") is True
             if int(ready.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
                 await self._kill()
                 raise HarnessSessionError(
@@ -2502,6 +2558,8 @@ class _ProjectHarnessSession:
         self.paused = True
 
     async def terminate(self) -> None:
+        if self._idle_retirement is not None:
+            await asyncio.shield(self._idle_retirement)
         try:
             await asyncio.wait_for(self._operation_lock.acquire(), timeout=5)
         except TimeoutError:
@@ -2575,6 +2633,8 @@ class _ProjectHarnessSession:
         也不该销毁研究。老 stdio worker（`_PipeChannel`）没有可接回的命令面：
         关掉 stdin 就是 EOF，它跑完队列自己退场（P0-3），这里同样不杀。
         """
+        if self._idle_retirement is not None:
+            await asyncio.shield(self._idle_retirement)
         if self.closed:
             return
         self.closed = True
@@ -2626,6 +2686,95 @@ class HarnessSessionManager:
             Callable[[AppRunBinding], Awaitable[None]] | None
         ) = None
         self._adoption_handler: Callable[[_ProjectHarnessSession], None] | None = None
+
+    @asynccontextmanager
+    async def _registry_for(self, key: str):
+        # Only callers for this key wait behind a snapshot and process exit.
+        # A cancelled request must not cancel a retirement already on the wire.
+        while True:
+            async with self._registry_lock:
+                session = self._sessions.get(key)
+                retiring = getattr(session, "_idle_retirement", None)
+                if retiring is None and not (
+                    getattr(session, "_idle_exit_unconfirmed", False) and session.alive
+                ):
+                    yield
+                    return
+            if retiring is not None:
+                await asyncio.shield(retiring)
+            else:
+                # An acknowledgement may be lost after delivery. A status reply
+                # on this same ordered channel proves retirement was declined.
+                # Never dispatch a new turn into an exit still in progress.
+                status = await _probe_worker_status(session)
+                if status and status.get("spawn_token") == session.spawn_token:
+                    session._idle_exit_unconfirmed = False
+                elif session.alive:
+                    raise HarnessSessionStaleError("Could not confirm idle worker state")
+
+    async def _collect_one(self, key: str, session: _ProjectHarnessSession, cutoff: float) -> bool:
+        try:
+            activity = await asyncio.to_thread(
+                read_worker_activity, session.project_id, session.session_id
+            )
+            if (activity is None or activity.state != "idle" or activity.turn_id
+                    or activity.app_binding or activity.spawn_token != session.spawn_token):
+                return False
+            # A spawn or shutdown may hold this lock for a long time.
+            # Collection is optional and can defer to the next tick.
+            if self._registry_lock.locked():
+                return False
+            async with self._registry_lock:
+                # A claim, a new control RPC or a replacement may have won
+                # during disk I/O. Recheck before reserving the worker.
+                if self._sessions.get(key) is not session or not session._idle_candidate(cutoff):
+                    return False
+                session._idle_retirement = asyncio.current_task()
+            try:
+                if not await session._retire_idle():
+                    return False
+                if self._sessions.get(key) is session:
+                    self._sessions.pop(key)
+                return True
+            finally:
+                session._idle_retirement = None
+        except Exception:
+            logger.warning("Could not retire idle session %s", key, exc_info=True)
+            return False
+
+    async def collect_idle_sessions(self) -> int:
+        timeout = settings.harness_session_idle_seconds
+        if timeout <= 0:
+            return 0
+        cutoff = time.monotonic() - timeout
+        candidates = [
+            (key, session) for key, session in self._sessions.items()
+            if session._idle_candidate(cutoff)
+        ]
+        # Leave executor capacity for active research even on a large server.
+        slots = asyncio.Semaphore(4)
+
+        async def collect(key, session):
+            async with slots:
+                return await self._collect_one(key, session, cutoff)
+
+        outcomes = await asyncio.gather(*(collect(key, session) for key, session in candidates))
+        return sum(outcomes)
+
+    async def run_idle_collector(self, stop: asyncio.Event) -> None:
+        from app.services.lifecycle import is_shutting_down
+
+        while not stop.is_set() and settings.harness_session_idle_seconds > 0:
+            try:
+                await asyncio.wait_for(stop.wait(), min(30, settings.harness_session_idle_seconds))
+                return
+            except TimeoutError:
+                if stop.is_set() or is_shutting_down():
+                    return
+            try:
+                await self.collect_idle_sessions()
+            except Exception:
+                logger.exception("Could not check idle sessions")
 
     def set_adoption_handler(
         self, handler: Callable[[_ProjectHarnessSession], None] | None
@@ -2797,7 +2946,7 @@ class HarnessSessionManager:
         key = self._key(project_id, session_id)
         reasoning_backend(role_bindings)  # 缺主模型立刻报，别拖到 spawn
         platform_context_hash = _snapshot_hash(platform_context_snapshot)
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             if str(project_id) in getattr(self, "_retiring_projects", set()):
                 raise RuntimeError("Project deletion is in progress; no worker may be started")
             existing = self._sessions.get(key)
@@ -2884,7 +3033,7 @@ class HarnessSessionManager:
         the_real_entry` 从真入口（`mark_orphaned_harness_runs(reap_workers=True)`）
         钉住。
         """
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             adopted = await self._adopt_locked(
                 project_id, session_id, owner_user_id=owner_user_id
             )
@@ -2966,7 +3115,7 @@ class HarnessSessionManager:
         `claim()` 持有 —— 于是 `is_occupied()` 在接回期间为真，`chat.py` 对这个
         会话的新消息走插话而不是开新轮，和它当初由上一个后端发起时一模一样。
         """
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             session = self._sessions.get(self._key(project_id, session_id))
             if not session or not session.alive:
                 raise HarnessSessionStaleError("The Harness worker to rejoin is no longer alive")
@@ -2996,7 +3145,9 @@ class HarnessSessionManager:
         这时直接把磁盘上的对话记录清掉即可（由调用方做），这里如实返回
         没有活运行时。
         """
-        session = self._sessions.get(self._key(project_id, session_id))
+        key = self._key(project_id, session_id)
+        async with self._registry_for(key):
+            session = self._sessions.get(key)
         if session is None or not session.alive:
             return {"status": "no_live_runtime"}
         return await session.reset_conversation()
@@ -3065,7 +3216,7 @@ class HarnessSessionManager:
     ) -> None:
         """Management RPC, without waiting for or consuming the active turn."""
         # If a worker is starting, let it register before the immediate update.
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             session = self.science_goal_worker(project_id, session_id)
         if session is None:
             return
@@ -3474,7 +3625,7 @@ class HarnessSessionManager:
         sandbox_attempt: RunAttempt | None = None,
         research_deadline: dict | None = None,
     ) -> dict:
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             session = self._sessions.get(self._key(project_id, session_id))
             if not session or not session.alive:
                 raise HarnessSessionStaleError(
@@ -3570,7 +3721,7 @@ class HarnessSessionManager:
 
     async def retire_idle_for_workspace_migration(self, project_id: str, session_id: str, owner_user_id: str) -> None:
         """Retire an idle legacy process; live turns and pending questions survive."""
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             key = self._key(project_id, session_id)
             existing = self._sessions.get(key)
             if existing is None:
@@ -3585,7 +3736,7 @@ class HarnessSessionManager:
 
     async def terminate_session(self, project_id: str, session_id: str) -> None:
         """Terminate a single session's worker (if running) without retiring sibling sessions."""
-        async with self._registry_lock:
+        async with self._registry_for(self._key(project_id, session_id)):
             key = self._key(project_id, session_id)
             existing = self._sessions.get(key)
             if existing is None:
@@ -3777,6 +3928,18 @@ async def mark_orphaned_harness_runs(
     if run_ids is not None and not run_ids:
         return 0
     query = select(Run).where(Run.status.in_(_STATES_REQUIRING_LIVE_RUNTIME))
+    if reap_workers:
+        # The session, not a historical projection or a child, owns one
+        # worker. Rank *all* roots before filtering active statuses. Otherwise
+        # a completed turn would expose an older running row on every boot.
+        roots = select(
+            Run.id,
+            func.row_number().over(
+                partition_by=(Run.tenant_id, Run.project_id, Run.session_id),
+                order_by=(Run.created_at.desc(), Run.id.desc()),
+            ).label("position"),
+        ).where(Run.parent_run_id.is_(None)).subquery()
+        query = query.where(Run.id.in_(select(roots.c.id).where(roots.c.position == 1)))
     if exclude_project_ids:
         # An unreadable workspace catalogue leaves the worker location unknown.
         query = query.where(Run.project_id.not_in(exclude_project_ids))
@@ -3799,7 +3962,9 @@ async def mark_orphaned_harness_runs(
             # 发起者 → 创建者。
             projection = await db.scalar(
                 select(SessionProjection).where(
-                    SessionProjection.session_id == candidate.session_id
+                    SessionProjection.tenant_id == candidate.tenant_id,
+                    SessionProjection.project_id == candidate.project_id,
+                    SessionProjection.session_id == candidate.session_id,
                 )
             )
             owner = (
@@ -3917,6 +4082,22 @@ async def mark_orphaned_harness_runs(
                 if (_now - _created).total_seconds() < _liveness.ACTIVITY_LEASE_SECONDS:
                     continue
         if reap_workers:
+            # A repeated observation must not advance updated_at or reap
+            # the session process again. A new attempt or failed cleanup
+            # still needs reconciliation.
+            observation = {
+                "attempt": _latest_attempt.id if _latest_attempt else None,
+                "status": run.status,
+            }
+            open_attempt = _latest_attempt is not None and _latest_attempt.status in (
+                AttemptStatus.RUNNING, AttemptStatus.RELEASED,
+            )
+            if (
+                summary.get("reconciledOnRestart") == observation
+                and not summary.get("staleReapError")
+                and not open_attempt
+            ):
+                continue
             from app.services.restart_resume import worker_presence
 
             from app.services.session_event_log import registry_row
@@ -3989,6 +4170,8 @@ async def mark_orphaned_harness_runs(
         # 别的孤儿一个都没标。
         reaped = None
         if reap_workers:
+            run.summary = {**run.summary, "reconciledOnRestart": observation}
+            run.summary.pop("staleReapError", None)
             try:
                 reaped = reap_orphaned_session_worker(run.project_id, run.session_id)
             except Exception as exc:  # noqa: BLE001 — 环境故障是观察，不是退出

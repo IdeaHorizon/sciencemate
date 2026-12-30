@@ -5,7 +5,87 @@ Callers keep original bytes; this module only produces a text view.
 """
 from __future__ import annotations
 
+import asyncio
+import codecs
+import hashlib
+import io
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
+
+_TEXT_BLOCK = 512 * 1024
+_TEXT_BYTES = bytes((9, 10, 12, 13, *range(32, 256)))
+
+
+def _has_binary_controls(raw: bytes) -> bool:
+    return bool(raw.translate(None, _TEXT_BYTES))
+
+
+@dataclass(frozen=True)
+class NumberedPage:
+    lines: list[str]
+    bytes_capped: bool
+    partial_line: bool
+    total_lines: int
+    size: int
+    sha256: str
+
+
+async def numbered_page(
+    source: BinaryIO, *, start: int, limit: int, byte_limit: int
+) -> NumberedPage:
+    """Hash and validate the whole stream, materializing only the requested text.
+
+    The digest authorizes subsequent edits. Even after filling the page we
+    must reject invalid trailing bytes and count all remaining logical lines.
+    """
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), True)
+    digest = hashlib.sha256()
+    selected: list[str] = []
+    total = size = 0
+    remaining = byte_limit
+    partial = capped = False
+    pending = ""
+    terminated = False
+    while True:
+        raw = source.read(_TEXT_BLOCK)
+        if _has_binary_controls(raw):
+            raise ValueError("Binary bytes cannot be read as UTF-8 text")
+        digest.update(raw)
+        text = decoder.decode(raw if size else raw.removeprefix(codecs.BOM_UTF8), final=not raw)
+        size += len(raw)
+        if text:
+            terminated = text.endswith("\n")
+        # The old line reader counts a BOM-only file as one empty line.
+        if not raw and size and not terminated:
+            text += "\n"
+        breaks = text.count("\n")
+        if not capped and total < start + limit and total + breaks >= start:
+            parts = text.split("\n", min(breaks, start + limit - total))
+            for i in range(max(0, start - total), len(parts) - 1):
+                prefix = f"{total + i + 1}\t"
+                line = pending + parts[i]
+                encoded = line.encode("utf-8")
+                pending = ""
+                room = remaining - len(prefix) - bool(selected)
+                if len(encoded) > room:
+                    capped = True
+                    if not selected:
+                        partial = True
+                        fragment = encoded[:max(0, room)].decode("utf-8", errors="ignore")
+                        selected.append(prefix + fragment)
+                    break
+                selected.append(prefix + line)
+                remaining = room - len(encoded)
+            if not capped and total + breaks < start + limit:
+                # A single line can be gigabytes long. One extra character is
+                # enough to distinguish an exact fit from a truncated prefix.
+                pending = (pending + parts[-1])[:byte_limit + 1]
+        total += breaks
+        if not raw:
+            return NumberedPage(selected, capped, partial, total, size, digest.hexdigest())
+        if len(raw) == _TEXT_BLOCK:
+            await asyncio.sleep(0)
 
 
 def file_revision(path: Path) -> tuple[str, int, int, int, int, int] | None:
@@ -37,11 +117,10 @@ def media_type(raw: bytes) -> str:
         return "image/webp"
     if sample.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
         return "text/plain"
-    if b"\x00" in sample or any(c < 32 and c not in (9, 10, 12, 13) for c in sample):
+    if _has_binary_controls(sample):
         return "application/octet-stream"
     try:
         # A sample can end inside a valid UTF-8 character.
-        import codecs
         codecs.getincrementaldecoder("utf-8-sig")().decode(sample, final=False)
     except UnicodeDecodeError:
         return "application/octet-stream"

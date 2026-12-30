@@ -178,3 +178,41 @@ def sse_response(
         media_type=SSE_MEDIA_TYPE,
         headers=merged,
     )
+
+
+class BinaryDownload(StreamingResponse):
+    """A progress-prefixed binary stream cannot append an SSE reconnect frame.
+
+    Race the entire transfer against shutdown and disconnect, even on ASGI 2.4
+    where a stalled producer might otherwise never notice a closed client.
+    Always join the producer, including a disconnect during send after yield.
+    """
+
+    def __init__(self, source: AsyncIterator[bytes], *, media_type: str):
+        super().__init__(
+            source, media_type=media_type,
+            headers={**_DEFAULT_HEADERS, "Cache-Control": "no-store, no-transform"},
+        )
+
+    async def __call__(self, scope, receive, send):
+        async def transfer():
+            try:
+                await self.stream_response(send)
+            finally:
+                await _aclose(self.body_iterator)
+
+        sending = asyncio.create_task(transfer())
+        tasks = {
+            sending,
+            asyncio.create_task(self.listen_for_disconnect(receive)),
+            asyncio.create_task(wait_for_shutdown()),
+        }
+        try:
+            finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if sending in finished:
+                sending.result()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

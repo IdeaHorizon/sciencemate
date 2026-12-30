@@ -80,6 +80,11 @@ def load_versions(state: State) -> list[tuple[int, dict[str, Any]]]:
 
 
 def current_state(state: State) -> dict[str, Any] | None:
+    if worktree := getattr(state, "project_worktree", None):
+        from core.research_state_reader import latest
+
+        found = latest(worktree, state=state)
+        return found[1] if found else None
     versions = load_versions(state)
     if research_issues.enabled(state):
         versions = research_issues.scoped_versions(state, versions)
@@ -314,7 +319,9 @@ async def _update_research_state(
     ongoing = research_issues.enabled(state)
     if not ongoing and (issue_updates is not None or direction_updates is not None):
         return {"status": "error", "error": "更新研究缺口与探索方向仅适用于持续科研。"}
-    versions = load_versions(state)
+    from core.research_state_reader import metadata_versions
+
+    versions = metadata_versions(state)
     # One global revision sequence, with a separate scientific lineage per study.
     version = versions[-1][0] + 1 if versions else 1
     prior = research_issues.scoped_versions(state, versions) if ongoing else versions

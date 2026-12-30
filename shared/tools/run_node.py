@@ -3045,6 +3045,10 @@ def _finish_child(
                     out["research_followup"] = advice
         if next_step:
             out["research_followup"] = next_step + "\n" + out.get("research_followup", "")
+    if dispatch_id and (state.hook_state.get("autonomy_mode") == "continuous_research"
+                        or state.hook_state.get("continuous_research_context") is True):
+        from core.scoped_review import observe
+        observe(state, node_inputs, out, goal=study_goal_digest)
     child_dispatch.finished(state, dispatch_id, out)
     return out
 
@@ -3333,7 +3337,7 @@ _HANDOFF_FIELDS = (
     "review_started",
     "next_action",
     "stopped_author",
-    "study_comparison_result",
+    "study_comparison_result", "evidence_check", "evidence_review",
     "returned_assessment", "reader_document", "deliverable_receipt",
     "review_stage_handoff",
     "project_replan_handoff",

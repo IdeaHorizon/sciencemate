@@ -372,6 +372,7 @@ class SessionMessageOut(ApiModel):
     actor_user_id: str | None
     command_id: str | None
     input_status: str | None = None
+    route_retry: int | None = None
     run_id: str | None
     #: 这条消息就是哪一次呈递（有值时，待答卡片渲染在它的位置上）。
     offer_id: str | None = None
@@ -384,6 +385,7 @@ class SessionInputUpdate(ApiModel):
     sequence: int
     run_id: str | None
     input_status: str | None
+    route_retry: int | None = None
 
 
 class SessionMessagesOut(ApiModel):

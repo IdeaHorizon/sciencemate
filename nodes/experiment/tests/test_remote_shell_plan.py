@@ -1,6 +1,7 @@
 """Compare planned jobs, real Bash effects and the files returned by the agent."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -581,7 +582,9 @@ def test_large_staged_inputs_reuse_the_bounded_reader():
 def test_unavailable_probe_reports_uncertainty_without_changing_exit(tmp_path, missing):
     (tmp_path / "ok").write_bytes(b"printf ok\nexit 7\n")
     if not missing:
-        (tmp_path / "python3").symlink_to("/bin/false")
+        failing_probe = shutil.which("false", path=os.defpath)
+        assert failing_probe
+        (tmp_path / "python3").symlink_to(failing_probe)
     plan = shell_plan.prepare_job("/bin/bash ok")
     probe = shell_plan.target_script(plan, [])
     reason = b"python_unavailable" if missing else b"probe_failed"

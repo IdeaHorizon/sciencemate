@@ -1,0 +1,48 @@
+:global(.ui-toast).card {
+  width: min(364px, calc(100vw - 2 * var(--space-6)));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--color-fg);
+  font-variant-numeric: tabular-nums;
+}
+.row, .heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.row { justify-content: space-between; flex-wrap: wrap; }
+.heading { font-weight: 600; }
+.heading svg, .row strong { color: var(--color-accent); }
+.cancel {
+  padding: 4px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.cancel:hover, .cancel:focus-visible {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+.bar {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--color-accent);
+  border: none;
+  border-radius: 99px;
+  overflow: hidden;
+}
+.bar::-webkit-progress-bar { background: var(--color-border); }
+.bar::-webkit-progress-value {
+  background: var(--color-accent);
+  border-radius: 99px;
+  transition: width 180ms ease;
+}
+.times { color: var(--color-fg-muted); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .bar::-webkit-progress-value { transition: none; }
+}

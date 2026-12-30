@@ -106,7 +106,7 @@ BY_TABLE: dict[str, dict[str, str]] = {
         "harness_overrides": DECISION, "reflection_mode": DECISION,
         "research_intent": DECISION, "notification_channels": DECISION,
         "autonomous_authorized_risk_classes": DECISION,
-        "execution_target": DECISION,
+        "execution_target": DECISION, "resource_budget": DECISION,
         "max_concurrent_branches": DECISION,
         "cycle_soft_limit": DECISION,
         "cycle_hard_limit": DECISION,

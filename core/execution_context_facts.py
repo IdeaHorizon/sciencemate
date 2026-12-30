@@ -37,7 +37,7 @@ import os
 import sys
 from typing import Any
 
-__all__ = ["gather", "render_section", "shell_boundary"]
+__all__ = ["gather", "render_section", "shell_boundary", "execution_options"]
 
 
 def shell_boundary(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -58,15 +58,58 @@ def shell_boundary(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         "host_network_inferred": False,
     }
 
+def execution_options(*, snapshot=None, target=None) -> dict[str, Any]:
+    """Only the bound target is enabled. Listing others grants no authority.
+
+    Use the same isolation results as the launcher. Starting a different
+    distribution for a readiness check would itself cross the binding.
+    """
+    from core import execution_target, isolation
+
+    bound = execution_target.current().spec
+    if snapshot is None:
+        snapshot = isolation.enforcement_snapshot()
+        target = isolation.target_facts()
+    registered = {"local"}
+    inventory = "not_applicable"
+    if sys.platform == "win32":
+        from core.isolation.wsl import registered_distros
+
+        names = registered_distros(timeout=3)
+        inventory = "unknown" if names is None else "listed"
+        for name in names or ():
+            try:
+                registered.add(execution_target.parse(f"wsl:{name}").spec)
+            except execution_target.ExecutionTargetError:
+                continue
+    candidates = {}
+    for spec in sorted(registered | {bound}):
+        active = spec == bound
+        ready = reason = None
+        if active and snapshot.get("target", bound) == spec:
+            reason = snapshot.get("unavailable_reason")
+            if snapshot.get("backend") or reason:
+                ready = "write_boundary" in snapshot.get("enforced", ())
+            if target and target.get("target") == spec:
+                reason = target.get("error") or target.get("reason") or reason
+                if target.get("error") or target.get("write_boundary") is False:
+                    ready = False
+        candidates[spec] = {
+            "registered": True if spec in registered else None if inventory == "unknown" else False,
+            "enabled": active,
+            "write_boundary": ready,
+            "reason": reason,
+        }
+    return {"bound": bound, "automatic_switch": False, "wsl_inventory": inventory,
+            "candidates": candidates}
+
+
 #: 后端特有、由墙决定、模型靠探测要花很多轮才能发现的事实。按后端名查表。
 #: 只写**确定性的**事（这台后端的墙保证如此），不写「可能」「一般」。
 _BACKEND_NOTES: dict[str, tuple[str, ...]] = {
     "win32": (
-        "⛔ `wsl.exe`（以及任何要进 WSL 服务的调用）从这个上下文**不可达**：命令跑在受限"
-        "完整性级别下，这是写边界的设计结果，不是故障。不要探测、不要重试、不要换 "
-        "`cmd.exe` / `powershell.exe` 再试一遍。用户要在 WSL 里跑的任务，如实回答当前版本"
-        "没有为这个项目选 WSL 执行目标（项目设置里可选），可走的路是用户在设置里选一个 "
-        "WSL 发行版，或自己在 WSL 里跑；不要替用户做环境诊断。",
+        "当前 Windows 受限 shell 内的 wsl.exe 不可达。不要探测、不要重试或换 shell。"
+        "交接时注明受限的是当前通道，其他发行版需单独验证。由用户在项目设置选择执行目标。",
         "Windows 原生程序（`whoami.exe` / `cmd.exe` / `powershell.exe`）写出的 CP936 / UTF-16LE "
         "平台已转成 UTF-8 交给你，不用 `od` / `iconv` 试编码；只有**重定向进文件**的原始字节仍是"
         "原编码，读那种文件才需要 `iconv -f CP936 -t UTF-8`（或 `-f UTF-16LE`）。",
@@ -149,15 +192,24 @@ def gather(*, snapshot: dict[str, Any] | None = None, platform: str | None = Non
             target = target_facts()
         except Exception as exc:  # pragma: no cover - 观察层兜底
             target = {"target": "?", "error": f"{exc.__class__.__name__}: {exc}"}
+    if not snapshot_given and facts["platform"] == "win32":
+        try:
+            facts["execution_targets"] = execution_options(snapshot=snapshot, target=target)
+        except (OSError, ValueError):
+            facts["execution_targets"] = {"bound": "未知", "wsl_inventory": "unknown", "candidates": {}}
     if target:
         # 执行目标不是本机：系统、shell、python、分隔符都换成那一边的。
         facts["target"] = target.get("target")
         facts["target_error"] = target.get("error")
-        if not facts["target_error"] and target.get("write_boundary") is False:
+        if not facts["target_error"] and (target.get("write_boundary") is False
+                                         or (target.get("reason") and not target.get("write_boundary"))):
             # 到得了发行版、但墙立不起来（最常见：没装 bubblewrap）—— 与到不了同一种结局。
             facts["target_error"] = (target.get("reason")
                                      or "the write boundary cannot be enforced there")
-        if not target.get("error"):
+        if facts["target_error"]:
+            facts.update(os=f"{facts['target']}（执行环境未就绪）", shell="未就绪",
+                         python="未就绪", path_sep="未知")
+        else:
             distro = target.get("distro") or target.get("distro_name") or "WSL"
             facts["os"] = f"{distro}（WSL2，内核 {target.get('kernel') or '未知'}），宿主是 Windows"
             facts["shell"] = "/bin/bash"
@@ -200,6 +252,13 @@ def render_section(facts: dict[str, Any] | None = None) -> str:
     """
     f = facts if facts is not None else gather()
     lines = ["## ⚙️ 这一轮的执行上下文（机械生成，不是猜的）", f"- 系统：{f['os']}"]
+    if options := f.get("execution_targets"):
+        lines.append(f"- 当前绑定 {options['bound']}，不会自动切换。")
+        if options["wsl_inventory"] == "unknown":
+            lines.append("- 未能取得 WSL 注册列表，其他发行版状态未知。")
+        for name, row in options["candidates"].items():
+            if not row["enabled"]:
+                lines.append(f"- {name} 已登记，未启用，隔离能力及工具链未验证。")
     if f.get("target"):
         if f.get("target_error"):
             lines.append(

@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from threading import get_ident
 from time import monotonic
 
 from .context_view import TOMBSTONE_PREFIX
@@ -56,6 +61,57 @@ def _get_encoder():
     return _TIKTOKEN_ENC
 
 
+class _TokenCounts:
+    """Bounded exact text counts for a single agent loop, never persisted."""
+
+    max_bytes = 8 * 1024 * 1024
+    max_entries = 4096
+
+    def __init__(self):
+        self.owner = get_ident()
+        self.entries = OrderedDict()
+        self.size = 0
+        self.encoder = None
+
+    def count(self, encoder, text):
+        if self.encoder is not encoder:
+            self.entries.clear()
+            self.size = 0
+            self.encoder = encoder
+        cached = self.entries.get(text)
+        if cached is not None:
+            self.entries.move_to_end(text)
+            return cached
+        count = len(encoder.encode_ordinary(text))
+        size = sys.getsizeof(text)
+        if size <= self.max_bytes:
+            while self.entries and (self.size + size > self.max_bytes
+                                    or len(self.entries) >= self.max_entries):
+                key, _ = self.entries.popitem(last=False)
+                self.size -= sys.getsizeof(key)
+            self.entries[text] = count
+            self.size += size
+        return count
+
+
+_counts: ContextVar[_TokenCounts | None] = ContextVar("loop_token_counts", default=None)
+
+
+@contextmanager
+def token_count_scope():
+    # Recompute request budgets, calibration and model binding on every pass.
+    # Only the literal tokenizer result is independent of these inputs.
+    counts = _TokenCounts()
+    token = _counts.set(counts)
+    try:
+        yield
+    finally:
+        _counts.reset(token)
+        counts.owner = None
+        counts.entries.clear()
+        counts.size = 0
+
+
 def estimate_text_tokens(text: str) -> int:
     """Count literal data, including examples of tokenizer control words."""
     if not text:
@@ -63,6 +119,9 @@ def estimate_text_tokens(text: str) -> int:
     enc = _get_encoder()
     if enc is not None:
         try:
+            counts = _counts.get()
+            if counts is not None and type(text) is str and counts.owner == get_ident():
+                return counts.count(enc, text)
             return len(enc.encode_ordinary(text))
         except (ValueError, OverflowError, RuntimeError) as exc:
             # A bad segment must neither switch the whole session's scale nor

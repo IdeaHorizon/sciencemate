@@ -203,6 +203,12 @@ entries:
     class: B
     why: 显式选择计划建议时，缺失映射或互相冲突的版本不能据以重建合同；返回该建议的具体待核事项，普通研究仍可继续。
   - file: core/project_workspace.py
+    class: C
+    why: Git porcelain v2 返回无法识别的记录类型时，无法按协议提取路径，停止解析以免漏掉已改动的文件。
+  - file: core/project_workspace.py
+    class: B
+    why: 工作区缺少 HEAD 或尚无初始提交时，没有可追溯的快照基准，不能把本次观测记到错误的提交上。
+  - file: core/project_workspace.py
     class: A
     why: 导出目的路径经链接重定向时拒写，保留已选择的目录边界。
   - file: core/project_workspace.py
@@ -2378,6 +2384,23 @@ entries:
       两个 hash，修法是让 postprocess 用 render_figure 重新铸。盘上找不到的文件不算伪造，缺席
       进 _adequacy_findings。
 
+  # Experiment 现成数据包观察和正式请求验收共用同一工具。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: B
+    why: _commit_verified_input 合并原有的验收写入失败处理，账本未持久化时保留失败回执，不给出可用于执行的绑定。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: C
+    why: _inspect_existing_files 需要具体资产 ID 与非空、互异的包内相对名，错误选择器在读包前返回修正提示。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: collector
+    why: _inspect_existing_files 只读报告所选成员的结构、字节或匹配缺口，不登记正式验收，也不阻止修复、诊断或部分交付。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: B
+    why: _verify_dataset_consumption 禁止同时传入正式请求和自选短名单，避免将局部观察记录为按原请求整单验收。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: C
+    why: _verify_dataset_consumption 缺少有效 spec_id 且未指定只读观察清单时提示两种调用方式，不替调用者猜测要更新的请求。
+
   # ── nodes/experiment/tools/contract_audit.py（+1，PR#1213 恢复 Data 请求重派）──────
   # [new · PR#1213] dispatch_data_request → 重派前缺精确 (spec_id, child_run_id) 的旧派发事件（约 L2999）
   # 语义由 owner lujy 在 PR#1213 评论里复核为 B；框架侧按其原文登记（wangd 2026-10-21 授权）。
@@ -2507,6 +2530,9 @@ entries:
   - file: nodes/experiment/tools/resource_manager.py
     class: C
     why: 远端 Slurm 登录节点脚本检查时传输中断或目标身份未能核实时，不发送 sbatch。保留传输错误原因。
+  - file: nodes/experiment/tools/managed_ssh.py
+    class: A
+    why: SSH 账号探测期间同一资源编号可能改绑或失效。再次核对原连接失败时，在请求授权、预留预算及上传输入之前停止，避免把已批准的操作交给其他账号。
   - file: nodes/experiment/tools/managed_ssh.py
     class: B
     why: 持久意图、输入暂存或提交前观测失败时在启动前收束；若已有提交标记则查询原身份，避免重复副作用。
@@ -3501,3 +3527,21 @@ entries:
   - file: core/sandbox.py
     class: A
     why: "已绑定研究的命令必须具备对应的工作区目录。缺失目录时停止执行，防止回退到可读取其他研究的宿主环境。"
+  - file: nodes/data/tools/scientific_mesh.py
+    class: A
+    why: 外部 STEP 只允许经已授权的沙箱工具读取。路径敏感、版本证据冲突或缺少工具时不自动导入。
+  - file: nodes/data/tools/scientific_mesh.py
+    class: B
+    why: 项目内 STEP 文件缺失、不可读或路径不唯一时，报告实际读取错误，不能静默替换输入。
+  - file: nodes/data/tools/scientific_mesh.py
+    class: B
+    why: 读取后必须取得 STEP 摘要，若调用方指定版本则核对一致，缺少预填摘要不阻止生成。
+  - file: nodes/data/tools/scientific_mesh.py
+    class: B
+    why: 导入回执的源文件摘要必须与已核对的 STEP 一致，避免用旧来源证明新网格。
+  - file: nodes/data/tools/preprocessing_capabilities.py
+    class: A
+    why: 相同脚本在相同网格、输入和环境下已超时，重试需有进展或变更依据，避免耗尽执行资源。
+  - file: nodes/data/tools/web_search.py
+    class: B
+    why: 已保存的隔离文件与目录记录的内容摘要不一致时，保留原件并报告冲突，避免覆盖或复用被改动的文件。

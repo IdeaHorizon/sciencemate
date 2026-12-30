@@ -28,6 +28,8 @@
 @import "../shared/styles/chat.css";
 @import "../shared/styles/sessions.css";
 @import "../shared/styles/file-preview.css";
+@import "../shared/styles/project-files.css";
+@import "../shared/styles/outputs.css";
 @import "../shared/styles/diff.css";
 @import "../shared/styles/projects.css";
 @import "../shared/styles/nodes.css";

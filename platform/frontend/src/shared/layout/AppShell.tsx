@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { DEFAULT_WIDTH, MIN_WIDTH, sidebarWidth } from "./sidebar-width";
+import { DEFAULT_WIDTH, MIN_WIDTH, MIN_PINNED_VIEWPORT, sidebarPinned, sidebarWidth } from "./sidebar-width";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -11,6 +11,7 @@ import {
   LogOut,
   Newspaper,
   PanelLeft,
+  Pin,
   Settings,
   type LucideIcon,
 } from "lucide-react";
@@ -157,7 +158,7 @@ function GatedNavLink({ item, pathname }: { item: NavItem; pathname: string }) {
   return <NavLink item={item} pathname={pathname} />;
 }
 
-function GlobalNavigation({ pathname }: { pathname: string }) {
+function GlobalNavigation({ pathname, pin }: { pathname: string; pin: React.ReactNode }) {
   const t = useT();
   const openSettings = useSettingsModal((s) => s.openSettings);
   const settingsOpen = useSettingsModal((s) => s.open);
@@ -168,6 +169,7 @@ function GlobalNavigation({ pathname }: { pathname: string }) {
       <div className="app-brand" data-mark={PRODUCT_MARK}>
         <BrandIcon />
         <div><strong>{PRODUCT_NAME}</strong></div>
+        {pin}
       </div>
       <WorkspaceScope />
       <nav className="app-nav" aria-label={t({ zh: "工作区导航", en: "Workspace navigation" })}>
@@ -216,8 +218,10 @@ function GlobalNavigation({ pathname }: { pathname: string }) {
 }
 
 const SIDEBAR_WIDTH_KEY = "workspace.sidebar.width";
+const SIDEBAR_PIN_KEY = "workspace.sidebar.pinned";
 
-function useSidebarWidth() {
+function useSidebar() {
+  const [preferPinned, setPreferPinned] = useState(true);
   const [preferred, setPreferred] = useState(DEFAULT_WIDTH);
   const [viewport, setViewport] = useState(1280);
   const drag = useRef<{ id: number; x: number; start: number } | null>(null);
@@ -226,18 +230,33 @@ function useSidebarWidth() {
     const resize = () => setViewport(window.innerWidth);
     resize();
     try {
+      setPreferPinned(localStorage.getItem(SIDEBAR_PIN_KEY) !== "false");
       const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
       if (Number.isFinite(stored) && stored > 0) setPreferred(stored);
     } catch { /* Persistence is optional in private windows. */ }
+    const syncPin = (event: StorageEvent) => {
+      if (event.key === SIDEBAR_PIN_KEY) setPreferPinned(event.newValue !== "false");
+    };
     window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
+    window.addEventListener("storage", syncPin);
+    return () => {
+      window.removeEventListener("resize", resize);
+      window.removeEventListener("storage", syncPin);
+    };
   }, []);
   const save = (value: number) => {
     const next = sidebarWidth(value, viewport);
     setPreferred(next);
     try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next)); } catch { /* Keep in memory. */ }
   };
-  return { width, max: sidebarWidth(600, viewport), drag, setPreferred, save };
+  const setPinned = (value: boolean) => {
+    setPreferPinned(value);
+    try { localStorage.setItem(SIDEBAR_PIN_KEY, String(value)); } catch { /* Keep in memory. */ }
+  };
+  return {
+    width, max: sidebarWidth(600, viewport), drag, setPreferred, save,
+    canPin: viewport >= MIN_PINNED_VIEWPORT, pinned: sidebarPinned(preferPinned, viewport), setPinned,
+  };
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -247,11 +266,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const t = useT();
   const projectId = useProjectId();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const sidebar = useSidebarWidth();
-  useEffect(() => { setSidebarOpen(false); }, [pathname]);
+  const sidebar = useSidebar();
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  // Only a temporary drawer closes on navigation. Docking is a separate user preference.
+  useEffect(() => { setSidebarOpen(false); }, [pathname, sidebar.pinned]);
   useEffect(() => {
     if (!sidebarOpen) return;
-    const close = (event: KeyboardEvent) => { if (event.key === "Escape") setSidebarOpen(false); };
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSidebarOpen(false);
+        toggleRef.current?.focus();
+      }
+    };
     document.addEventListener("keydown", close);
     return () => document.removeEventListener("keydown", close);
   }, [sidebarOpen]);
@@ -269,15 +295,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, []);
   if (pathname.startsWith("/settings")) return <>{children}</>;
 
+  const pinLabel = sidebar.pinned
+    ? t({ zh: "取消固定侧栏", en: "Unpin sidebar" })
+    : t({ zh: "固定侧栏", en: "Pin sidebar" });
+  const pin = sidebar.canPin && (
+    <button type="button" className="workspace-sidebar-pin" title={pinLabel} aria-label={pinLabel}
+      aria-pressed={sidebar.pinned} onClick={() => {
+        sidebar.setPinned(!sidebar.pinned);
+        setSidebarOpen(false);
+        if (sidebar.pinned) requestAnimationFrame(() => toggleRef.current?.focus());
+      }}>
+      <Pin size={15} fill={sidebar.pinned ? "currentColor" : "none"} aria-hidden />
+      {!sidebar.pinned && t({ zh: "固定", en: "Pin" })}
+    </button>
+  );
+
   return (
-    <main className="app-shell" style={{ "--sidebar-width": sidebar.width + "px" } as CSSProperties}>
-      <button type="button" className="workspace-sidebar-toggle" aria-label={t({ zh: "项目和会话", en: "Projects and sessions" })} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" onClick={() => setSidebarOpen(!sidebarOpen)}><PanelLeft size={16} /></button>
-      {sidebarOpen && <button type="button" className="workspace-sidebar-scrim" aria-label={t({ zh: "关闭导航", en: "Close navigation" })} onClick={() => setSidebarOpen(false)} />}
+    <main className={cn("app-shell", !sidebar.pinned && "has-sidebar-drawer")} style={{ "--sidebar-width": sidebar.width + "px" } as CSSProperties}>
+      <button ref={toggleRef} type="button" className="workspace-sidebar-toggle" aria-label={t({ zh: "项目和会话", en: "Projects and sessions" })} aria-expanded={sidebar.pinned || sidebarOpen} aria-controls="workspace-sidebar" onClick={() => setSidebarOpen(!sidebarOpen)}><PanelLeft size={16} /></button>
+      {!sidebar.pinned && sidebarOpen && <button type="button" className="workspace-sidebar-scrim" aria-label={t({ zh: "关闭导航", en: "Close navigation" })} onClick={() => setSidebarOpen(false)} />}
       <aside id="workspace-sidebar" className={cn("app-sidebar", sidebarOpen && "is-open")}>
-        <GlobalNavigation pathname={pathname} />
+        <GlobalNavigation pathname={pathname} pin={pin} />
         <AppVersion />
       </aside>
-      <div
+      {sidebar.pinned && sidebar.max > MIN_WIDTH && <div
         role="separator"
         tabIndex={0}
         className="workspace-sidebar-divider"
@@ -319,7 +360,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           event.preventDefault();
           sidebar.save(keys[event.key]);
         }}
-      />
+      />}
       <section className="app-main"><UpdateBanner /><MissingModelBanner />{children}</section>
       <SettingsModal />
       <ProjectSettingsModal />

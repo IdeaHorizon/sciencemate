@@ -67,7 +67,7 @@ export function ResearchMap({ model, selected, onSelect }: {
 }) {
   const t = useT();
   const lang = useLanguage();
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const { stations, rows } = model;
   if (!rows.length) return null;

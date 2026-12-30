@@ -220,6 +220,7 @@ export type ModelsClient = {
   setEnabled: (id: string, isEnabled: boolean) => Promise<unknown>;
   setConcurrency?: (id: string, capacity: number | null) => Promise<ModelConcurrency>;
   roles: () => Promise<ModelRole[]>;
+  setResearchFallback?: (id: string | null) => Promise<unknown>;
   setRoleDefault: (id: string, role: string) => Promise<unknown>;
 };
 
@@ -321,6 +322,11 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "保存失败", en: "Role assignment could not be updated" })),
   });
 
+  const setResearchFallback = useMutation({
+    mutationFn: (id: string | null) => client.setResearchFallback!(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: keys.roles }),
+    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "无法保存备用模型", en: "Could not save the fallback model" })),
+  });
   const visibleBackends = useMemo(() => deduplicateModelBackends(backends.data ?? []), [backends.data]);
   const sharedBackendCount = useMemo(() => visibleBackends.filter((backend) => !backend.editable).length, [visibleBackends]);
 
@@ -401,6 +407,31 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
                     ))}
                   </select>
                   <small>{roleAssignmentHint(role, bound, situation, lang)}</small>
+                  {client.setResearchFallback && role.fallback_backend_id !== undefined && (
+                    <>
+                      <strong>{t({ zh: "研究备用模型", en: "Research fallback" })}</strong>
+                      <select
+                        aria-label={t({ zh: "研究备用模型", en: "Research fallback" })}
+                        value={role.fallback_unavailable ? "unavailable" : (role.fallback_backend_id ?? "")}
+                        disabled={!canSelect || setResearchFallback.isPending}
+                        onChange={(event) => setResearchFallback.mutate(event.target.value || null)}
+                      >
+                        <option value="">{t({ zh: "关闭，仅重试原模型", en: "Off · retry the original model" })}</option>
+                        {role.fallback_unavailable && (
+                          <option value="unavailable" disabled>{t({ zh: "已选连接不可用，请重新选择或关闭", en: "Unavailable · choose another connection or turn off" })}</option>
+                        )}
+                        {candidates.filter(backend => backend.provider !== "demo").map(backend => (
+                          <option key={backend.id} value={backend.id}>
+                            {modelBackendDisplayName(backend, lang)} · {modelBackendModelLabel(backend, lang)} · {backend.base_url || backend.provider}
+                          </option>
+                        ))}
+                      </select>
+                      <small>{t({
+                        zh: "适用于此账户的所有自动工作区会话。选择研究或查证材料时主模型不可用，备用连接可接收指令、研究上下文及所需材料，接管本轮和同一会话 5 分钟内的新请求，可能产生费用。",
+                        en: "For all automatic workspace sessions on this account. During an outage, the fallback may receive instructions, context and relevant materials for this turn and new requests in this session for 5 minutes. Charges may apply.",
+                      })}</small>
+                    </>
+                  )}
                   {/* 缺口和补口接在一起。此前"注册一条自己的连接"这条唯一
                       走得通的路，入口只在另一段的标题旁边叫「添加模型」，
                       跟"我缺一个审图模型"在界面上没有任何关联。 */}
