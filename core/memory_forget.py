@@ -68,7 +68,8 @@ def _known_nodes() -> set[str]:
 
 def scan_for_forgetting(state: Any) -> dict:
     """三项机械作业。**只产出提议**，不动盘。"""
-    entries = M.manual_entries(state)
+    records = M.manual_entries(state, include_inactive=True)
+    entries = [entry for entry in records if entry.status == "active"]
     tools, nodes = _known_tools(), _known_nodes()
 
     dangling: list[dict] = []
@@ -78,16 +79,19 @@ def scan_for_forgetting(state: Any) -> dict:
             gone_n = [n for n in e.nodes if nodes and n not in nodes]
             if gone_t or gone_n:
                 dangling.append({
+                    "id": e.entry_id, "revision": e.revision,
                     "text": e.text[:120], "section": e.section,
                     "missing_tools": gone_t, "missing_nodes": gone_n,
                     "why": ("这条教训点名的东西已经不存在了 —— 它指着一个"
                             "不存在的世界，会被无限期注入给读不懂它的节点。"),
                 })
 
-    stale = [{"id": entry.entry_id, "text": entry.text[:120],
+    stale = [{"id": entry.entry_id, "revision": entry.revision,
+              "text": "" if entry.inactive_reason == "source_unavailable" else entry.text[:120],
               "section": entry.section, "why": entry.inactive_reason,
               "counterexample_run": entry.counterexample_run}
-             for entry in M.manual_entries(state, include_inactive=True) if entry.inactive_reason]
+             for entry in records
+             if entry.status == "stale" and entry.inactive_reason != "retracted"]
 
     contradictions: list[dict] = []
     for i, a in enumerate(entries):
@@ -119,6 +123,8 @@ def scan_for_forgetting(state: Any) -> dict:
                 continue
             contradictions.append({
                 "a": a.text[:120], "b": b.text[:120],
+                "a_id": a.entry_id, "a_revision": a.revision,
+                "b_id": b.entry_id, "b_revision": b.revision,
                 "shared_scope": sorted(set(a.tools) & set(b.tools)
                                        | set(a.nodes) & set(b.nodes)),
                 "why": ("同一适用面下，一条在劝做、一条在劝别做。"
@@ -131,60 +137,30 @@ def scan_for_forgetting(state: Any) -> dict:
         "dangling_reference": dangling,
         "decayed": stale,
         "contradictions": contradictions,
-        "note": ("这三张单子是**提议**，盘上什么都没改。要落地用 "
-                 "memory_maintain(action='retire'|'merge')。"
-                 "错删一条真教训比多留一条废条目贵得多 —— 所以机械层"
-                 "只留证据，判决归人。"),
+        "note": ("扫描只列出提议，未修改手册。核对原文后，按 ID@修订号 指定条目，"
+                 "再用 memory_maintain 执行 retire 或 merge。"),
     }
 
 
-#: 定位手册条目的判据：**唯一匹配**，与 `memory.retire_law` 同一把尺。
-#:
-#: 从前这里是 `len(_norm(p)) < 6` 静默丢弃短前缀 —— 长度阈值是个 Latin 中心的
-#: 坏判据（中文五个字往往已经唯一，英文二十个字符可能还匹配三条），而且
-#: 「静默丢弃」让调用方以为退休了其实没有。真正要防的是「一个前缀动了好几条」，
-#: 那就直接判它：命中多条 → 一条都不动、把 matches 摆出来让调用方缩小。
-def _resolve(entries: list[M.ManualEntry], prefixes: list[str]
-             ) -> tuple[list[M.ManualEntry], list[str], list[dict]]:
-    """把每个前缀解析成**恰好一条**条目。返回 (命中, 未命中前缀, 歧义前缀)。"""
-    hits: list[M.ManualEntry] = []
-    missed: list[str] = []
-    ambiguous: list[dict] = []
-    for raw in prefixes:
-        p = M._norm(raw)
-        found = [e for e in entries if e.entry_id == raw.strip() or (p and M._norm(e.text).startswith(p))]
-        if len(found) == 1:
-            if found[0] not in hits:
-                hits.append(found[0])
-        elif not found:
-            missed.append(raw[:60])
-        else:
-            ambiguous.append({"prefix": raw[:60],
-                              "matches": [e.text[:60] for e in found]})
-    return hits, missed, ambiguous
-
-
 def retire_entries(state: Any, prefixes: list[str]) -> dict:
-    """退休若干条 —— 从手册里移除。账本层面它们仍在 Git 历史里。
+    """退休若干条，保留撤回指纹，避免旧写入让条目复活。
 
     每个前缀必须**唯一**指向一条；歧义的前缀一条都不动、把候选列出来
     （`ambiguous`），没命中的进 `not_found` —— 静默失败会让人以为删掉了。
     """
     def edit(entries):
-        targets, missed, ambiguous = _resolve(entries, prefixes)
-        updates = {}
+        targets, error = M.resolve_manual_references(entries, prefixes, for_edit=True)
+        if error:
+            return {}, dict(error, retired=[])
         removed: list[str] = []
-        for section in M.MANUAL_SECTIONS:
-            section_entries = [e for e in entries if e.section == section]
-            keep = [e for e in section_entries if e not in targets]
-            if len(keep) != len(section_entries):
-                removed.extend(e.text[:80] for e in section_entries if e in targets)
-                updates[section] = keep
-        return updates, {"status": "success", "retired": removed, "not_found": missed,
-                "ambiguous": ambiguous,
-                "note": "退休 = 不再被送达。Git 历史里仍查得到，遗忘不是销毁。"
-                        + ("歧义前缀一条都没动 —— 给更长的前缀，撤错一条比撤不掉贵得多。"
-                           if ambiguous else "")}
+        for entry in targets:
+            removed.append(entry.entry_id if entry.source_pins else entry.text[:80])
+            M.withdraw(entry, run_id=getattr(state, "run_id", ""),
+                       reason="手册维护退休", action="retire")
+        updates = {section: [e for e in entries if e.section == section]
+                   for section in {e.section for e in targets}}
+        return updates, {"status": "success", "retired": removed, "not_found": [],
+                "ambiguous": [], "note": "退休后不再送达。Git 历史里仍查得到，遗忘不是销毁。"}
     return M.update_manual(state, edit)
 
 
@@ -198,36 +174,47 @@ def merge_entries(state: Any, prefixes: list[str], text: str) -> dict:
     if not text:
         return {"status": "error", "code": "merged_text_required",
                 "error": "合并后的正文不能为空；原条目已保留"}
+    try:
+        text = M.manual_text(text)
+    except M.MemoryError_ as exc:
+        return {"status": "error", "code": "invalid_manual", "error": str(exc)}
+
     def edit(entries):
-        targets, missed, ambiguous = _resolve(entries, prefixes)
-        for section in M.MANUAL_SECTIONS:
-            hits = [e for e in targets if e.section == section]
-            if len(hits) < 2:
-                continue
-            if any(e.failure_tool or e.inactive_reason for e in hits):
-                return {}, {"status": "error", "code": "scoped_failure",
-                            "error": "版本限定的工具故障不得合并成一般性规则。"}
-            merged = M.ManualEntry(
-                text=text, section=section,
-                tools=tuple(dict.fromkeys(t for e in hits for t in e.tools)),
-                nodes=tuple(dict.fromkeys(n for e in hits for n in e.nodes)),
-                run_id=next((e.run_id for e in hits if e.run_id), ""),
-                commit=next((e.commit for e in hits if e.commit), ""),
-                seen=max(e.seen for e in hits),
-                last_seen=max((e.last_seen for e in hits), default=""),
-                defect=any(e.defect for e in hits),
-                evidence_runs=tuple(dict.fromkeys(r for e in hits for r in e.evidence_runs)),
-                evidence_commits=tuple(dict.fromkeys(c for e in hits for c in e.evidence_commits)),
-                revision=max(e.revision for e in hits) + 1,
-                created_at=min((e.created_at for e in hits if e.created_at), default=M._now()),
-                updated_at=M._now(),
-            )
-            keep = [e for e in entries if e.section == section and e not in hits] + [merged]
-            return {section: keep}, {"status": "success", "merged_count": len(hits),
-                    "section": section, "entry": merged.as_dict()}
-        return {}, {"status": "error", "code": "need_two_matches",
-                "error": "同一节里至少要唯一命中 2 条才谈得上合并",
-                "hint": "每个前缀要唯一指向一条已有条目（判据是唯一匹配，不是长度）；"
-                        "命中多条的前缀见 ambiguous，没命中的见 not_found",
-                "not_found": missed, "ambiguous": ambiguous}
+        hits, error = M.resolve_manual_references(entries, prefixes, for_edit=True)
+        if error:
+            return {}, error
+        if len(hits) < 2 or len({e.section for e in hits}) != 1:
+            return {}, {"status": "error", "code": "need_two_matches",
+                    "error": "同一节里至少要唯一命中 2 条才谈得上合并",
+                    "hint": "请用 ID@修订号 唯一指定同一节的至少两条不同条目。"}
+        section = hits[0].section
+        if conflict := M.manual_conflict(entries, text, replacing=hits):
+            return {}, conflict
+        if any(e.failure_tool or e.inactive_reason for e in M._checked_entries(state, hits)):
+            return {}, {"status": "error", "code": "scoped_failure",
+                        "error": "已失效的条目和版本限定的工具故障不得合并成一般性规则。"}
+        pins = tuple(sorted(set(pin for e in hits for pin in e.source_pins)))
+        if len(pins) > M.manual_sources.MAX_FILES:
+            return {}, {"status": "error", "code": "too_many_sources",
+                        "error": "合并将超出来源上限，请保留原条目。"}
+        merged = M.ManualEntry(
+            text=text, section=section, entry_id=hits[0].entry_id,
+            prior_digests=M.prior_versions(hits, text), source_pins=pins,
+            change="merge", change_reason="手册维护合并", change_run=getattr(state, "run_id", ""),
+            tools=tuple(dict.fromkeys(t for e in hits for t in e.tools)),
+            nodes=tuple(dict.fromkeys(n for e in hits for n in e.nodes)),
+            run_id=next((e.run_id for e in hits if e.run_id), ""),
+            commit=next((e.commit for e in hits if e.commit), ""),
+            seen=max(e.seen for e in hits),
+            last_seen=max((e.last_seen for e in hits), default=""),
+            defect=any(e.defect for e in hits),
+            evidence_runs=tuple(dict.fromkeys(r for e in hits for r in e.evidence_runs)),
+            evidence_commits=tuple(dict.fromkeys(c for e in hits for c in e.evidence_commits)),
+            revision=max(e.revision for e in hits) + 1,
+            created_at=min((e.created_at for e in hits if e.created_at), default=M._now()),
+            updated_at=M._now(),
+        )
+        keep = [e for e in entries if e.section == section and e not in hits] + [merged]
+        return {section: keep}, {"status": "success", "merged_count": len(hits),
+                "section": section, "entry": merged.as_dict()}
     return M.update_manual(state, edit)

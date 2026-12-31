@@ -72,3 +72,24 @@ def test_platform_file_configuration_flows_to_model_workers(monkeypatch, tmp_pat
     configured = Settings(_env_file=env_file).harness_llm_max_concurrent
     monkeypatch.setattr(hs.settings, "harness_llm_max_concurrent", configured)
     assert hs.harness_subprocess_env(tmp_path)["HARNESS_LLM_MAX_CONCURRENT"] == "2"
+
+
+@pytest.mark.parametrize("enabled,budget", [("0", 3000), ("1", 0), ("1", -1), ("1", 3000)])
+def test_only_opted_in_session_workers_get_the_review_budget(
+    monkeypatch, _stub_provider, tmp_path, enabled, budget,
+):
+    from app.config import Settings
+
+    flag, limit = "HARNESS_LEARNING_REVIEW", "HARNESS_LEARNING_TOKENS_PER_DAY"
+    monkeypatch.delenv(flag, raising=False)
+    monkeypatch.delenv(limit, raising=False)
+    config = tmp_path / "platform.env"
+    config.write_text(f"{flag}={enabled}\n{limit}={budget}\n", encoding="utf-8")
+    monkeypatch.setattr(hs, "settings", Settings(_env_file=config))
+    worker = hs._child_environment(tmp_path, {"reasoning": object()})
+    other = hs.harness_subprocess_env(tmp_path)
+    assert flag not in other and limit not in other
+    if enabled == "1" and budget > 0:
+        assert worker[flag] == enabled and worker[limit] == str(budget)
+    else:
+        assert flag not in worker and limit not in worker

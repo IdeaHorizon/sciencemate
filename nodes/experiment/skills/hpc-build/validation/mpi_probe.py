@@ -1,4 +1,4 @@
-"""Two-rank check inside a managed job. Only the diagnostic may be retried."""
+"""Check one MPI world inside a managed job. Only the diagnostic may be retried."""
 import argparse
 from contextlib import nullcontext
 import os
@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
 """
 
 
-def check(launcher, program):
+def check(launcher, program, ranks=2):
     argv = shlex.split(launcher)
     if not argv:
         raise SystemExit("Provide the launcher executable and its options.")
@@ -66,24 +66,29 @@ def check(launcher, program):
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, errors="replace")
     lines = (version.stdout or version.stderr or "unknown").strip().splitlines()
     print("Version:", " ".join(lines[:2]), flush=True)
-    result = subprocess.run([*argv, "-n", "2", *program], stdout=subprocess.PIPE,
+    result = subprocess.run([*argv, "-n", str(ranks), *program], stdout=subprocess.PIPE,
                             text=True, errors="replace")
     print(result.stdout, end="")
     print("Launcher exit:", result.returncode, flush=True)
-    rows = sorted(re.findall(r"MPI_CHECK rank=(\d+) size=(\d+) allreduce=(\d+)\b", result.stdout))
-    if result.returncode == 0 and rows == [("0", "2", "2"), ("1", "2", "2")]:
+    rows = re.findall(r"\bMPI_CHECK rank=(\d+) size=(\d+) allreduce=(\d+)(?=\s|$)", result.stdout)
+    if result.returncode or len(rows) != ranks or result.stdout.count("MPI_CHECK") != ranks:
+        return "inconclusive"
+    if set(rows) == {(str(i), str(ranks), str(ranks)) for i in range(ranks)}:
         return "connected"
-    if result.returncode == 0 and rows == [("0", "1", "1")] * 2:
+    if set(rows) == {("0", "1", "1")}:
         return "singletons"
     return "inconclusive"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ranks", type=int, default=2, help="probe ranks in the allocation (default: 2)")
     parser.add_argument("--launcher", required=True, help="launcher and options without -n")
     parser.add_argument("--alternate", help="one explicitly permitted alternative, without -n")
     parser.add_argument("--mpicc", help="target MPI C wrapper; default uses this Python's mpi4py")
     args = parser.parse_args()
+    if args.ranks < 2:
+        parser.error("MPI communication needs at least two ranks")
     scratch = tempfile.TemporaryDirectory(dir=".") if args.mpicc else nullcontext()
     with scratch as folder:
         program = [sys.executable, str(Path(__file__).resolve()), "--rank"]
@@ -98,12 +103,12 @@ def main():
                         if "libmpi" in line or "libpmi" in line), sep="\n")
             program = [exe]
         launcher = args.launcher
-        result = check(launcher, program)
+        result = check(launcher, program, args.ranks)
         if result == "singletons":
             print("Separate MPI worlds: check PMI/PMIx compatibility.", flush=True)
             if args.alternate and shlex.split(args.alternate) != shlex.split(launcher):
                 launcher = args.alternate
-                result = check(launcher, program)
+                result = check(launcher, program, args.ranks)
         print("MPI probe:", result, launcher)
         return 0 if result == "connected" else 1
 

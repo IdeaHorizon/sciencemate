@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import operator
+import time
 from collections import Counter, defaultdict
 from statistics import fmean
 
@@ -92,6 +93,7 @@ def attest(
 
     if unknown(context):
         raise ValueError("explicit scope required")
+    started = time.time_ns()
     primary = _numbers(measure())
     control = _numbers(reference())
     if primary.keys() != control.keys() or any(
@@ -147,7 +149,11 @@ def attest(
                     raise ValueError("correction requires current digest")
                 result.append(dict(graph._read(db, obj), changed=False))
                 continue
-            key, changed = graph._save(db, "host", anchor, doc, private=proof)
+            # A correction or a new grant cannot turn an old assay into a prospective test.
+            first = json.loads(old["body"])["_private"].get("first_measurement") if old else started
+            key, changed = graph._save(
+                db, "host", anchor, doc, private=dict(proof, first_measurement=first)
+            )
             result.append(dict(graph._read(db, key), changed=changed))
     if notify:
         for node in result:
@@ -156,7 +162,7 @@ def attest(
     return result
 
 
-def _evidence(graph, db, contract, context):
+def _evidence(graph, db, contract, context, *, after=None):
     rows = db.execute(
         """SELECT h.id,h.body FROM science_heads h
         LEFT JOIN science_grants g ON g.id=h.id AND g.recipient=? AND h.hash=g.hash
@@ -182,6 +188,8 @@ def _evidence(graph, db, contract, context):
         if _contract(m) != contract or encode(node["conditions"]) != encode(context):
             raise ValueError("inconsistent scope")
         proof = json.loads(row["body"])["_private"]
+        if after is not None:
+            node["preexisting"] = (proof.get("first_measurement") or 0) <= after
         yield node, tuple(proof[k] for k in ("project", "lineage", "sample"))
 
 

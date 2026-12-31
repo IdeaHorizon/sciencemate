@@ -50,6 +50,7 @@ tools:
 - read_profile
 - task
 - memory_note
+- memory_review
 - memory_recall
 loop_hooks:
 - project_orientation

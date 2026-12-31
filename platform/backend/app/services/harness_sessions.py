@@ -211,6 +211,7 @@ class AppRunBinding:
     sandbox_manifest_hash: str = ""
     research_deadline: dict | None = None
     research_context: dict | None = None
+    network_review: dict | None = None
 
     @property
     def identity(self) -> tuple[str, str, str, str]:
@@ -387,6 +388,11 @@ def _child_environment(
         "HARNESS_SANDBOX_CEILING", "HARNESS_SANDBOX_NAMESPACE",
         "HARNESS_SANDBOX_EGRESS_ALLOWLIST", "HARNESS_JOBS_ROOT",
     ))
+    # Only the session worker drains the local review queue. Keep probes and
+    # unrelated harness subprocesses outside the configured review budget.
+    if settings.harness_learning_review == "1" and settings.harness_learning_tokens_per_day > 0:
+        child_env["HARNESS_LEARNING_REVIEW"] = "1"
+        child_env["HARNESS_LEARNING_TOKENS_PER_DAY"] = str(settings.harness_learning_tokens_per_day)
     # Resource operations use the same authenticated service as the UI. Deliver
     # deployment configuration privately; the worker consumes it before models
     # or model-controlled subprocesses start.
@@ -1737,15 +1743,24 @@ class _ProjectHarnessSession:
                 raise HarnessSessionStaleError("The idle worker is closing")
             if self._idle_exit_unconfirmed and payload.get("op") not in {"retire_idle", "status"}:
                 raise HarnessSessionStaleError("Idle exit has not been reconciled")
+        new_turn = conversation and payload.get("op") in {"turn", "run_unattended"}
+        replaced = None
+        if (new_turn and self.alive and getattr(self.channel, "observer_id", "")
+                and not self.channel.usable):
+            # Resume only this observer, never take over a newer server's
+            # connection. There is still exactly one send below.
+            try:
+                await self._repair_channel()
+            except HarnessSessionStaleError as exc:
+                replaced = exc
         if not self.alive or not getattr(self.channel, "usable", False):
-            error = await self._closed_control_error()
+            error = replaced or await self._closed_control_error()
             # This is the only boundary where we know no write was attempted.
             # A send error or a lost reply may follow a successful delivery.
             research_resume = (payload.get("system_continuation")
                                and payload.get("op") == "run_unattended"
                                and self.autonomy_mode == "continuous_research")
-            if ((error.details.get("worker_alive") or (research_resume and self.alive))
-                    and conversation and payload.get("op") in {"turn", "run_unattended"}
+            if ((error.details.get("worker_alive") or self.alive) and new_turn
                     and (not payload.get("system_continuation") or research_resume)
                     and str(payload.get("message") or "").strip()):
                 raise HarnessSessionError(
@@ -1785,6 +1800,8 @@ class _ProjectHarnessSession:
                 "sandbox_manifest": self.binding.sandbox_manifest,
                 "sandbox_manifest_hash": self.binding.sandbox_manifest_hash,
                 **({"research_context": self.binding.research_context} if self.binding.research_context else {}),
+                **({"network_review": self.binding.network_review}
+                   if self.binding.network_review else {}),
                 **({"research_deadline": self.binding.research_deadline} if self.binding.research_deadline else {}),
             }
 
@@ -1979,8 +1996,12 @@ class _ProjectHarnessSession:
             return None
         row = registry_row(lock_path)
         if (row.get("pid") != (self.process.pid if self.process is not None else self.worker.pid)
-                or row.get("spawn_token") != self.spawn_token or not self.spawn_token):
+                or row.get("spawn_token") != self.spawn_token or not self.spawn_token
+                or not row.get("control_socket")):
             return None
+        # Drain the retiring reader before registering any new waiter.
+        # Otherwise its EOF can be delivered to the replacement connection.
+        await self._cancel(self._reader)
         self.channel.close()
         try:
             channel = await _connect_control_address(
@@ -2163,7 +2184,6 @@ class _ProjectHarnessSession:
         if not getattr(self.channel, "usable", False):
             # A previous collector may have exhausted its short socket retries.
             # Re-observing a closed channel otherwise loops forever on stale.
-            await self._cancel(self._reader)
             if not await self._repair_channel():
                 raise HarnessSessionStaleError(
                     "Cannot yet reconnect to the existing worker",
@@ -2950,15 +2970,16 @@ class HarnessSessionManager:
             if str(project_id) in getattr(self, "_retiring_projects", set()):
                 raise RuntimeError("Project deletion is in progress; no worker may be started")
             existing = self._sessions.get(key)
+            if existing and not existing.alive:
+                # A dead cached handle says nothing about the current lock owner.
+                self._sessions.pop(key, None)
+                existing = None
             if existing is None:
                 # 注册表空缺 ≠ 没有 worker：上一代后端放手的那个可能还在 accept
                 # 上等（见 `_adopt_locked`）。先接，接不到再 spawn。
                 existing = await self._adopt_locked(
                     project_id, session_id, owner_user_id=user.id
                 )
-            if existing and not existing.alive:
-                self._sessions.pop(key, None)
-                existing = None
             if existing:
                 # Older protocol-v2 workers cannot hash identity-bearing mounts.
                 # Finish their own operation, then recycle them before a new turn.
@@ -3550,6 +3571,7 @@ class HarnessSessionManager:
         sandbox_attempt: RunAttempt | None = None,
         research_deadline: dict | None = None,
         research_context: dict | None = None,
+        network_review: dict | None = None,
         system_continuation: bool = False,
         cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
@@ -3592,6 +3614,7 @@ class HarnessSessionManager:
                     str(sandbox_attempt.sandbox_manifest_hash or "") if sandbox_attempt else "",
                     research_deadline,
                     research_context,
+                    network_review,
                 ),
                 message=message,
                 on_progress=on_progress,

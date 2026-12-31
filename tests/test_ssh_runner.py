@@ -204,3 +204,74 @@ def test_binary_transfer_checksums_and_bounded_logs(remote):
 def test_status_rejects_path_traversal_and_invalid_requests(remote):
     assert "Invalid job ID" in remote("status", job_id="../other-project")["error"]
     assert "Timeout" in remote("exec", command="echo no", timeout=-1)["error"]
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("exit 0", 0),
+        ("exit 37", 37),
+        ("false", 1),
+        ("(exit 19) | cat", 19),
+        ("printf '%s' 'value with ) and quotes'", 0),
+    ],
+)
+def test_login_initialization_is_inherited_but_logout_cannot_change_the_job(
+    remote,
+    tmp_path,
+    command,
+    expected,
+):
+    # BASH_ENV also runs on machines where /etc/profile resets HOME.
+    init = tmp_path / "init.bash"
+    init.write_text(
+        'export HOME="$PWD"\n'
+        'export PATH="$PWD/bin:$PATH"\n'
+        'module() { printf "module %s\\n" "$1"; }\n'
+    )
+    work = tmp_path / "with spaces"
+    work.mkdir()
+    (work / ".bash_logout").write_text("false\n")
+    request = dict(
+        command=(
+            'set -eo pipefail; test "$#" = 0; test "$HOME" = "$PWD"; '
+            'test "${PATH%%:*}" = "$PWD/bin"; module load; echo one >> count; '
+            "echo diagnostic >&2; " + command
+        ),
+        environment={"BASH_ENV": str(init)},
+        cwd=str(work),
+        job_id=uuid4().hex,
+    )
+    remote("submit", **request)
+    result = terminal(remote, request["job_id"])
+    assert result["exit_code"] == expected, result
+    assert result["state"] == ("succeeded" if expected == 0 else "failed")
+    assert "module load" in result["stdout"] and "diagnostic" in result["stderr"]
+    assert remote("lookup", **request)["exit_code"] == expected
+    assert remote("submit", **request)["exit_code"] == expected
+    assert (work / "count").read_text() == "one\n"
+
+
+@pytest.mark.parametrize("code", [0, 12])
+def test_early_login_exit_is_not_a_payload_receipt(remote, tmp_path, code):
+    init = tmp_path / "init.bash"
+    init.write_text(f"exit {code}\n")
+    result = remote("exec", command="echo never", environment={"BASH_ENV": str(init)})
+    assert result["state"] == "failed" and result["exit_code"] is None
+    assert result["shell_exit_code"] == code
+    assert "initialization" in result["error"]
+    assert "never" not in result["stdout"]
+
+
+def test_shell_cleanup_cannot_replace_the_payload_status(remote, tmp_path):
+    init = tmp_path / "profile"
+    init.write_text("set -e\ntrap 'exit 0' EXIT\n")
+    result = remote("exec", command="(exit 23); echo never", environment={"BASH_ENV": str(init)})
+    assert result["state"] == "failed" and result["exit_code"] == 23
+    assert "never" not in result["stdout"]
+
+
+def test_lost_login_shell_does_not_certify_a_result(remote):
+    result = remote("exec", command="echo success; kill -KILL $$")
+    assert result["state"] == "lost" and result["exit_code"] is None
+    assert "success" in result["stdout"] and "unknown" in result["error"]

@@ -83,6 +83,7 @@ tools:
   - request_upstream_rework
   - write_scratchpad
   - memory_note                     # 一条可复用教训 → 直接入册（无候选队列）
+  - memory_review
   - memory_recall                   # 主动深查记忆（开工已按适用面送过一批）
 
 loop_hooks:

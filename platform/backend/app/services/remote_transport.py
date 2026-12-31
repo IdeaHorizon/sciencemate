@@ -7,6 +7,7 @@ import json
 import shlex
 import sys
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -84,6 +85,12 @@ async def connect(record: dict, credentials: dict):
             en="The server host fingerprint has changed. Verify the server's identity.",
             status=409,
         ) from exc
+    except (asyncssh.PermissionDenied, asyncssh.KeyEncryptionError, asyncssh.KeyImportError) as exc:
+        raise ThereIsNoSuchHomeError(
+            "SSH 认证失败，请核对用户名、密码或密钥口令。",
+            en="SSH authentication failed. Check the username, password or key passphrase.",
+            status=401,
+        ) from exc
     except (asyncssh.Error, OSError, ValueError, TimeoutError) as exc:
         # Never reflect library error strings: they may include credentials or paths.
         raise ThereIsNoSuchHomeError(
@@ -106,6 +113,30 @@ class Tunnel:
     connection: object
     listener: object
     url: str
+
+    @classmethod
+    async def open(cls, record: dict, credentials: dict) -> Tunnel:
+        connection, _ = await connect(record, credentials)
+        try:
+            listener = await connection.forward_local_port(
+                "127.0.0.1", 0, "127.0.0.1", record["runtime_port"]
+            )
+        except BaseException as exc:
+            connection.close()
+            await connection.wait_closed()
+            if not isinstance(exc, (asyncssh.Error, OSError)):
+                raise
+            raise ThereIsNoSuchHomeError(
+                "无法建立 SSH 隧道，请检查服务器的端口转发权限。",
+                en="Cannot open the SSH tunnel. Check server port-forwarding permissions.",
+                status=503,
+            ) from exc
+        return cls(connection, listener, f"http://127.0.0.1:{listener.get_port()}")
+
+    async def close(self) -> None:
+        self.listener.close()
+        self.connection.close()
+        await self.connection.wait_closed()
 
 
 class TunnelManager:
@@ -130,34 +161,31 @@ class TunnelManager:
         async with self._locks.setdefault(server_id, asyncio.Lock()):
             if self.connected(server_id):
                 return self._active[server_id].url
-            connection, _ = await connect(
+            tunnel = await Tunnel.open(
                 record, credentials if credentials is not None else credentials_for(server_id)
             )
+            self._active[server_id] = tunnel
+            return tunnel.url
+
+    @asynccontextmanager
+    async def new_login(self, record: dict, credentials: dict):
+        """Always validate fresh credentials. Never replace a live project's tunnel."""
+        server_id = record["id"]
+        async with self._locks.setdefault(server_id, asyncio.Lock()):
+            candidate = await Tunnel.open(record, credentials)
             try:
-                listener = await connection.forward_local_port(
-                    "127.0.0.1", 0, "127.0.0.1", record["runtime_port"]
-                )
-            except BaseException as exc:
-                connection.close()
-                await connection.wait_closed()
-                if not isinstance(exc, (asyncssh.Error, OSError)):
-                    raise
-                raise ThereIsNoSuchHomeError(
-                    "无法建立 SSH 隧道，请检查服务器的端口转发权限。",
-                    en="Cannot open the SSH tunnel. Check server port-forwarding permissions.",
-                    status=503,
-                ) from exc
-            url = f"http://127.0.0.1:{listener.get_port()}"
-            self._active[server_id] = Tunnel(connection, listener, url)
-            return url
+                yield candidate.url
+                if not self.connected(server_id):
+                    self._active[server_id] = candidate
+            finally:
+                if self._active.get(server_id) is not candidate:
+                    await candidate.close()
 
     async def disconnect(self, server_id: str) -> None:
         async with self._locks.setdefault(server_id, asyncio.Lock()):
             tunnel = self._active.pop(server_id, None)
             if tunnel:
-                tunnel.listener.close()
-                tunnel.connection.close()
-                await tunnel.connection.wait_closed()
+                await tunnel.close()
 
     async def close(self) -> None:
         await asyncio.gather(*(self.disconnect(key) for key in list(self._active)))

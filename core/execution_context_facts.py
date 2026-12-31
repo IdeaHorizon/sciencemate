@@ -37,7 +37,7 @@ import os
 import sys
 from typing import Any
 
-__all__ = ["gather", "render_section", "shell_boundary", "execution_options"]
+__all__ = ["gather", "render_section", "shell_boundary", "execution_options", "restricted_read_refusal"]
 
 
 def shell_boundary(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -85,9 +85,10 @@ def execution_options(*, snapshot=None, target=None) -> dict[str, Any]:
     candidates = {}
     for spec in sorted(registered | {bound}):
         active = spec == bound
-        ready = reason = None
+        ready = reason = reads = None
         if active and snapshot.get("target", bound) == spec:
             reason = snapshot.get("unavailable_reason")
+            reads = snapshot.get("restricted_read_mechanism")
             if snapshot.get("backend") or reason:
                 ready = "write_boundary" in snapshot.get("enforced", ())
             if target and target.get("target") == spec:
@@ -98,10 +99,41 @@ def execution_options(*, snapshot=None, target=None) -> dict[str, Any]:
             "registered": True if spec in registered else None if inventory == "unknown" else False,
             "enabled": active,
             "write_boundary": ready,
+            "restricted_read_mechanism": reads,
             "reason": reason,
         }
     return {"bound": bound, "automatic_switch": False, "wsl_inventory": inventory,
             "candidates": candidates}
+
+
+def _windows_read_recovery(options):
+    if not options or options["wsl_inventory"] != "listed":
+        return "WSL 登记状态未知。请用户在 Windows 中核对发行版和 bubblewrap。"
+    if not any(name.startswith("wsl:") for name in options["candidates"]):
+        return "此机未登记可选的 WSL 发行版。需先由用户配置 WSL 和 bubblewrap。"
+    return ("请有项目设置权限的用户在本轮结束后，点击会话输入框的「本机」，"
+            "选择已登记的 WSL 发行版。须在目标内验证 bubblewrap 和所需工具。")
+
+
+def restricted_read_refusal() -> dict[str, Any] | None:
+    """Expose a known limitation before staging, approval or installation.
+
+    No receipt grants permission. prepare() still checks the final CommandSpec.
+    """
+    from core.isolation import enforcement_snapshot
+
+    snapshot = enforcement_snapshot()
+    reason = snapshot.get("restricted_read_reason")
+    if not reason:
+        return None
+    result = {
+        "status": "error", "error_code": "restricted_reads_unavailable",
+        "execution_target": snapshot["target"], "backend": snapshot["backend"],
+        "payload_spawned": False, "safe_to_retry": False, "error": reason,
+    }
+    if snapshot["backend"] == "win32":
+        result["recovery"] = _windows_read_recovery(execution_options(snapshot=snapshot))
+    return result
 
 
 #: 后端特有、由墙决定、模型靠探测要花很多轮才能发现的事实。按后端名查表。
@@ -109,7 +141,7 @@ def execution_options(*, snapshot=None, target=None) -> dict[str, Any]:
 _BACKEND_NOTES: dict[str, tuple[str, ...]] = {
     "win32": (
         "当前 Windows 受限 shell 内的 wsl.exe 不可达。不要探测、不要重试或换 shell。"
-        "交接时注明受限的是当前通道，其他发行版需单独验证。由用户在项目设置选择执行目标。",
+        "交接时注明受限的是当前通道，其他发行版需单独验证。",
         "Windows 原生程序（`whoami.exe` / `cmd.exe` / `powershell.exe`）写出的 CP936 / UTF-16LE "
         "平台已转成 UTF-8 交给你，不用 `od` / `iconv` 试编码；只有**重定向进文件**的原始字节仍是"
         "原编码，读那种文件才需要 `iconv -f CP936 -t UTF-8`（或 `-f UTF-16LE`）。",
@@ -167,6 +199,7 @@ def gather(*, snapshot: dict[str, Any] | None = None, platform: str | None = Non
                         "missing_for_attended": [],
                         "unavailable_reason": f"{exc.__class__.__name__}: {exc}"}
     facts["backend"] = snapshot.get("backend")
+    facts["restricted_read_mechanism"] = snapshot.get("restricted_read_mechanism")
     facts["shell_boundary"] = shell_boundary(snapshot)
     facts["enforced"] = list(snapshot.get("enforced") or [])
     facts["missing_for_unattended"] = list(snapshot.get("missing_for_unattended") or [])
@@ -276,6 +309,13 @@ def render_section(facts: dict[str, Any] | None = None) -> str:
     else:
         reason = f.get("unavailable_reason") or "原因未知"
         lines.append(f"- 隔离后端起不来（{reason}），受管命令无法启动。")
+    if backend == "win32" and f.get("restricted_read_mechanism") == "none":
+        lines.append(
+            "- 本机不支持受限读取。限定读取范围的工作区命令（含 Python、shell 和受管作业）、"
+            "独立复审中须隐藏材料的命令、安装依赖和 fetch_resource 无法派发。不要重试。"
+            "普通文件工具和仅需写保护的离线命令仍按各自权限执行。"
+        )
+        lines.append("- " + _windows_read_recovery(options))
     scope = (f.get("shell_boundary") or {}).get("net_scope", "unknown")
     lines.append(f"- 普通 shell 未获外网授权，后端报告的断网范围为 {scope}。不能据此推断宿主连通性。")
     if f.get("gpu"):

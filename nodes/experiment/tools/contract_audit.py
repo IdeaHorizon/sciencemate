@@ -20,6 +20,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from shared.lib.data_handoff_contract import data_request_id, request_envelope
 from core.tool_registry import _REGISTRY, ToolDefinition, contract_requirement, register_tool
 
 try:
@@ -1750,13 +1751,6 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$")
 
 
-def _canonical_json(value: Any) -> str:
-    """Canonical bytes for a request receipt, never a second lifecycle object."""
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
-    )
-
-
 def _data_dispatch_material(
     spec_id: str,
     request: dict[str, Any],
@@ -1771,29 +1765,16 @@ def _data_dispatch_material(
     actual Data child return to this already validated request, rather
     than trusting a later free-form child id or transcript preview.
     """
-    from shared.lib.data_handoff_contract import build_request_envelope
-
     payload = _compose_data_request_payload(request)
-    request_sha256 = hashlib.sha256(_canonical_json(request).encode("utf-8")).hexdigest()
-    payload_sha256 = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    envelope = build_request_envelope(
-        spec_id=spec_id,
-        spec_revision=spec_revision,
-        dispatch_id=f"{spec_id}:r{spec_revision}",
-        attempt_id="",
-        request_sha256=request_sha256,
-        purpose=str(request.get("purpose") or ""),
-        request_kind=str(request.get("request_kind") or "formal_input_preparation"),
-        required_assets=request.get("required_assets") or (),
-    )
+    envelope = request_envelope(request, spec_id, spec_revision)
     return {
         "schema_version": _DATA_DISPATCH_RECEIPT_SCHEMA,
         "spec_id": spec_id,
         "spec_revision": int(spec_revision),
         "dispatch_id": dispatch_id or f"{spec_id}:r{spec_revision}",
         "attempt_id": attempt_id or "att_1",
-        "request_sha256": request_sha256,
-        "payload_sha256": payload_sha256,
+        "request_sha256": envelope["request_sha256"],
+        "payload_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
         "handoff_envelope": envelope,
         "node_inputs": {**request, "spec": payload, "handoff_envelope": envelope},
     }
@@ -1940,7 +1921,7 @@ async def _validate_data_request_spec(
     if errors:
         state.append_transcript("data_request_spec_validation", passed=False, errors=errors)
         return {"status": "error", "errors": errors}
-    spec_id = "data_request__" + hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+    spec_id = data_request_id(request)
     scientific_authority = request.get("request_kind") == "formal_input_preparation"
     try:
         ledger = load_input_delivery_ledger(state)
@@ -2124,15 +2105,13 @@ def _inspect_delivered_dataset(
     if not isinstance(spec, dict):
         return {"status": "error", "error": "unknown spec_id; validate spec first"}
 
-    # Non-formal Raw Data delivery keeps its established compatibility path.
-    # Formal input must first acquire the managed dispatch provenance below;
-    # after that, only a dataset named by the direct child receipt is eligible.
-    # The same receipt check applies after Core deliberately skipped pause import.
-    receipt = delivery.get("data_dispatch_receipt") if isinstance(delivery, dict) else None
-    formal_receipt_missing = (
-        spec.get("request_kind") == "formal_input_preparation"
-        and not isinstance(receipt, dict)
-    )
+    # A direct dispatch, including a paused or damaged receipt, is never
+    # replaced by a sibling. Its blocker and fallback rights remain local.
+    delivery = delivery or {}
+    receipt = delivery.get("data_dispatch_receipt")
+    formal = spec.get("request_kind") == "formal_input_preparation"
+    if formal and not isinstance(receipt, dict):
+        return _inspect_forwarded_dataset(state, dataset_artifact_id, spec_id, spec, delivery)
     if isinstance(receipt, dict):
         intent_binding = _data_family_intent_binding(state)
         if not intent_binding.get("passed", False):
@@ -2172,36 +2151,11 @@ def _inspect_delivered_dataset(
                 "dataset_artifact_id": dataset_artifact_id,
                 "dataset_errors": dataset_errors,
             }
-    elif not formal_receipt_missing:
-        record = state.read_artifact(dataset_artifact_id)
     else:
-        # Do not even inspect a visible dataset before formal producer provenance exists.
-        record = None
-    if spec.get("request_kind") == "formal_input_preparation":
-        formal_errors = _formal_request_contract_errors(spec, load_run_contract(state))
-        if formal_receipt_missing or formal_errors:
-            return {
-                "status": "error",
-                "error": (
-                    "formal input consumption requires a managed Data dispatch receipt"
-                    if formal_receipt_missing else
-                    "formal input request is not bound to the current frozen preregistration"
-                ),
-                **(
-                    {
-                        "error_code": "formal_input_requires_dispatch_receipt",
-                        "spec_id": spec_id,
-                        "dataset_artifact_id": dataset_artifact_id,
-                        "next_step": (
-                            f"dispatch_data_request(spec_id={json.dumps(spec_id)}, "
-                            'user_note="Request Data to prepare and return the validated '
-                            'formal input for this spec.")'
-                        ),
-                    }
-                    if formal_receipt_missing else
-                    {"errors": formal_errors}
-                ),
-            }
+        record = state.read_artifact(dataset_artifact_id)
+    if formal and (errors := _formal_request_contract_errors(spec, load_run_contract(state))):
+        return {"status": "error", "errors": errors,
+                "error": "formal input request is not bound to the current frozen preregistration"}
     if not isinstance(record, dict) or record.get("type") != "dataset":
         return {"status": "error", "error": "dataset_artifact_id must identify dataset"}
     checked = _inspect_data_package(record, spec["required_assets"], receipt)
@@ -2211,15 +2165,58 @@ def _inspect_delivered_dataset(
     return result
 
 
+def _inspect_forwarded_dataset(state, aid, spec_id, spec, delivery):
+    """Verify an existing upstream publication, without recording a direct dispatch."""
+    from shared.lib.forwarded_data import read_forwarded_data
+
+    if "data_dispatch_receipt" in delivery or delivery.get("data_terminally_blocked"):
+        return {"status": "error", "error": "managed_data_dispatch_receipt_invalid"}
+    record, source, issue = read_forwarded_data(state, aid, spec)
+    if source is None:
+        failure = {
+            "status": "error", "error_code": "formal_input_requires_dispatch_receipt",
+            "error": "formal input consumption requires a managed Data dispatch receipt or verified upstream delivery",
+            "spec_id": spec_id, "dataset_artifact_id": aid, "upstream_data_issue": issue,
+            "next_step": (
+                f"dispatch_data_request(spec_id={json.dumps(spec_id)}, "
+                'user_note="Request Data to prepare and return the validated formal input for this spec.")'
+            ),
+        }
+        if record is not None:
+            assets = spec["required_assets"]
+            checked = inspect_dataset_package(record, required_assets=assets)
+            failure.update(inspection_only=True, asset_review=_asset_review(checked, assets),
+                           available_assets=sorted(checked.get("file_bindings", {})),
+                           next_step="Keep usable files. Check source and coverage, then request only missing "
+                                     "files or evidence without changing the frozen requirements.")
+        elif issue != "dataset_not_selected":
+            failure["next_step"] = ("Reconcile this delivery with the coordinator before requesting more work. "
+                                    "Do not replace the original source or repeat an unconfirmed dispatch.")
+        return failure
+    if delivery.get("verified") and source != delivery.get("upstream_data_source"):
+        return {"status": "error", "error": "upstream_data_source_changed"}
+    if error := _data_request_authority_error(state, spec_id, spec):
+        return error
+    checked = inspect_dataset_package(record, required_assets=spec["required_assets"])
+    _check_data_handoff(checked, request_envelope(spec, spec_id), source["producer_run_id"])
+    return {"status": "success" if checked["passed"] else "error", "spec_id": spec_id,
+            "dataset_artifact_id": aid, "upstream_data_source": source, **checked}
+
+
 def _inspect_data_package(
     record: dict[str, Any], required_assets: list[dict[str, Any]],
     receipt_obj: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Share receipt checks between whole-package consumption and partial reuse."""
     checked = inspect_dataset_package(record, required_assets=required_assets)
-    # The dispatch and delivery format determine whether a receipt is owed.
+    if isinstance(receipt_obj, dict):
+        _check_data_handoff(checked, receipt_obj.get("handoff_envelope"),
+                            str(receipt_obj.get("child_run_id") or "").strip() or None)
+    return checked
+
+
+def _check_data_handoff(checked: dict, envelope: dict | None, producer_run_id: str | None) -> None:
     # A damaged echo cannot opt out. Legacy directory packages predate v1.
-    envelope = receipt_obj.get("handoff_envelope") if isinstance(receipt_obj, dict) else None
     handoff_echo = checked.get("data_handoff")
     if isinstance(envelope, dict) and (
         checked.get("inspection_kind") == "data_file_identity" or isinstance(handoff_echo, dict)
@@ -2229,7 +2226,7 @@ def _inspect_data_package(
         handoff_errors = verify_delivery_receipt(
             envelope,
             handoff_echo,
-            expected_child_run_id=str(receipt_obj.get("child_run_id") or "").strip() or None,
+            expected_child_run_id=producer_run_id,
         )
         if handoff_errors:
             checked["passed"] = False
@@ -2244,7 +2241,6 @@ def _inspect_data_package(
                     | set(checked.get("file_bindings", {}))
                 )
                 checked["file_bindings"] = {}
-    return checked
 
 
 def _asset_review(checked: dict[str, Any], assets: list[dict]) -> dict[str, Any]:
@@ -2363,6 +2359,8 @@ async def _verify_dataset_consumption(
         delivery = entry["delivery"]
         delivery.update({"provider": "data", "verified": True, "input_package_artifact_id": dataset_artifact_id,
                          "package_dir": result["package_dir"], "manifest_path": result["manifest_path"]})
+        if "upstream_data_source" in result:
+            delivery["upstream_data_source"] = result["upstream_data_source"]
         if result.get("inspection_kind") == "data_file_identity":
             # This legacy ledger flag acknowledges consumption, never science.
             delivery.update(verification_kind="file_identity_and_requested_names",
@@ -2413,6 +2411,8 @@ register_tool(ToolDefinition(
     name="verify_dataset_consumption",
     description=(
         "For a registered Data request supply spec_id to verify the whole delivery. "
+        "If the coordinator forwarded a dataset for this same frozen request, verify it before "
+        "dispatching Data again. A partial inventory cannot authorize formal use or fallback. "
         "For an existing upstream dataset whose coverage is unclear, use inspect_files "
         "instead to compare specific relative file names read-only. This optional observation "
         "does not create a request, certify scientific suitability or authorize formal use."
@@ -3308,83 +3308,8 @@ async def _reconcile_data_dispatch(
     return result
 
 
-async def _dispatch_data_request(
-    state: Any,
-    spec_id: str,
-    user_note: str | None = None,
-    **_: Any,
-) -> dict[str, Any]:
-    """Synchronously dispatch one validated Data request and persist its receipt.
-
-    This remains a narrow wrapper over the existing run_node path. It neither
-    creates another lifecycle nor grants fallback by itself: its duty is to
-    bind the exact frozen request to one fresh direct Data child.
-    """
-    note = str(user_note or "").strip()
-    if not note:
-        return {
-            "status": "error",
-            "error": "user_note is required before dispatching Data so the user can see the declared input request",
-            "spec_id": spec_id,
-        }
-    ledger, entry, context_error = _active_data_spec_context(state, spec_id)
-    if context_error:
-        return context_error
-    request = entry["request"]
-    delivery = entry["delivery"]
-    if delivery.get("verified"):
-        return {"status": "error", "error": "validated Data delivery already exists for this spec_id"}
-    if delivery.get("data_terminally_blocked"):
-        return {
-            "status": "error",
-            "error": "Data dispatch is closed for this spec_id after a terminal blocker",
-        }
-    previous = delivery.get("data_dispatch_receipt")
-    if isinstance(previous, dict):
-        child_id = str(previous.get("child_run_id") or "")
-        terminal = _child_run_terminal_summary(state, child_id)
-        errors, report = _managed_data_dispatch_receipt_errors(
-            state, spec_id, request, delivery, require_blocked_report=True,
-        )
-        # Match record_data_delivery_outcome: vocabulary is an observation,
-        # not provenance. The report must still be exact-child and recoverable.
-        errors = [e for e in errors
-                  if not str(e).startswith("data_blocked_report_status_invalid")]
-        try:
-            payload = json.loads((report or {}).get("content") or "{}")
-        except (TypeError, json.JSONDecodeError):
-            payload = {}
-        recoverable = isinstance(payload, dict) and (
-            _data_report_status(payload) in DATA_RECOVERABLE_OUTCOMES
-            or not _acquisition_attempt_evidence(payload)
-        )
-        # Only a recorded, exact-child recoverable outcome permits a new attempt.
-        # Running/paused/unknown children and successful unconsumed deliveries
-        # stay with the existing child. Request hashes still validate above.
-        retryable = (
-            not errors and report is not None and recoverable
-            and child_id in (delivery.get("data_recoverable_runs") or [])
-            and isinstance(terminal, dict)
-            and terminal.get("status") in _TERMINAL_DATA_STATUSES
-            and (terminal.get("node_task_outcome") or {}).get("outcome") != "success"
-            and not _direct_child_terminal_dataset_ids(state, child_id)
-        )
-        if not retryable:
-            return {
-                "status": "error",
-                "error": "this spec_id already has a managed Data dispatch; reconcile or resume that child, consume its delivery, or record its recoverable outcome before retrying",
-                "spec_id": spec_id,
-                "data_run_id": child_id,
-            }
-        if not any(
-            event.get("event") == "data_request_dispatched"
-            and event.get("spec_id") == spec_id
-            and (event.get("data_dispatch_receipt") or {}).get("child_run_id") == child_id
-            for event in _events(state)
-        ):
-            return {"status": "error", "spec_id": spec_id,
-                    "error": "reconcile_data_dispatch must preserve the previous attempt receipt before retrying"}
-
+def _data_request_authority_error(state: Any, spec_id: str, request: dict) -> dict | None:
+    """Apply the same immutable task and frozen plan to direct and forwarded work."""
     intent_binding = _data_family_intent_binding(state)
     if not intent_binding.get("passed", False):
         return {
@@ -3493,6 +3418,88 @@ async def _dispatch_data_request(
                 "accepted_prereg_binding": accepted_prereg,
                 "current_prereg_binding": expected_prereg,
             }
+    return None
+
+
+async def _dispatch_data_request(
+    state: Any,
+    spec_id: str,
+    user_note: str | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Synchronously dispatch one validated Data request and persist its receipt.
+
+    This remains a narrow wrapper over the existing run_node path. It neither
+    creates another lifecycle nor grants fallback by itself: its duty is to
+    bind the exact frozen request to one fresh direct Data child.
+    """
+    note = str(user_note or "").strip()
+    if not note:
+        return {
+            "status": "error",
+            "error": "user_note is required before dispatching Data so the user can see the declared input request",
+            "spec_id": spec_id,
+        }
+    ledger, entry, context_error = _active_data_spec_context(state, spec_id)
+    if context_error:
+        return context_error
+    request = entry["request"]
+    delivery = entry["delivery"]
+    if delivery.get("verified"):
+        return {"status": "error", "error": "validated Data delivery already exists for this spec_id"}
+    if delivery.get("data_terminally_blocked"):
+        return {
+            "status": "error",
+            "error": "Data dispatch is closed for this spec_id after a terminal blocker",
+        }
+    previous = delivery.get("data_dispatch_receipt")
+    if isinstance(previous, dict):
+        child_id = str(previous.get("child_run_id") or "")
+        terminal = _child_run_terminal_summary(state, child_id)
+        errors, report = _managed_data_dispatch_receipt_errors(
+            state, spec_id, request, delivery, require_blocked_report=True,
+        )
+        # Match record_data_delivery_outcome: vocabulary is an observation,
+        # not provenance. The report must still be exact-child and recoverable.
+        errors = [e for e in errors
+                  if not str(e).startswith("data_blocked_report_status_invalid")]
+        try:
+            payload = json.loads((report or {}).get("content") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            payload = {}
+        recoverable = isinstance(payload, dict) and (
+            _data_report_status(payload) in DATA_RECOVERABLE_OUTCOMES
+            or not _acquisition_attempt_evidence(payload)
+        )
+        # Only a recorded, exact-child recoverable outcome permits a new attempt.
+        # Running/paused/unknown children and successful unconsumed deliveries
+        # stay with the existing child. Request hashes still validate above.
+        retryable = (
+            not errors and report is not None and recoverable
+            and child_id in (delivery.get("data_recoverable_runs") or [])
+            and isinstance(terminal, dict)
+            and terminal.get("status") in _TERMINAL_DATA_STATUSES
+            and (terminal.get("node_task_outcome") or {}).get("outcome") != "success"
+            and not _direct_child_terminal_dataset_ids(state, child_id)
+        )
+        if not retryable:
+            return {
+                "status": "error",
+                "error": "this spec_id already has a managed Data dispatch; reconcile or resume that child, consume its delivery, or record its recoverable outcome before retrying",
+                "spec_id": spec_id,
+                "data_run_id": child_id,
+            }
+        if not any(
+            event.get("event") == "data_request_dispatched"
+            and event.get("spec_id") == spec_id
+            and (event.get("data_dispatch_receipt") or {}).get("child_run_id") == child_id
+            for event in _events(state)
+        ):
+            return {"status": "error", "spec_id": spec_id,
+                    "error": "reconcile_data_dispatch must preserve the previous attempt receipt before retrying"}
+
+    if error := _data_request_authority_error(state, spec_id, request):
+        return error
 
     spec_revision = int(delivery.get("spec_revision") or 1)
     attempts = list(delivery.get("attempts") or [])

@@ -542,3 +542,45 @@ async def test_submit_routes_ssh_before_applying_native_resource_defaults(state,
     )
     assert conflicting_target["reason"] == "resource_requires_ssh"
     assert [action for action, _ in calls] == ["list"]
+
+
+@pytest.mark.asyncio
+async def test_direction_change_during_staging_releases_intent_without_launch(state, supervisor, monkeypatch):
+    from core import task_constraints
+
+    calls, _ = supervisor
+    bridge = remote_resources._handler
+
+    async def revoke_after_upload(request_state, action, params):
+        response = await bridge(request_state, action, params)
+        if action == "put":
+            task_constraints.save(state, task_constraints.TaskConstraints(new_experiment_execution=False))
+        return response
+
+    monkeypatch.setattr(remote_resources, "_handler", revoke_after_upload)
+    source = state.root / "input.txt"
+    source.write_text("staged")
+    result = await _submit(state, command="cat input.txt", foreground_wait_s=5,
+                           stage_in=[{"src": str(source), "dst": "input.txt"}])
+    assert result.get("error_code") == "new_experiment_execution_disabled", result
+    assert not result["job_submitted"] and not result["executed"]
+    assert all(action != "submit" for action, _ in calls)
+    events = [r["kind"] for r in ledger.open_ledger(state).records()
+              if r.get("nonce") == result["submission_nonce"]]
+    assert "job_absent" in events and "submission_attempted" not in events
+
+
+@pytest.mark.asyncio
+async def test_blocking_new_jobs_does_not_cancel_or_replay_existing_job(state, supervisor):
+    from core import task_constraints
+
+    calls, _ = supervisor
+    submitted = await _submit(state, command="printf 'once'", foreground_wait_s=5)
+    assert submitted["state"] == "succeeded", submitted
+    task_constraints.save(state, task_constraints.TaskConstraints(new_experiment_execution=False))
+    observed = await _status(state, submitted["job_id"])
+    assert observed["state"] == "succeeded", observed
+    blocked = await _submit(state, command="printf 'once'", foreground_wait_s=5)
+    assert not blocked["job_submitted"], blocked
+    assert [action for action, _ in calls].count("submit") == 1
+    assert all(action != "cancel" for action, _ in calls)

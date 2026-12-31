@@ -8,46 +8,19 @@ to certify a verdict, and cannot be silently replaced by the latest copy.
 from __future__ import annotations
 
 import hashlib
-import os
-import stat
 from pathlib import Path
 
-from core.project_workspace import ordinary_workspace_file, resolve_tool_path
+from core.project_file_evidence import ProjectFiles
+from core.project_workspace import resolve_tool_path
 
-_MAX_FILE_BYTES = 16 * 1024 * 1024
 _MAX_SOURCES = 64
-
-
-def _observe(root: Path, path: Path) -> dict | None:
-    if not ordinary_workspace_file(root, path, source=True):
-        return None
-    if not path.is_file() or not 0 < path.stat().st_size <= _MAX_FILE_BYTES:
-        return None
-    with path.open("rb") as f:
-        before = os.fstat(f.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            return None
-        data = f.read(_MAX_FILE_BYTES + 1)
-        after = os.fstat(f.fileno())
-    if (
-        len(data) > _MAX_FILE_BYTES
-        or len(data) != before.st_size
-        or before.st_mtime_ns != after.st_mtime_ns
-        or before.st_ctime_ns != after.st_ctime_ns
-    ):
-        return None
-    return {
-        "project_path": path.relative_to(root).as_posix(),
-        "bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-    }
 
 
 def pin_project_files(state, rows: list[dict]) -> dict[str, dict]:
     worktree = getattr(state, "project_worktree", None)
     if not worktree:
         return {}
-    root = Path(worktree).resolve()
+    files = ProjectFiles(state)
     pins = {}
     seen = set()
     for row in rows:
@@ -62,7 +35,7 @@ def pin_project_files(state, rows: list[dict]) -> dict[str, dict]:
                 if "__" in ref and state.artifact_head(ref) is not None:
                     continue
                 path = resolve_tool_path(state, ref, write=False)
-                if pin := _observe(root, path):
+                if pin := files.observe(path):
                     pins[ref] = pin
             except (ValueError, OSError, RuntimeError):
                 # The original evidence reference remains in the author's row.
@@ -75,11 +48,11 @@ def file_is_current(state, pin) -> bool:
     if not worktree or not isinstance(pin, dict):
         return False
     try:
-        root = Path(worktree).resolve()
+        files = ProjectFiles(state)
         relative = Path(pin["project_path"])
         if relative.is_absolute() or ".." in relative.parts:
             return False
-        return _observe(root, root / relative) == pin
+        return files.observe(files.root / relative) == pin
     except (KeyError, ValueError, TypeError, OSError, RuntimeError):
         return False
 

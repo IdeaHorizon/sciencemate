@@ -6,13 +6,14 @@ one unavailable scope never suppresses a healthy scope.
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 import json
 import hashlib
 import math
 import os
 import re
 import unicodedata
+from threading import Lock
 
 _STOP = frozenset("a an the is are was were be been being do does did how what which whether why can could would should i we you it this that these those of to and or in on at for from with as by about affect evidence shows".split())
 _FIELDS = ("id", "canonical_name", "aliases", "description", "claim_text", "statement", "why", "practice",
@@ -31,6 +32,14 @@ class KnowledgeRead:
         self._rows = {}
         self._by_id = {}
         self._effective = {}
+        self._source_checks = {}
+
+    def source_restriction(self, row):
+        # A single query can reach the same evidence through a claim, a
+        # concept and a direct material search. Never memoize across queries.
+        if id(row) not in self._source_checks:
+            self._source_checks[id(row)] = (row, _invalid_source(self, row))
+        return self._source_checks[id(row)][1]
 
     def __getattr__(self, key):
         return getattr(self.state, key)
@@ -89,26 +98,90 @@ def text_of(record):
     return " ".join(details).strip()
 
 
-def lexical_rank(records, query):
-    """BM25 ranking with exact-ID and phrase matches; no whole-query requirement."""
-    if not query.strip():
+_RECORD_ID = re.compile(r"(claim|concept|experiment|chunk)_[a-f0-9]{8,12}", re.I)
+
+
+def id_entity(query):
+    """Do not treat words such as 'experiment_setup' as a record locator."""
+    match = _RECORD_ID.fullmatch(query.strip())
+    return match[1].lower() + "s" if match else None
+
+
+def candidates(state, entity, query, scope=None):
+    """Resolve a locator within the allowed scope before validating material pins."""
+    state = read_scope(state)
+    if id_entity(query) == entity:
+        key = query.strip().lower()
+        rows = [r for r in state.list_kb(entity, scope_filter=scope) if r.get("id") == key]
+        return effective_views(state, entity, rows)
+    return state.views(entity, scope)
+
+
+# Cache only de-identified term frequencies of large materials. This process-local
+# accelerator cannot enumerate IDs or return text, ranking still iterates freshly
+# authorized records and validates the exact text on every explicit search.
+_TERM_LIMIT = 100_000
+_terms = OrderedDict()
+_term_lock = Lock()
+
+
+def _term_digest(term):
+    return hashlib.sha256(term.encode()).digest()
+
+
+def _frequency(text, wanted, namespace):
+    if namespace is None or len(text) < 4096:
+        counts = Counter(tokens(text))
+        return sum(counts.values()), {k: counts[k] for k in wanted & counts.keys()}
+
+    key = hashlib.sha256(namespace + text.encode()).digest()
+    with _term_lock:
+        entry = _terms.get(key)
+        if entry:
+            _terms.move_to_end(key)
+    if not entry:
+        counts = Counter(tokens(text))
+        entry = sum(counts.values()), {_term_digest(k): count for k, count in counts.items()}
+        if len(counts) <= _TERM_LIMIT:
+            with _term_lock:
+                _terms[key] = entry
+                total = sum(len(table) for _, table in _terms.values())
+                while len(_terms) > 128 or total > _TERM_LIMIT:
+                    _, (_, table) = _terms.popitem(last=False)
+                    total -= len(table)
+    size, table = entry
+    return size, {k: n for k in wanted if (n := table.get(_term_digest(k)))}
+
+
+def lexical_rank(records, query, *, namespace=None, terms_by_id=None):
+    """BM25 over authenticated revisions, with exact-ID and phrase matches."""
+    if not records or not query.strip():
         return [(r, 0.0) for r in records]
+    folded = query.strip().casefold()
+    exact = [(r, 100.0) for r in records if str(r.get("id", "")).casefold() == folded]
+    if exact:
+        return exact
     wanted = set(tokens(query))
-    counters = [Counter(tokens(text_of(r))) for r in records]
-    df = Counter(t for c in counters for t in c)
-    mean_len = sum(sum(c.values()) for c in counters) / max(1, len(counters)) or 1
+    prepared = []
+    df = Counter()
+    for row in records:
+        text = text_of(row)
+        length, counts = _frequency(text, wanted, namespace)
+        df.update(counts.keys())
+        prepared.append((length, counts, folded in text.casefold()))
+    mean_len = sum(p[0] for p in prepared) / len(records) or 1
     out = []
-    for record, counts in zip(records, counters):
-        length, score = sum(counts.values()), 0.0
-        for term in wanted & counts.keys():
-            freq = counts[term]
+    for record, (length, counts, phrase) in zip(records, prepared):
+        score = 3.0 if phrase else 0.0
+        for term, freq in counts.items():
             idf = math.log(1 + (len(records) - df[term] + .5) / (df[term] + .5))
             score += idf * freq * 2.2 / (freq + 1.2 * (.25 + .75 * length / mean_len))
-        if query.strip().casefold() == str(record.get("id", "")).casefold():
-            score += 100
-        elif query.casefold() in text_of(record).casefold():
-            score += 3
         if score > 0:
+            if terms_by_id is not None:
+                distinct = (term for term in counts if len(term) <= 64)
+                terms_by_id[record["id"]] = sorted(
+                    distinct, key=lambda term: (df[term], counts[term], -len(term), term)
+                )[:4]
             out.append((record, score))
     return sorted(out, key=lambda pair: (-pair[1], str(pair[0].get("id", ""))))
 
@@ -192,7 +265,8 @@ def effective_views(state, entity: str, records: list[dict]) -> list[dict]:
     if not records or entity not in {"claims", "concepts", "chunks"}:
         return records
     if entity == "chunks":
-        return [{**r, "restriction": reason} if (reason := _invalid_source(state, r)) else r
+        read = read_scope(state)
+        return [{**r, "restriction": reason} if (reason := read.source_restriction(r)) else r
                 for r in records]
 
     # The requested rows can be just one ID, or one scope. Build the graph
@@ -351,6 +425,7 @@ def capture_evidence(state, record):
 
 def evidence_view(state, record):
     """Annotate source versions without changing scientific verdicts or records."""
+    state = read_scope(state)
     links, stale, unresolved = [], [], []
     pinned = {p.get("source_id"): p for p in record.get("evidence_links") or []}
     for source in record.get("sources") or []:
@@ -370,7 +445,7 @@ def evidence_view(state, record):
             if source_record.get("origin_file_pin") is not None:
                 link["version_known"] = True
                 link["file_pin"] = source_record["origin_file_pin"]
-            if _invalid_source(state, source_record):
+            if state.source_restriction(source_record):
                 stale.append(source)
             if source_record.get("superseded_by") or source_record.get("superseded_by_chunk_id") or not is_current(source_record):
                 stale.append(source)
@@ -420,10 +495,10 @@ def _diverse_candidates(ordered, by_id):
 
 
 def retrieve(state, entity, query, *, limit=20, records=None, scope=None, conditions=None,
-             include_invalid=False, semantic=True, min_cosine=.70, current_view=False):
+             include_invalid=False, semantic=True, min_cosine=.70, current_view=False, rebuild=True):
     state = read_scope(state)
     if records is None:
-        records = state.views(entity, scope)
+        records = candidates(state, entity, query, scope)
     elif not current_view:
         records = effective_views(state, entity, records)
     corrections = []
@@ -432,12 +507,22 @@ def retrieve(state, entity, query, *, limit=20, records=None, scope=None, condit
                      (row.get("research_judgment") or {}).get("status") in {"refuted", "withdrawn"}]
         corrections = [row for row, _ in lexical_rank(withdrawn, query)[:3]]
     records = [r for r in records if include_invalid or is_current(r)]
-    lexical = lexical_rank(records, query)
+    namespace = None
+    if entity == "chunks":
+        identity = [getattr(state, field, None) for field in (
+            "tenant_id", "project_id", "session_id", "project_worktree", "project_root"
+        )]
+        namespace = hashlib.sha256(json.dumps(identity, default=str).encode()).digest()
+    terms_by_id = {} if entity == "chunks" else None
+    lexical = lexical_rank(records, query, namespace=namespace, terms_by_id=terms_by_id)
     health = {"mode": "lexical", "semantic": "disabled", "scopes": {}, "record_count": len(records)}
     if not getattr(state, "project_id", None) and any(r.get("scope") == "project" for r in records):
         health["scopes"]["project"] = "lexical_only_without_project_id"
     semantic_hits = []
-    if (query.strip() and semantic and entity in {"claims", "concepts"}
+    exact = id_entity(query) == entity
+    if exact:
+        health["mode"] = "id"
+    if (not exact and query.strip() and semantic and entity in {"claims", "concepts"}
             and os.getenv("HARNESS_DISABLE_SEMANTIC_DEDUP") != "1"):
         try:
             from core.embeddings import get_default_embedding_client
@@ -453,9 +538,9 @@ def retrieve(state, entity, query, *, limit=20, records=None, scope=None, condit
                     continue
                 project_id = project if selected == "project" else None
                 try:
-                    rebuilt = index.rebuild_if_needed(selected, project_id, client=client)
+                    rebuilt = rebuild and index.rebuild_if_needed(selected, project_id, client=client)
                     if index.should_rebuild(selected, project_id, client=client):
-                        health["scopes"][selected] = "source_changed_during_build"
+                        health["scopes"][selected] = "source_changed_during_build" if rebuild else "rebuild_pending"
                     else:
                         # Even a valid manifest is suspect if it covers a different
                         # set of rows from the authorized State (e.g. wrong branch).
@@ -482,10 +567,10 @@ def retrieve(state, entity, query, *, limit=20, records=None, scope=None, condit
             health.update(semantic="unavailable", reason=type(exc).__name__ + ": " + str(exc).splitlines()[0][:220])
     by_id = {r.get("id"): r for r in records}
     fusion, lex_score, sem_score = {}, {}, {}
-    wanted = set(tokens(query))
+    wanted = set(tokens(query)) if semantic_hits else set()
     for rank, (record, score) in enumerate(lexical):
         key = record.get("id")
-        coverage = len(wanted & set(tokens(text_of(record)))) / max(1, len(wanted))
+        coverage = len(wanted & set(tokens(text_of(record)))) / len(wanted) if wanted else 0
         # One generic word must not outweigh a strong cross-language candidate.
         fusion[key] = fusion.get(key, 0) + (.35 * coverage if semantic_hits else 1) / (60 + rank + 1)
         lex_score[key] = score
@@ -519,6 +604,8 @@ def retrieve(state, entity, query, *, limit=20, records=None, scope=None, condit
                                "semantic_score": round(float(sem_score.get(key, 0)), 6),
                                "candidate_only": True,
                                "condition_match": compare_conditions(record.get("scope_dimensions") or {}, conditions)}
+        if terms_by_id and terms_by_id.get(key):
+            record["retrieval"]["matched_terms"] = terms_by_id[key]
         if entity == "claims" and callable(getattr(state, "get_kb_record", None)):
             record["evidence"] = evidence_view(state, record)
         if entity == "claims" and record.get("research_judgment"):

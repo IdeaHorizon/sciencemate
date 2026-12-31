@@ -202,3 +202,9 @@ def test_run_node_rejects_experiment_manuscript_deliverable(tmp_path: Path):
     )
     assert res_path["status"] == "error"
     assert res_path.get("error_code") == "experiment_cannot_own_manuscript_deliverable", res_path
+
+    for inputs in ({"complete_manuscript": True}, {"writing_work": {
+            "scope": "complete_manuscript", "requested_outputs": ["pdf"]}}):
+        result = asyncio.run(run_node._run_node_tool(
+            state, node_type="experiment", node_inputs=inputs))
+        assert result["suggested_owner"] == "writing" and result["child_started"] is False

@@ -880,7 +880,7 @@ def _describe_lock_holder(text: str) -> str:
     return (
         f"project session is already running "
         f"(held by pid {record['pid']} since {since}). "
-        "If that process is gone, the platform reaps it at startup reconciliation."
+        "The existing process owns the session lock. This request was not dispatched."
     )
 
 
@@ -2341,25 +2341,47 @@ def _select_academic_search_results(*args, **kwargs):
 
 def _local_literature_assets(papers: list[dict[str, Any]], *, include_figures: bool = True) -> dict[str, dict[str, Any]]:
     from core.paths import literature_papers_dir
+    from nodes.literature.tools.literature_catalog import catalog_key
+    from shared.contrib.literature_identity import content_key, publication_id
     root = literature_papers_dir().resolve()
     catalog = root / "literature_catalog.sqlite3"
     if not catalog.is_file():
         return {}
-    wanted = {str(p.get("doi") or "").strip().lower() for p in papers if p.get("doi")}
+    wanted = {content_key(p) for p in papers if catalog_key(p)}
+    wanted.discard("")
     if not wanted:
         return {}
+    # Older catalogs may store the asset under the publication DOI. Only
+    # return a link after checking the identity recorded on the stored row.
+    keys = {key for p in papers for key in (catalog_key(p), publication_id(p)) if key}
+    keys.update(wanted)
+    keys.update(catalog_key({"url": p["url"]}) for p in papers if p.get("url"))
     assets = {}
     try:
         with sqlite3.connect(catalog) as conn:
-            rows = conn.execute("SELECT doi, article_dir, pdf_path, figure_path FROM papers WHERE lower(doi) IN (%s)" % ",".join("?" for _ in wanted), tuple(wanted)).fetchall()
+            queries = sorted(keys)
+            rows = []
+            for offset in range(0, len(queries), 400):
+                batch = queries[offset:offset + 400]
+                marks = ",".join("?" for _ in batch)
+                rows.extend(conn.execute(
+                    "SELECT doi, article_dir, pdf_path, figure_path, metadata_json "
+                    f"FROM papers WHERE lower(doi) IN ({marks})", batch,
+                ))
     except sqlite3.Error:
         return {}
-    for doi, article_dir, pdf_path, figure_path in rows:
+    for doi, article_dir, pdf_path, figure_path, metadata in rows:
         try:
+            record = json.loads(metadata)
+            if not isinstance(record, dict) or not catalog_key(record):
+                continue
+            key = content_key(record)
+            if key not in wanted or (key in assets and doi != catalog_key(record)):
+                continue
             article = Path(article_dir).resolve()
             if not article.is_relative_to(root):
                 continue
-        except (OSError, ValueError):
+        except (OSError, TypeError, ValueError):
             continue
         pdf = Path(pdf_path).resolve() if pdf_path else None
         if pdf and (not pdf.is_file() or not pdf.is_relative_to(root)):
@@ -2368,8 +2390,7 @@ def _local_literature_assets(papers: list[dict[str, Any]], *, include_figures: b
             found = sorted((article / "paper").glob("*.pdf")) if (article / "paper").is_dir() else []
             pdf = found[0].resolve() if found else None
         figures = [f.resolve() for f in sorted((article / "figure").glob("*") if (article / "figure").is_dir() else []) if f.is_file() and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}]
-        key = str(doi).lower()
-        base = "/api/v1/literature/asset?doi=" + quote(key, safe="")
+        base = "/api/v1/literature/asset?doi=" + quote(str(doi).lower(), safe="")
         assets[key] = {"local_pdf_url": base + "&kind=pdf" if pdf else None, "local_figure_urls": ([base + "&kind=figure&name=" + quote(f.name, safe="") for f in figures] if include_figures else [])}
     return assets
 
@@ -3016,13 +3037,14 @@ async def run_literature_search_plan(request: dict[str, Any]) -> dict[str, Any]:
 
 async def run_literature_search(request: dict[str, Any], progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     from nodes.literature.tools.academic_search import AcademicSearchError, run_literature_search as search
+    from shared.contrib.literature_identity import content_key
     try:
         result = await search(request, progress)
     except AcademicSearchError as exc:
         raise RequestError(exc.code, str(exc), details=exc.details) from exc
     assets = _local_literature_assets(result["papers"])
     for paper in result["papers"]:
-        asset = assets.get(str(paper.get("doi") or "").lower(), {})
+        asset = assets.get(content_key(paper), {})
         paper["local_pdf_url"] = asset.get("local_pdf_url")
         paper["local_figure_urls"] = asset.get("local_figure_urls", [])
     return result
@@ -3527,6 +3549,7 @@ async def run_platform_request(
     from core.loader import load_harness
     from core.paths import runs_parent
     from core.pause import get_deepest_paused
+    from shared.lib.filesystem import resolved_path
     from shared.tools.run_node import (
         recover_interrupted_decision_actions,
         set_child_event_sink,
@@ -3681,7 +3704,7 @@ async def run_platform_request(
                 if raw_status == "paused" and pause_path.exists()
                 else None
             ),
-            "conversation_path": str(conversation_path(state).resolve()),
+            "conversation_path": resolved_path(conversation_path(state)),
             "state_dir": str(state.root.resolve()),
             "project_root": (str(state.project_root.resolve()) if state.project_root else None),
             "tokens_used": state.tokens_used,
@@ -4278,6 +4301,7 @@ class PlatformSession:
     ) -> dict[str, Any]:
         import chat
         from core.conversation_store import conversation_path
+        from shared.lib.filesystem import resolved_path
 
         after_artifacts = _artifact_snapshot(self.base_dir)
         pause_event, pause_path = self._pause_details()
@@ -4307,7 +4331,7 @@ class PlatformSession:
             "pause_pending_path": (
                 str(pause_path.resolve()) if status == "paused" and pause_path.exists() else None
             ),
-            "conversation_path": str(conversation_path(self.state).resolve()),
+            "conversation_path": resolved_path(conversation_path(self.state)),
             "state_dir": str(self.state.root.resolve()),
             "project_root": (
                 str(self.state.project_root.resolve()) if self.state.project_root else None
@@ -5667,6 +5691,12 @@ async def serve_jsonl(
             # Read at execution, never at queue admission. A reused worker must
             # forget a previous opt-in if a subsequent request omits it.
             if op in {"turn", "run_unattended"}:
+                from core import network_review
+
+                try:
+                    network_review.bind(session.state, binding.get("network_review"))
+                except ValueError as exc:
+                    raise RequestError("review_superseded", str(exc)) from exc
                 session.state.background_curation = raw.get("background_curation") is True
                 session.state.hook_state.pop("_research_context", None)
                 research = binding.get("research_context") or {}

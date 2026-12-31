@@ -349,7 +349,7 @@ def task_identity_mismatch(info: dict, task_identity: dict | None) -> str | None
     三个字段逐字相等才算对得上（#1080 验收 5）。`None` = 对得上（或本次派发
     没带身份，那时不比 —— 不比和比过了是两回事，调用方据返回值区分）。
     """
-    if not task_identity:
+    if task_identity is None:
         return None
     pairs = (
         ("task_instance_uuid", "任务身份"),
@@ -1039,16 +1039,6 @@ def _resolve_deliverable(
     path = fields.get("path")
     kind = canonical_artifact_type(kind.strip()) if isinstance(kind, str) else ""
     path = path.strip() if isinstance(path, str) else ""
-    if child.node_type == "experiment" and (
-        kind == "manuscript"
-        or path.replace("\\", "/").lstrip("./").startswith(("paper/", "writing/"))
-    ):
-        return None, {
-            "status": "error",
-            "error_code": "experiment_cannot_own_manuscript_deliverable",
-            "suggested_owner": "writing",
-            "error": "请将最终稿件和论文 PDF 交给 Writing。Experiment 可以核验环境或准备依赖。",
-        }
     if not path or kind not in child.output_types:
         return None, {
             "status": "error", "error_code": "invalid_deliverable",
@@ -1230,9 +1220,7 @@ async def _run_node_tool(
         except result_review.AssignmentChanged as exc:
             return {"status": "error", "error_code": "assessment_changed",
                     "error": str(exc), "child_started": False}
-        node_inputs = {**inputs}
-        if task:
-            node_inputs["task"] += "\nAdditional question from the coordinator: " + task.strip()
+        node_inputs = result_review.assignment_inputs(state, assessment_subject, inputs, task)
         task = None
     from core.delegation_inputs import resolve as resolve_delegation_inputs
     node_inputs, input_file_observation, input_error = resolve_delegation_inputs(
@@ -1276,6 +1264,48 @@ async def _run_node_tool(
                                     moved_fields=misplaced)
 
     requested_inputs = json.loads(json.dumps(node_inputs, ensure_ascii=False, default=str))
+
+    if node_type == "experiment":
+        fields = deliverable if isinstance(deliverable, dict) else {}
+        path, kind = fields.get("path"), fields.get("artifact_type")
+        target = path.strip().replace("\\", "/").lstrip("./") if isinstance(path, str) else ""
+        work = (node_inputs or {}).get("writing_work")
+        if ((node_inputs or {}).get("complete_manuscript") is True
+                or isinstance(work, dict) and work.get("scope") == "complete_manuscript"
+                or isinstance(kind, str) and canonical_artifact_type(kind.strip()) == "manuscript"
+                or target.startswith(("paper/", "writing/"))):
+            return {
+                "status": "error", "child_started": False,
+                "error_code": "experiment_cannot_own_manuscript_deliverable",
+                "suggested_owner": "writing",
+                "error": "请将最终稿件和论文 PDF 交给 Writing。Experiment 可以核验环境或准备依赖。",
+            }
+
+    # This is a host commission. Only the coordinator can request it in the
+    # current call. A file, prior child configuration or natural-language task
+    # must never make an analysis eligible to authorize drafting.
+    manuscript_review = (node_inputs or {}).get("manuscript_review", False)
+    if ("manuscript_review" in _ or type(manuscript_review) is not bool
+            or (node_type == "analysis" and type((node_inputs or {}).get("reconsider_direction", False)) is not bool)):
+        return {"status": "error", "error_code": "invalid_review_request", "child_started": False,
+                "error": "Use boolean flags in node_inputs for reconsider_direction or manuscript_review."}
+    if "manuscript_review" in (node_inputs or {}):
+        node_inputs = dict(node_inputs)
+        del node_inputs["manuscript_review"]
+    if manuscript_review:
+        from core.side_effect_contract import promised_read_only
+        if (state.node_type != "_orchestrator" or node_type != "analysis"
+                or (requested_input_source["node_inputs"] or {}).get("manuscript_review") is not True
+                or read_only or promised_read_only(state) or resume_run_id not in (None, "", "fresh")
+                or node_inputs.get("reconsider_direction") or node_inputs.get("project_replan_source")
+                or node_inputs.get("mode") or node_inputs.get("edit_target")
+                or node_inputs.get("brief_source") == "session_request"):
+            return {"status": "error", "error_code": "invalid_review_request", "child_started": False,
+                    "error": "Use an explicit node_inputs.manuscript_review=true on a fresh coordinator "
+                             "assignment to analysis, without direction, editing or resume options."}
+        # Adapt to Analysis's existing independent judgment contract. Its
+        # direction choice alone never confers drafting authority.
+        node_inputs["reconsider_direction"] = True
 
     # A user's open research question can be delegated without an invented
     # interpretation of the results. Narrower scientific assignments keep
@@ -1327,7 +1357,7 @@ async def _run_node_tool(
         except ValueError as exc:
             return {"status": "error", "error_code": "invalid_study_comparison", "error": str(exc)}
 
-    evidence_attempts = None
+    review_launch = {}
     if state.node_type == "_orchestrator":
         from core import manuscript_evidence
         fresh_assignment = not read_only and not recovering_call
@@ -1339,8 +1369,12 @@ async def _run_node_tool(
             if hold := manuscript_evidence.before_manuscript(
                     state, node_inputs, resume_run_id=resume_run_id, read_only=read_only):
                 return hold
-        elif fresh_assignment and node_type == "analysis" and (node_inputs or {}).get("reconsider_direction") is True:
-            node_inputs, evidence_attempts = manuscript_evidence.review_assignment(state, node_inputs)
+        elif manuscript_review:
+            node_inputs, attempts = manuscript_evidence.review_assignment(state, node_inputs)
+            if attempts is None:
+                return {"status": "error", "error_code": "no_research_review", "child_started": False,
+                        "error": "No research review is pending. Use a plain task for an independent consultation."}
+            review_launch = {"manuscript_evidence": attempts, "review_protocol": 2}
 
     if (not recovering_call and _LEGACY_DECISION.get() is None
             and node_type != "_reviewer"
@@ -1428,6 +1462,16 @@ async def _run_node_tool(
         authorized_flow_entry = None
 
     from core import callee_policy, task_constraints as _tc
+
+    # Only the host can attest that this dispatch resolved the frozen
+    # registration. A caller-provided envelope grants no forwarding rights.
+    data_binding = {}
+    if (node_type == "data" and state.node_type == "_orchestrator"
+            and getattr(state, "project_worktree", None) and resume_run_id in (None, "", "fresh")):
+        from shared.lib.data_handoff_contract import bind_coordinator_request
+        if bound := bind_coordinator_request(state, node_inputs or {}):
+            node_inputs = bound
+            data_binding["data_request_sha256"] = bound["handoff_envelope"]["request_sha256"]
 
     # Monotonically inherit parent task constraints and narrow with any structured
     # declaration supplied on this dispatch (#1338, #1383 Item D).
@@ -1681,7 +1725,7 @@ async def _run_node_tool(
         else:
             # 未绑 Project 的 CLI / fixture run：真正搬运文件。
             upstream_artifacts = _ok
-    elif _bound:
+    elif _bound and (node_type != "experiment" or resume_run_id in (None, "", "fresh")):
         # Multiple historical records are context, not a dispatch qualification.
         _auto_ids, _conflict = _canonical_input_selection(
             state, node_type,
@@ -1724,6 +1768,7 @@ async def _run_node_tool(
     sub_run_id = f"{state.node_type}->{node_type}@d{new_depth}"
     # Recovery selects an exact saved child. New calls never guess an old run.
     _resume_run_id: str | None = None
+    restore_assignment = False
     if resume_run_id == "fresh":
         # fresh = 放弃续跑另起一条，不是在旧的还活着时并排再起一条（#1199，#1052 验收 4）。
         # 同任务身份还有执行者的 child 在 → 拒，给出 cancel 出口；不替模型自动 cancel
@@ -1763,32 +1808,35 @@ async def _run_node_tool(
                 "requested_resume_run_id": resume_run_id,
             }
         _resume_run_id = resume_run_id
-        # 显式指名续跑：身份对不上**报错**，既不静默新开也不静默续上
-        # （#1080 验收 5）。挑出那条 run 的记录来比 —— 比不到就是另一回事，
-        if _identity:
-            _target = None
-            target_log = state.root.parent / resume_run_id / "transcript.jsonl"
-            if target_log.exists():
-                with target_log.open(encoding="utf-8") as stream:
-                    for line in stream:
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if event.get("event") == "run_start":
-                            _target = event
-                            break
-            _why = task_identity_mismatch(_target, _identity) if _target else None
-            if _why:
+        if _identity or node_type == "experiment":
+            from core.delegation_inputs import experiment_resume_inputs, first_dispatch
+
+            directory = base_dir / resume_run_id
+            try:
+                target, original_ids = first_dispatch(directory)
+                if not target or not same_node(target.get("node_type"), node_type):
+                    raise ValueError("找不到该节点的原始派发记录")
+                mismatch = task_identity_mismatch(target, _identity or {})
+                if mismatch:
+                    raise ValueError(mismatch)
+                if node_type == "experiment" and not _identity:
+                    if selected_input_ids is None:
+                        selected_input_ids = original_ids
+                    node_inputs = experiment_resume_inputs(
+                        directory, node_inputs or {}, selected_input_ids
+                    )
+                    # The original child already holds the selected files. Recopying
+                    # today's versions would change an otherwise identical assignment.
+                    upstream_artifacts = []
+                    restore_assignment = True
+            except (OSError, ValueError, TypeError) as exc:
                 return {
-                    "status": "error",
-                    "error_code": "resume_task_identity_mismatch",
+                    "status": "error", "error_code": "resume_task_identity_mismatch",
+                    "child_started": False, "requested_resume_run_id": resume_run_id,
                     "error": (
-                        f"run {resume_run_id} 服务的不是这个任务：{_why}。\n"
-                        "续上去等于让同一个 run 先后服务两件不同的事（那正是 #1052 里"
-                        "新任务落回旧 child 上下文的形状）。要么带对身份，要么"
-                        "`resume_run_id='fresh'` 显式新开。"),
-                    "requested_resume_run_id": resume_run_id,
+                        f"无法按原任务续跑 {resume_run_id}（{exc}）。"
+                        "继续原任务时保留原合同身份，省略任务正文和输入选择。"
+                        "任务或输入已变更时请用 resume_run_id='fresh'，保留原运行和已有成果。"),
                 }
     if node_type == "writing" and _resume_run_id:
         from nodes.writing.work_owner import stopped_author_result
@@ -1809,6 +1857,7 @@ async def _run_node_tool(
         depth=new_depth,
         sub_run_id=sub_run_id,
         resume_run_id=_resume_run_id,
+        **({"restore_assignment": True} if restore_assignment else {}),
         deliverable=deliverable,
         # 「这个任务允许中途停下作业吗」只能由派发方回答（#1084 第二节）。
         planned_stop_authorized=bool(planned_stop_authorized),
@@ -1864,6 +1913,7 @@ async def _run_node_tool(
         forwarded_artifacts=[a["type"] + ":" + a["name"] for a in upstream_artifacts],
         autoresolved=autoresolved_note,
         node_inputs_preview=str(node_inputs or {})[:300],
+        **data_binding,
         # 这次派发的身份（#1080 第 4 条）。子 run 的 `parent_dispatch_id` 就是它
         # —— 审计据此把「父这边的哪一次调用」和「子那边的哪一个 run」接上。
         dispatch_id=_dispatch_id,
@@ -1894,9 +1944,13 @@ async def _run_node_tool(
     study_goal_digest = None
     if state.node_type == "_orchestrator" and (
             node_type in {"_reviewer", "writing", "analysis"} or
+            (node_type in {"literature", "experiment", "observation", "derivation"}
+             and continuous_research.enabled(state)) or
             (node_type == "experiment" and not (node_inputs or {}).get("study_comparison"))):
         from core.study_feedback import available_goal_digest
         study_goal_digest = available_goal_digest(state)
+        from core.research_target import binding
+        review_launch["research_target_binding"] = binding(state)
 
     child_dispatch.prepare(state, {
         "dispatch_id": _dispatch_id,
@@ -1905,7 +1959,7 @@ async def _run_node_tool(
         **({"study_goal_digest": study_goal_digest} if study_goal_digest else {}),
         **({"issue_review_epoch": state.hook_state.get("_issue_review_epoch", 0)}
            if node_type == "analysis" and continuous_research.enabled(state) else {}),
-        **({"manuscript_evidence": evidence_attempts} if evidence_attempts is not None else {}),
+        **review_launch,
         **({"assessment_subject": assessment_subject} if assessment_subject is not None else {}),
         "execution": dict(child_args, parent_dispatch_id=_dispatch_id),
         **({"background_owner": owner} if owner and background else {}),
@@ -2771,8 +2825,15 @@ def _finish_child(
                 n_proposals=(_receipt or {}).get("n_proposals"),
                 reason=None if _ok else _why,
             )
+    # Project delivery is by reference. Pin what the parent received even
+    # if the child's summary is later replaced by another loop of that run.
+    data_return = {}
+    if node_type == "data":
+        from shared.lib.data_handoff_contract import canonical_digest
+        data_return["returned_artifacts_sha256"] = canonical_digest(summary.get("artifacts"))
     state.append_transcript(
         "subagent_call_end",
+        **data_return,
         child_node_type=node_type,
         child_run_id=summary.get("run_id"),
         # 与 `subagent_call_start` 同一个派发身份（#1052）。按类型配对的话，后台
@@ -3012,17 +3073,20 @@ def _finish_child(
         from core.research_followup import consider, note_comparison
         if enabled(state) and (node_type in {"analysis", "writing"} or out.get("study_comparison_result")):
             state.hook_state["_research_iteration_epoch"] = state.hook_state.get("_research_iteration_epoch", 0) + 1
-        note_comparison(state, out)
+        from core.research_target import binding
+        same_target = launch.get("research_target_binding") == binding(state)
+        # Continuous work settles only after note_child matches the launch and the receipt.
+        if same_target and task_complete and not enabled(state):
+            note_comparison(state, out, launch=launch)
         next_step = ""
-        if task_complete and node_type in {"literature", "derivation", "experiment", "observation"}:
+        if same_target and task_complete and node_type in {"literature", "derivation", "experiment", "observation"}:
             next_step = note_child(state, launch, out)
-        if (study_goal_digest and node_type in {"analysis", "writing"}
+        if (same_target and study_goal_digest and node_type in {"analysis", "writing"}
                 and launch.get("replan_stage") == dispatch_stage(state)
                 and launch.get("execution", {}).get("human_intake_ref") == state.hook_state.get("human_intake_ref")):
             from core.study_feedback import available_goal_digest
             if study_goal_digest == available_goal_digest(state):
                 from core.research_iteration import note_delivery
-                note_delivery(state, out, study_goal_digest)
                 if node_type == "analysis":
                     from core.manuscript_evidence import invalidate_review, record_review
                     if not task_complete and launch.get("replan_stage"):
@@ -3033,7 +3097,11 @@ def _finish_child(
                             note_assessment(state, launch, out)
                         record_review(state, launch, out, study_goal_digest)
                         next_step = note_child(state, launch, out)
+                note_delivery(state, out, study_goal_digest)
                 handback = bool(launch.get("assessment_subject"))
+                if handback and node_type == "analysis" and enabled(state):
+                    from core.result_review import incomplete_review
+                    incomplete_review(state, launch)
                 advice = consider(state, out, node_inputs or {}, handback=handback)
                 assessment = out.get("returned_assessment") or {}
                 if (handback and assessment.get("reassesses_project_replan")
@@ -3671,9 +3739,16 @@ _DELEGATED_INPUTS_SCHEMA = {
     "type": "object",
     "description": "Optional node-specific fields alongside the task or an existing file.",
     "properties": {
+        "only_sources": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+            "description": "Literature only. Use search_papers source IDs for explicit restrictions across all lookups. Omit for preferences, research topics or formatting styles."},
+        "required_questions": {"type": "array", "items": {"type": ["string", "object"]},
+            "description": "Give Literature and Writing the same explicit user questions as verbatim strings or id/text objects. Keep the conditions and disclose any evidence gaps."},
         "reconsider_direction": {"type": "boolean", "description": (
-            "For Analysis: compare research directions or reassess the contribution and evidence before drafting a research manuscript. "
-            "A plain task is enough for a study design or a specific analysis.")},
+            "For Analysis: compare research directions. A plain task suffices for a specific design change. "
+            "This does not request a manuscript review.")},
+        "manuscript_review": {"type": "boolean", "description": (
+            "Coordinator only. Explicitly commission fresh Analysis to verify the central contribution and "
+            "evidence before a research manuscript. Set directly in node_inputs, without reconsider_direction.")},
         "return_artifact": {"type": "string", "description": "Select scientific_assessment when Analysis should deliver a versioned report of its findings."},
         "brief_source": {"type": "string", "enum": ["session_request"], "description": "Pass the human's original question to Analysis when that question is the assigned report."},
         "artifact_id": {"type": "string", "description": "Primary native review object when assigning a reviewer."},
@@ -3683,17 +3758,26 @@ _DELEGATED_INPUTS_SCHEMA = {
         "study_comparison": {"type": "object", "description": (
             "For Analysis or the coordinator commissioning a diagnostic experiment, observation "
             "or derivation that can change a scientific conclusion. Pin the question, decision "
-            "rule and limits before dispatch. Return to Analysis for interpretation. "
+            "rule and limits inside node_inputs.study_comparison. Return to Analysis for interpretation. "
             "Formal tests use their adopted contract instead."),
-            "properties": {"source": {"type": "object", "properties": {"artifact_id": {"type": "string"},
+            "properties": {"source": {"type": "object", "description": "Use the original artifact_id. For an exact "
+                          "version include BOTH version and content_hash from the same record.",
+                          "properties": {"artifact_id": {"type": "string"},
                           "version": {"type": "integer"}, "content_hash": {"type": "string"}}, "required": ["artifact_id"]},
+                          "direction_refs": {"type": "array", "minItems": 1, "maxItems": 4,
+                              "description": "Optional additional Analysis directions actually tested by this comparison. "
+                                             "A direction cited in source is already included.",
+                              "items": {"type": "object", "properties": {"artifact_id": {"type": "string"},
+                                  "version": {"type": "integer", "minimum": 1}, "content_hash": {"type": "string"}},
+                                  "required": ["artifact_id", "version", "content_hash"], "additionalProperties": False}},
                           "question_ids": {"type": "array", "items": {"type": "string"},
                                            "minItems": 1, "maxItems": 128},
                           "issue_ids": {"type": "array", "items": {"type": "string"},
                                         "minItems": 1, "maxItems": 128,
                                         "description": "Continuous research only. Optionally link the exact open "
                                         "questions this comparison addresses by research issue ID before dispatch."},
-                          "decision_rule": {"type": "string"}, "scope_limit": {"type": "string"}},
+                          "decision_rule": {"type": "string", "description": "Pre-test outcomes that would change the next action."},
+                          "scope_limit": {"type": "string", "description": "What the design can and cannot establish."}},
             "required": ["source", "decision_rule", "scope_limit"]},
         "scientific_assessment_refs": {"type": "array",
             "description": "For a Writing revision, copy exact native Analysis references from the returned author dispatch. Earlier user-selected report versions remain independently available.",
@@ -3816,13 +3900,21 @@ register_tool(
                 **_ASSIGNMENT_FIELDS,
                 "assessment_ref": {"type": "string", "minLength": 1, "description": (
                     "Coordinator only. Choose a current assessment with node_type='analysis'. "
-                    "Optionally add a question in task. The verified evidence and limits are retained. "
+                    "For a continuous study return, use the reference alone for independent adjudication. "
+                    "Otherwise task may add a question. The verified evidence and limits are retained. "
                     "Do not specify other options or use a parallel job."
                 )},
                 "node_inputs_file": {"type": "string", "description": "Optional existing JSON/YAML object file, using ordinary readable project coordinates. Runtime reads the exact data and checkpoints accepted inputs."},
                 "node_inputs": _DELEGATED_INPUTS_SCHEMA,
                 "forward_artifact_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit selection of existing artifacts. Project source files remain readable directly."},
-                "resume_run_id": {"type": "string", "description": "Exact existing run to continue. Omit for a new dispatch; 'fresh' explicitly requests a new run. A live original executor is never duplicated."},
+                "resume_run_id": {
+                    "type": "string",
+                    "description": (
+                        "Exact existing run to continue. For Experiment keep the original contract "
+                        "and omit task and inputs to resume the accepted assignment. Use 'fresh' "
+                        "for changed tasks. A live executor is never duplicated."
+                    ),
+                },
                 "background": {"type": "boolean", "default": False, "description": "Optional scheduling hint. Shared Project worktrees execute serially in the foreground without a resend; independent workspaces may run in the background."},
                 "task_id": {"type": "string", "description": "Optional existing task-list ID for runtime progress bookkeeping. Ordinary work needs no task-list registration."},
                 "task_instance_uuid": {"type": "string", "description": "Select an accepted planned task for confirmatory experiments. Omit for ordinary work."},

@@ -1,6 +1,6 @@
 """v3.4：E2E#2（验证 run，2026-07-24~27）暴露问题的修复批回归。
 
-覆盖：summarizer 真校准 / rejected proposal 拦截 / memory 复发聚合成 defect /
+覆盖：summarizer 真校准 / rejected proposal 拦截 / memory 复发聚合待复核 /
 KB literature_reported 豁免 / prereg 可行性门禁 / 调度器乒乓熔断。
 """
 from __future__ import annotations
@@ -113,7 +113,7 @@ async def test_rejected_proposal_blocks_reproposal(tmp_path, monkeypatch):
     assert stored["extra"]["last_rejected_at"]
 
 
-# ── 3. memory 复发聚合 → defect ──────────────────────────────────────────────
+# ── 3. memory 复发聚合待复核 ──────────────────────────────────────────────
 
 
 def _mem_state(tmp_path, wt, pid="p_def"):
@@ -126,22 +126,22 @@ def _mem_state(tmp_path, wt, pid="p_def"):
     return st
 
 
-def test_near_duplicate_aggregates_and_escalates_to_defect(tmp_path, mem_worktree):
-    """复发不是知识，是待修的系统性缺陷 —— 到阈值要停止记录、推动修根因。"""
+def test_independent_reports_recommend_checking_the_cause(tmp_path, mem_worktree):
+    """Independent reports warrant investigation, not proof of a defect."""
     from core import memory as M
 
     st = _mem_state(tmp_path, mem_worktree)
     base = "survey methodology notes 中 author wiring 计数不准确 必须 cross-check transcript"
     last = None
     for i in range(M.DEFECT_RECURRENCE + 1):
-        # 每次换措辞（词序/前后缀微调），模拟 reviewer 复述
         text = base
         last = M.append_manual(st, text=text, section=M.SECTION_PITFALL,
                                nodes=["literature"], run_id=f"r{i}")
     assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 1
     assert last["created"] is False
-    assert last["defect"] is True
-    assert "修根因" in last["note"]
+    assert last["defect"] is False
+    assert "反例和根因" in last["note"]
+    assert M.manual_entries(st)[0].repeated_report
 
 
 def test_unrelated_entries_not_aggregated(tmp_path, mem_worktree):
@@ -156,8 +156,8 @@ def test_unrelated_entries_not_aggregated(tmp_path, mem_worktree):
     assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 2
 
 
-def test_defects_surface_first_in_the_onboarding_slice(tmp_path, mem_worktree):
-    """defect 是系统性缺陷，最该被看见 —— 送达时必须排在前面并带标记。"""
+def test_investigation_candidates_surface_first_in_generic_orientation(tmp_path, mem_worktree):
+    """A recurring concern is explicitly provisional in the absence of a query."""
     from core import memory as M
     from core.memory_delivery import onboarding_slice
 
@@ -172,7 +172,7 @@ def test_defects_surface_first_in_the_onboarding_slice(tmp_path, mem_worktree):
 
     md = onboarding_slice(st, "literature", [])
     assert md is not None
-    assert "⚠️" in md
+    assert "多次运行报告，待复核" in md and "⚠️" not in md
     assert md.index("author wiring") < md.index("先看局面再动手")
 
 

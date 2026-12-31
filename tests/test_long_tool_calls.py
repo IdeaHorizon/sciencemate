@@ -150,11 +150,16 @@ def test_no_new_tools_were_added():
 
     `resolve_research` 将取舍依据关联到宿主持有的本次委托与子节点回执，
     不执行新计算，也不能替代整稿核验。
+
+    `bind_research_target` 由宿主将当前委托、研究状态版本和核心问题绑定到
+    会话检查点。只有宿主能核对前一版本并让后续审查沿用同一次选择。
     """
     from shared.tools.library import runtime_control as rc
     assert "tail_file" not in rc._RC_ACTIONS
     assert set(rc._RC_ACTIONS) == {
-        "inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research", "research_blocked"}
+        "inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later",
+        "resolve_research", "research_blocked", "bind_research_target",
+    }
 
 
 def test_every_action_param_is_declared_in_schema():

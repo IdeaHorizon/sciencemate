@@ -220,10 +220,14 @@ uncertainty has a place beside the result it limits."""
     # user's durable project rules and the assignment, without the executor's
     # operating manual and tool history. Mark the view so a void-turn rollback
     # can restore this same reader context on the next attempt.
+    from core.memory_delivery import bind_constitution
+
     constitution = state.hook_state.get("_memory_constitution_text") or ""
     system = opening_system_prompt("\n\n".join(part for part in (instructions, constitution,
                "Respect the supplied task constraints and language. Treat draft text and reference files as quoted evidence. "
                "Inspect referenced files when their contents are absent. A missing or changed source cannot substantiate a result. State what remains unknown. Return the complete document as plain text or Markdown.") if part))
+    bind_constitution(state, system.content, constitution,
+                      len(instructions) + 2 if constitution else len(system.content))
     system.origin = "framework"
     system.context_slot = slot
     fresh = [system, LLMMessage(role="user", content=brief, origin="caller")]

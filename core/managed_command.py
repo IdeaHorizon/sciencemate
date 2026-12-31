@@ -282,7 +282,7 @@ def _pending_command(state):
 
 
 async def run(state, cmd, cwd, wall, profile, timeout):
-    from core.execution_context_facts import shell_boundary
+    from core.execution_context_facts import restricted_read_refusal, shell_boundary
     from core.research_deadline import remaining
     from shared.lib.shell import posix_shell_argv
     from shared.tools.library.python_exec import managed_python_environment
@@ -294,6 +294,8 @@ async def run(state, cmd, cwd, wall, profile, timeout):
     left = remaining(state)
     if left is not None and left < 1:
         return dict(status="incomplete", observation_cutoff="research_deadline")
+    if sandbox.research_read_grants(state, managed=True) and (refusal := restricted_read_refusal()):
+        return refusal
     prepared = await managed_python_environment(
         state, timeout=min(timeout, int(left)) if left is not None else timeout)
     if prepared["status"] != "success":

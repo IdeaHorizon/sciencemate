@@ -56,8 +56,11 @@ async def test_all_specialists_reach_both_dispatch_paths(tmp_path):
         "survey_report", "literature_index", "literature_evidence_package"}
     assert all(kind in literature for kind in load_harness("literature").expected_outputs)
     assert "_orchestrator —" not in text
-    assert dispatch["node_inputs"]["properties"]["reconsider_direction"]["type"] == "boolean"
-    assert "reconsider_direction" not in dispatch["node_inputs"].get("required", [])
+    full = get_tool("run_node").parameters_schema["properties"]["node_inputs"]
+    for field in ("reconsider_direction", "manuscript_review"):
+        assert dispatch["node_inputs"]["properties"][field] == full["properties"][field]
+        assert full["properties"][field]["type"] == "boolean"
+        assert field not in dispatch["node_inputs"].get("required", [])
 
 
 def test_editor_has_no_workspace_tools_or_delegation_authority(tmp_path):
@@ -101,6 +104,8 @@ async def test_scope_is_local_even_under_wildcard(tmp_path):
     first = narrow["node_type"]["description"]
     second = other["node_type"]["description"]
     assert "analysis —" in first and "analysis —" not in second
+    assert "manuscript_review" in narrow["node_inputs"]["properties"]
+    assert "manuscript_review" not in other["node_inputs"]["properties"]
     for name in ("experiment", "writing"):
         assert f"{name} —" not in first and f"{name} —" in second
     assert json.dumps(get_tool("run_node").parameters_schema) == original

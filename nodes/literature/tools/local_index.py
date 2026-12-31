@@ -22,7 +22,9 @@ from pathlib import Path
 
 from .search_engines import Paper
 from shared.contrib.literature_provenance import selected_metadata_provenance
-from shared.contrib.literature_identity import normalize_doi, normalize_title, paper_identity
+from shared.contrib.literature_identity import (
+    arxiv_reference, content_key, normalize_doi, normalize_title, record_identity,
+)
 from core import paths as _paths
 
 # 索引数据库 / 搜索缓存路径 —— 真相源 core.paths（issue #166.4）。
@@ -103,17 +105,17 @@ class LocalPaperIndex:
             """)
             
             columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_index)")}
-            for name in ("title_zh", "abstract_zh", "title_zh_source_key", "abstract_zh_source_key", "metadata_provenance"):
+            for name in ("title_zh", "abstract_zh", "title_zh_source_key", "abstract_zh_source_key",
+                         "metadata_provenance", "source_doi", "arxiv_id"):
                 if name not in columns:
                     try:
                         conn.execute(f"ALTER TABLE paper_index ADD COLUMN {name} TEXT")
                     except sqlite3.OperationalError as exc:
                         if "duplicate column" not in str(exc).lower():
                             raise
-            self._provenance_column = next(
-                row[0] for row in conn.execute("PRAGMA table_info(paper_index)")
-                if row[1] == "metadata_provenance"
-            )
+            self._columns = {
+                row[1]: row[0] for row in conn.execute("PRAGMA table_info(paper_index)")
+            }
 
             # 全文搜索索引（标题+摘要+关键词）
             conn.execute("""
@@ -343,35 +345,69 @@ class LocalPaperIndex:
         seen: set[str] = set()
         merged: list[Paper] = []
         for paper in [*first, *second]:
-            key = paper_identity(paper)
-            if key not in seen:
+            key = record_identity(paper)
+            if key and key not in seen:
                 seen.add(key)
                 merged.append(paper)
         return merged
     
+    def _index_key(self, paper: Paper) -> str:
+        # The historical UNIQUE column holds a lookup key, including title
+        # hashes. Keep the actual bibliographic DOI separate on all new writes.
+        if not record_identity(paper):
+            return ""
+        return content_key(paper) or f"hash:{self._title_hash(paper.title)}"
+
+    def _lookup_keys(self, paper: Paper) -> set[str]:
+        key = self._index_key(paper)
+        if not key:
+            return set()
+        keys = {key}
+        if normalize_doi(paper.doi):
+            keys.update(self._doi_lookup_keys(paper.doi))
+        elif paper.title:
+            keys.update(f"hash:{digest}" for digest in
+                        (self._title_hash(paper.title), self._legacy_title_hash(paper.title)))
+        return keys
+
+    def _prepare_index_row(self, conn, paper: Paper, key: str) -> Paper | None:
+        """Move a matching legacy row only inside the current write transaction.
+
+        An old URL-only preprint may occupy the exact key now needed by a
+        journal or title-only hit. Preserve it under its own identity first.
+        """
+        keys = self._lookup_keys(paper)
+        marks = ",".join("?" for _ in keys)
+        rows = conn.execute(
+            f"SELECT * FROM paper_index WHERE lower(doi) IN ({marks}) ORDER BY doi = ? DESC",
+            (*keys, key),
+        ).fetchall()
+        for row in rows:
+            saved = self._row_to_paper(row)
+            matches = record_identity(saved) == record_identity(paper)
+            if not matches and row[7] != key:
+                continue
+            target = self._index_key(saved)
+            if not target:
+                raise ValueError("Conflicting identifiers in the historical paper index")
+            if row[7] != target:
+                conn.execute("UPDATE paper_index SET doi=?, source_doi=?, arxiv_id=? WHERE id=?",
+                             (target, saved.doi, arxiv_reference(saved).identifier, row[0]))
+            if matches:
+                return saved
+        return None
+
     def get_papers_by_identity(self, candidates: list[Paper]) -> dict[str, Paper]:
-        """按 DOI（无 DOI 时按标题哈希）批量读取已有 Index。
+        """按正文身份批量读取已有索引，历史 DOI 和标题键仅作为检索线索。
 
         返回键与学术搜索去重键一致；这里只做身份匹配，不执行关键词搜索，
         因而数据库里其他论文不会混进本次候选集合。
         """
-        doi_keys = {
-            variant
-            for p in candidates
-            if normalize_doi(p.doi)
-            for variant in self._doi_lookup_keys(p.doi)
-        }
-        title_hashes = {
-            f"hash:{key}"
-            for p in candidates
-            if not normalize_doi(p.doi) and str(p.title or "").strip()
-            for key in (self._title_hash(p.title), self._legacy_title_hash(p.title))
-        }
-        if not doi_keys and not title_hashes:
+        wanted = sorted({key for p in candidates for key in self._lookup_keys(p)})
+        if not wanted:
             return {}
 
         rows: list[tuple] = []
-        wanted = [*sorted(doi_keys), *sorted(title_hashes)]
         with sqlite3.connect(self.db_path) as conn:
             for offset in range(0, len(wanted), 400):
                 batch = wanted[offset:offset + 400]
@@ -382,13 +418,14 @@ class LocalPaperIndex:
                 ).fetchall())
 
         found: dict[str, Paper] = {}
-        wanted_identities = {paper_identity(p) for p in candidates}
+        wanted_identities = {record_identity(p) for p in candidates}
         for row in rows:
             paper = self._row_to_paper(row)
-            key = paper_identity(paper)
+            key = record_identity(paper)
             # Legacy hashes discarded Chinese and long suffixes. Validate the
             # actual full title before reusing any historical row.
-            if key and key in wanted_identities:
+            if (key and key in wanted_identities
+                    and (key not in found or row[7] == self._index_key(paper))):
                 found[key] = paper
         return found
 
@@ -436,40 +473,33 @@ class LocalPaperIndex:
         return self._merge_local([], [self._row_to_paper(row) for row in rows])
 
     def add_papers(self, papers: list[Paper], search_query: str = ""):
-        """批量添加论文到索引，自动去重（基于 DOI）"""
+        """批量添加论文到索引，按预印本编号和版本、DOI 或标题去重。"""
         added = 0
         skipped = 0
+        identities = []
         
         with sqlite3.connect(self.db_path) as conn:
             # Couple each value update and its provenance under the same writer lock.
             conn.execute("BEGIN IMMEDIATE")
             for p in papers:
-                # 生成唯一键
-                doi = normalize_doi(p.doi)
+                doi = self._index_key(p)
                 if not doi:
-                    # 无 DOI 时用标题哈希
-                    doi = f"hash:{self._title_hash(p.title)}"
+                    skipped += 1
+                    continue
                 
                 conn.execute("SAVEPOINT paper_metadata")
                 try:
-                    old_row = conn.execute("SELECT * FROM paper_index WHERE doi = ?", (doi,)).fetchone()
-                    if old_row is None:
-                        aliases = (self._doi_lookup_keys(p.doi) if normalize_doi(p.doi)
-                                   else [f"hash:{self._legacy_title_hash(p.title)}"])
-                        for alias in aliases:
-                            legacy = conn.execute("SELECT * FROM paper_index WHERE lower(doi) = ?", (alias,)).fetchone()
-                            if legacy and (normalize_doi(p.doi) or normalize_title(legacy[1]) == normalize_title(p.title)):
-                                conn.execute("UPDATE paper_index SET doi = ? WHERE id = ?", (doi, legacy[0]))
-                                old_row = legacy
-                                break
-                    previous = self._row_to_paper(old_row).to_dict() if old_row else {}
+                    old = self._prepare_index_row(conn, p, doi)
+                    previous = old.to_dict() if old else {}
                     conn.execute("""
                         INSERT INTO paper_index
                         (title, authors, abstract, year, citations, url, doi, source,
                          venue, pdf_url, fields_of_study, subjects, pub_type, pub_date,
-                         keywords, search_query)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         keywords, search_query, source_doi, arxiv_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(doi) DO UPDATE SET
+                            source_doi = excluded.source_doi,
+                            arxiv_id = excluded.arxiv_id,
                             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE paper_index.title END,
                             authors = CASE WHEN excluded.authors NOT IN ('', '[]', 'null') THEN excluded.authors ELSE paper_index.authors END,
                             abstract = CASE WHEN length(trim(excluded.abstract)) > length(trim(paper_index.abstract)) THEN excluded.abstract ELSE paper_index.abstract END,
@@ -501,7 +531,9 @@ class LocalPaperIndex:
                         p.pub_type,
                         p.pub_date,
                         json.dumps(p.keywords, ensure_ascii=False),
-                        search_query.lower().strip()
+                        search_query.lower().strip(),
+                        normalize_doi(p.doi) or previous.get("doi", ""),
+                        arxiv_reference(p).identifier,
                     ))
                     selected_row = conn.execute("SELECT * FROM paper_index WHERE doi = ?", (doi,)).fetchone()
                     provenance = selected_metadata_provenance(
@@ -512,6 +544,7 @@ class LocalPaperIndex:
                         (json.dumps(provenance, ensure_ascii=False), doi),
                     )
                     conn.execute("RELEASE SAVEPOINT paper_metadata")
+                    identities.append(doi)
                     added += 1
                 except Exception:
                     conn.execute("ROLLBACK TO SAVEPOINT paper_metadata")
@@ -523,7 +556,7 @@ class LocalPaperIndex:
             # 同步 FTS 索引
             self._rebuild_fts(conn)
         
-        self._sync_index_translations([normalize_doi(p.doi) or f"hash:{self._title_hash(p.title)}" for p in papers])
+        self._sync_index_translations(identities)
         return added, skipped
     
     def search(self, query: str, limit: int = 200, min_year: Optional[int] = None) -> list[Paper]:
@@ -802,19 +835,31 @@ class LocalPaperIndex:
             conn.commit()
 
     def record_paper_translations(self, papers: list[dict]) -> None:
-        """Link successful translations to DOI/title identities in the index."""
+        """Link successful translations to the exact source record in the index."""
         identities = []
         with sqlite3.connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for paper in papers:
                 if not paper.get("title"):
                     continue
-                identity = normalize_doi(paper.get("doi")) or f"hash:{self._title_hash(paper['title'])}"
+                ref = arxiv_reference(paper)
+                if ref.error:
+                    continue
+                source = Paper(title=paper["title"], doi=normalize_doi(paper.get("doi")),
+                               arxiv_id=ref.identifier)
+                identity = self._index_key(source)
+                if not identity:
+                    continue
                 identities.append(identity)
-                inserted = conn.execute("""INSERT INTO paper_index(title,authors,abstract,doi,url,source,venue,year)
-                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(doi) DO NOTHING""", (
+                if self._prepare_index_row(conn, source, identity):
+                    continue
+                inserted = conn.execute("""INSERT INTO paper_index(
+                    title,authors,abstract,doi,url,source,venue,year,source_doi,arxiv_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (
                     paper["title"], json.dumps(paper.get("authors") or [], ensure_ascii=False),
                     paper.get("abstract") or "", identity, paper.get("url") or "",
                     paper.get("source") or "", paper.get("venue") or "", paper.get("year"),
+                    source.doi, source.arxiv_id,
                 ))
                 if inserted.rowcount:
                     conn.execute("INSERT INTO paper_index_fts(rowid,title,abstract,keywords) VALUES(?,?,?,?)",
@@ -981,9 +1026,10 @@ class LocalPaperIndex:
         """数据库行转 Paper 对象"""
         # row: (id, title, authors, abstract, year, citations, url, doi, source, ...)
         try:
-            provenance = json.loads(row[self._provenance_column] or "{}")
+            provenance = json.loads(row[self._columns["metadata_provenance"]] or "{}")
         except (IndexError, TypeError, ValueError):
             provenance = {}
+        source_doi = row[self._columns["source_doi"]]
         return Paper(
             title=row[1] or "",
             authors=json.loads(row[2]) if row[2] else [],
@@ -991,7 +1037,8 @@ class LocalPaperIndex:
             year=row[4],
             citations=row[5] or 0,
             url=row[6] or "",
-            doi=normalize_doi(row[7]),
+            doi=normalize_doi(row[7] if source_doi is None else source_doi),
+            arxiv_id=row[self._columns["arxiv_id"]] or "",
             source=row[8] or "",
             venue=row[9] or "",
             pdf_url=row[10] or "",

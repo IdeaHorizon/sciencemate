@@ -15,27 +15,80 @@ tokens_used / scratchpad / hook_state 元数据）且读取时假定 dict ——
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import stat
 from pathlib import Path
+from uuid import uuid4
 
+from core.checkpoint_history import BLOCK_SIZE, BlockVersions, CheckpointHistory
 from core.llm import LLMMessage
 from core.state import State
 from core.tool_call_recovery import parse_tool_arguments
 
 
-def write_snapshot(path: Path, payload: dict) -> None:
-    """The atomic write boundary shared by messages and their child handles."""
-    import os
+def _clone_checkpoint(path: Path, staged: Path) -> bool:
+    """Seed the private staging file from a complete prior snapshot when possible."""
+    from core.materials import clone_file_descriptor
 
+    try:
+        previous = path.lstat()
+        # Opening, cloning and checking a small file costs more than writing it.
+        if previous.st_size < 256 * 1024 or not stat.S_ISREG(previous.st_mode):
+            return False
+        with path.open("rb") as prior:
+            if not clone_file_descriptor(prior.fileno(), staged):
+                return False
+        # Clones can inherit the source permissions, including read-only mode.
+        staged.chmod(0o600)
+        return True
+    except OSError:
+        staged.unlink(missing_ok=True)
+        return False
+
+
+def _write_segments(stream, segments, *, cloned):
+    # Verify the staged bytes themselves. An intervening child dispatch, edit or
+    # failed write can make the current file different from the in-memory cache.
+    for text in segments:
+        data = text.encode("utf-8", "backslashreplace")
+        if cloned:
+            offset = stream.tell()
+            if stream.read(len(data)) == data:
+                continue
+            stream.seek(offset)
+        stream.write(data)
+    if cloned:
+        stream.truncate()
+
+
+def write_snapshot(path: Path, payload: dict, *, history: CheckpointHistory | None = None,
+                   blocks: BlockVersions | None = None) -> None:
+    """Publish a self-contained, fsynced snapshot at every recovery boundary."""
     from core.secrets import redact
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8", errors="backslashreplace") as stream:
-        json.dump(redact(payload), stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    tmp.replace(path)
+    tmp = path.with_name(f".snapshot-{uuid4().hex}.tmp")
+    try:
+        cloned = history is not None and _clone_checkpoint(path, tmp)
+        if cloned:
+            stream = tmp.open("r+b")
+        else:
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            stream = (os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace")
+                      if history is None else os.fdopen(fd, "wb"))
+        with stream:
+            if history is None:
+                json.dump(redact(payload), stream, ensure_ascii=False)
+            else:
+                _write_segments(stream, history.segments(payload, blocks), cloned=cloned)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class UnconfirmedToolOutcome(RuntimeError):
@@ -50,10 +103,7 @@ def tool_result_is_unconfirmed(value) -> bool:
         or value.get("paused_jobs"))
 
 
-def tool_call_state(messages, *, include_unconfirmed=True) -> tuple[dict[str, str], set[str]]:
-    """Collect unresolved calls and approval anchors in one pass over the receipts."""
-    pending = {}
-    paused = set()
+def _replay_tool_calls(messages, pending, paused, *, include_unconfirmed=True):
     for message in messages:
         if message.role == "assistant":
             for call in message.tool_calls or []:
@@ -72,6 +122,41 @@ def tool_call_state(messages, *, include_unconfirmed=True) -> tuple[dict[str, st
                     continue
             pending.pop(message.tool_call_id, None)
     return pending, paused
+
+
+class _ToolCallPrefix:
+    """Recovery projection at a verified block boundary, private to one run."""
+
+    def __init__(self, blocks: BlockVersions, pending: dict[str, str], paused: set[str]):
+        self.blocks = blocks
+        self.pending = pending
+        self.paused = paused
+
+    def extend(self, messages, blocks: BlockVersions) -> _ToolCallPrefix:
+        if blocks == self.blocks:
+            return self
+        suffix = messages[len(self.blocks) * BLOCK_SIZE:len(blocks) * BLOCK_SIZE]
+        pending, paused = _replay_tool_calls(suffix, self.pending.copy(), self.paused.copy())
+        return _ToolCallPrefix(blocks, pending, paused)
+
+
+def tool_call_state(messages, *, include_unconfirmed=True, state: State | None = None,
+                    blocks: BlockVersions | None = None) -> tuple[dict[str, str], set[str]]:
+    """Reuse checkpoint versions to resolve only the changing receipt suffix."""
+    if state is None or blocks is None or not include_unconfirmed:
+        return _replay_tool_calls(messages, {}, set(), include_unconfirmed=include_unconfirmed)
+
+    # Keep just two boundaries: the complete blocks, and those blocks plus
+    # the unfinished tail. Never retain receipt text or mutate a prior result.
+    prefix, current = getattr(state, "_checkpoint_tool_calls", (None, None))
+    if current is None or current.blocks != blocks:
+        if prefix is None or blocks[:len(prefix.blocks)] != prefix.blocks:
+            prefix = _ToolCallPrefix((), {}, set())
+        prefix = prefix.extend(messages, blocks[:len(messages) // BLOCK_SIZE])
+        current = prefix.extend(messages, blocks)
+        state._checkpoint_tool_calls = prefix, current
+    # Callers add held tools and reconcile approvals on their returned state.
+    return current.pending.copy(), current.paused.copy()
 
 
 def unresolved_tool_calls(messages, *, include_unconfirmed=True) -> dict[str, str]:
@@ -419,9 +504,11 @@ def conversation_workspace(state: State) -> str | None:
 def _conversation_root(state: State) -> Path:
     # Keep the worker lock and transcript session-wide. The model's snapshots,
     # tool receipts and compressed history all follow its current study.
-    import hashlib
+    from shared.lib.filesystem import io_path
 
-    root = Path(state.root)
+    # Apply Windows extended syntax before even checking for redirects. Every
+    # snapshot, staging file and tool receipt inherits the same I/O namespace.
+    root = io_path(state.root)
     if scope := conversation_workspace(state):
         relative = Path("contexts") / hashlib.sha256(scope.encode()).hexdigest()
         if (root / relative).resolve() != root.resolve() / relative:
@@ -551,7 +638,6 @@ def restore_message_origins(state, messages: list[LLMMessage], *, through: str |
     """
     if not any(m.origin == "legacy_unknown" for m in messages):
         return messages
-    import hashlib
     from collections import Counter, defaultdict
     from dataclasses import replace
     from datetime import datetime
@@ -655,15 +741,30 @@ def render_context_change(state, messages: list[LLMMessage], updated: list[LLMMe
     Deletion, empty snapshots and rollback must be replayable too, even when no
     hook message is appended. Original transcript records remain untouched.
     """
-    if len(messages) == len(updated) and all(a is b for a, b in zip(messages, updated)):
+    # Adjacent turns usually replace one projection. Do not encode and diff the
+    # entire (potentially very large) prefix or suffix just to remove one slot.
+    start = 0
+    limit = min(len(messages), len(updated))
+    while start < limit and messages[start] is updated[start]:
+        start += 1
+    if start == len(messages) == len(updated):
         return
-    from difflib import SequenceMatcher
+    suffix = 0
+    while suffix < limit - start and messages[-1-suffix] is updated[-1-suffix]:
+        suffix += 1
+    before, after = ([msg_to_jsonable(m) for m in seq[start:len(seq)-suffix]]
+                     for seq in (messages, updated))
+    if not before or not after:
+        splices = [{"start": start, "delete": len(before), "messages": after}]
+    else:
+        from difflib import SequenceMatcher
 
-    before, after = ([msg_to_jsonable(m) for m in seq] for seq in (messages, updated))
-    keys = lambda records: [json.dumps(d, sort_keys=True, ensure_ascii=False) for d in records]
-    matcher = SequenceMatcher(a=keys(before), b=keys(after), autojunk=False)
-    splices = [{"start": i, "delete": j - i, "messages": after[k:l]}
-               for tag, i, j, k, l in reversed(matcher.get_opcodes()) if tag != "equal"]
+        def keys(records):
+            return [json.dumps(d, sort_keys=True, ensure_ascii=False) for d in records]
+
+        matcher = SequenceMatcher(a=keys(before), b=keys(after), autojunk=False)
+        splices = [{"start": start + i, "delete": j - i, "messages": after[k:l]}
+                   for tag, i, j, k, l in reversed(matcher.get_opcodes()) if tag != "equal"]
     if splices:
         state.append_transcript("context_rendered", turn=turn, source=source, splices=splices)
         messages[:] = apply_context_patch(messages, splices)
@@ -721,7 +822,11 @@ def restore_snapshot(state, data: dict) -> None:
     from core.naming import canonical_node_fields
 
     state._research_holds = data.get("research_holds") or {}
-    state.hook_state.update(canonical_node_fields(data.get("hook_state") or {}))
+    from core.task_constraints import restore_limits
+
+    hooks = canonical_node_fields(data.get("hook_state") or {})
+    restore_limits(state, hooks)
+    state.hook_state.update(hooks)
 
 
 def save_conversation(state: State, messages: list[LLMMessage]) -> None:

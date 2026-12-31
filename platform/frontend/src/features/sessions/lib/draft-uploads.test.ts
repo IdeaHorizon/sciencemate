@@ -4,11 +4,12 @@ import { addUpload, submissionFiles, uploadGroups, uploadIssue } from "./draft-u
 
 test("local choices stay distinct from server inventory and other tabs", () => {
   const [a, b] = uploadGroups([
-    { name: "station.csv", staged: true, uploadId: "a", sha256: "first" },
+    { name: "station.csv", staged: true, uploadId: "a", sha256: "first", sizeBytes: 2048 },
     { name: "station.csv", staged: true, uploadId: "b", sha256: "second" },
     { name: "old.csv" },
     { name: "busy.csv", staged: true },
   ]);
+  assert.deepEqual(a.labels, ["station.csv · 2.0 KB · first"]);
   const firstTab = addUpload([], a);
   assert.equal(uploadIssue(firstTab), undefined);
   assert.equal(uploadIssue([a, b]), "duplicate");

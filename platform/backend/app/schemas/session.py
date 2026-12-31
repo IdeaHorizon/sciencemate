@@ -195,6 +195,7 @@ class ExecutionViewOut(ApiModel):
     resource_notice: ResourceNoticeOut | None = None
     observation: RunObservationOut | None = None
     completions: list[dict[str, Any]] = Field(default_factory=list)
+    network_reviews: list[dict[str, Any]] = Field(default_factory=list)
     pause_recovery: PauseRecoveryOut | None = None
     label: str
     run_id: str | None = None

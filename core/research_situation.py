@@ -21,8 +21,8 @@ class EvidenceInventory:
     records: dict[str, int]
     #: 能勾账但非权威记录的支撑材料（clean_results 等）份数
     supporting: int
-    #: KB 里带外部锚点（DOI/arXiv/PMID 等）的 claim 数
-    anchored_claims: int
+    #: 当前工作区内注明来源的有效论断数。未能读取时保留未知。
+    anchored_claims: int | None
     observed: bool = True
 
     @property
@@ -80,27 +80,17 @@ def _evidence_inventory(state: Any) -> EvidenceInventory:
     )
 
 
-def _anchored_claim_count(state: Any) -> int:
-    """KB 里带外部锚点的 claim 数 —— 取证类研究的"库存"就是它。
+def _anchored_claim_count(state: Any) -> int | None:
+    """Use the same workspace and lifecycle view as the material sent to the model."""
+    from core.knowledge_retrieval import is_current, read_scope
 
-    只数带 sources 的：没有外部锚点的 claim 核验不了，计入库存会把"看着有货"
-    和"真有货"混为一谈。
-    """
+    if not getattr(state, "project_id", None):
+        return None
     try:
-        from core import api as harness_api
-
-        project_id = getattr(state, "project_id", None)
-        if not project_id:
-            return 0
-        claims = harness_api.kb_list("claims", project_id=project_id, limit=500)
-    except Exception:
-        return 0
-
-    count = 0
-    for claim in claims or []:
-        if isinstance(claim, dict) and (claim.get("sources") or []):
-            count += 1
-    return count
+        claims = read_scope(state).views("claims")
+        return sum(1 for row in claims if is_current(row) and row.get("sources"))
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, KeyError):
+        return None
 
 
 def compute_situation(
@@ -303,20 +293,20 @@ def render_situation_facts(situation: ResearchSituation) -> list[str]:
     evidence = situation.evidence
     if not evidence.observed:
         lines.append("- 已登记执行记录的盘点未完成，数量未知；原始材料未纳入本次盘点。")
-    elif evidence.is_empty:
-        lines.append(
-            "- 📭 已登记研究执行记录 **0 份**"
-            f"（支撑材料 {evidence.supporting} 份，带锚点 claim {evidence.anchored_claims} 条）。"
-            "该计数不代表用户材料、数据或源码缺失。"
-        )
     else:
-        summary = "、".join(
-            f"{name} × {count}" for name, count in sorted(evidence.records.items())
-        )
-        lines.append(
-            f"- 📚 证据库存：{summary}"
-            f"；支撑材料 {evidence.supporting} 份，带锚点 claim {evidence.anchored_claims} 条"
-        )
+        cited = (f"{evidence.anchored_claims} 条" if evidence.anchored_claims is not None
+                 else "数量未知")
+        sources = f"支撑材料 {evidence.supporting} 份，知识库中注明来源的论断{cited}"
+        if evidence.is_empty:
+            lines.append(
+                f"- 📭 已登记研究执行记录 **0 份**（{sources}）。"
+                "该计数不代表用户材料、数据或源码缺失。"
+            )
+        else:
+            summary = "、".join(
+                f"{name} × {count}" for name, count in sorted(evidence.records.items())
+            )
+            lines.append(f"- 📚 已登记研究执行记录 {summary}，{sources}。")
 
     return lines
 

@@ -12,14 +12,15 @@ from core.tool_registry import RecordView, ToolDefinition, register_tool
 from .academic_tool import PER_CALL, SEEN_KEY, SOURCE_FLAGS, delivery_key, first_page
 from .filter import compute_quality_score, compute_relevance_score, quality_score_breakdown
 from .search_engines import Paper, SearchManager, filter_papers_by_sources
-from shared.contrib.literature_identity import paper_identity
+from shared.contrib.literature_identity import record_identity
 
 # The receipt owns local row numbers. candidate_index always points into the
 # persistent search snapshot, even across skipped records and source refreshes.
 _PAPER_VIEW = RecordView(
     field="papers", columns=("title", "year", "candidate_index"),
     metadata=("search_id", "candidate_count", "screening", "/strategy_diagnostics/translation_request_status",
-              "/strategy_diagnostics/planner_status", "unavailable_sources", "coverage",
+              "/strategy_diagnostics/planner_status", "only_sources", "requested_sources", "attempted_sources",
+              "returned_sources", "unavailable_sources", "coverage", "required_questions",
               "previously_delivered", "topic", "delivery_status", "review_update", "topic_budget", "survey_guidance"),
     seen_key=SEEN_KEY, identity=delivery_key,
 )
@@ -43,10 +44,6 @@ _INDEX_REUSABLE_FIELDS = (
     "impact_factor",
 )
 _INDEX_CORE_FIELDS = ("title", "authors", "abstract", "year", "venue", "url")
-
-
-def _paper_identity(paper: Paper) -> str:
-    return paper_identity(paper)
 
 
 def _reuse_local_indexes(
@@ -89,7 +86,7 @@ def _reuse_local_indexes(
         )
 
     for paper in papers:
-        key = _paper_identity(paper)
+        key = record_identity(paper)
         cached = cached_by_key.get(key)
         if not key or cached is None:
             continue
@@ -194,7 +191,8 @@ async def _search_papers(
                          "include_pubmed / include_crossref / include_cnki）"}
 
     try:
-        mgr = SearchManager()
+        # Mixed-provider DOI metadata is outside an explicit source restriction.
+        mgr = SearchManager(use_local_index=False) if only_sources else SearchManager()
         # targeted_lookup 自动启用主题 + Crossref 题名双通道；调用方显式传 title
         # 时仍只走题名通道，普通搜索和 E2E 默认保持 full。
         effective_crossref_mode = crossref_query_mode
@@ -251,7 +249,7 @@ async def _search_papers(
             )
         enrichment_targets = []
         for paper in preliminary:
-            key = _paper_identity(paper)
+            key = record_identity(paper)
             if (not key or key in complete_hit_keys
                     or key in attempted_enrichment_keys or not paper.doi):
                 continue
@@ -299,7 +297,7 @@ async def _search_papers(
         keep_n = max(50, (len(papers) + 1) // 2)
         candidate_papers = papers[:min(keep_n, len(papers))]
         complete_preliminary_hits = sum(
-            _paper_identity(paper) in complete_hit_keys for paper in preliminary
+            record_identity(paper) in complete_hit_keys for paper in preliminary
         )
         pipeline_timings = {
             "retrieval_seconds": retrieval_seconds,
@@ -314,6 +312,7 @@ async def _search_papers(
                 "authors": ", ".join(p.authors) if p.authors else "",
                 "year": p.year or "",
                 "doi": p.doi or "",
+                **({"arxiv_id": p.arxiv_id} if getattr(p, "arxiv_id", "") else {}),
                 "url": p.url or "",
                 "venue": p.venue or "",
                 "source": getattr(p, 'source', '') or "",
@@ -414,12 +413,17 @@ async def _with_school(query, year_from, papers, diagnostics):
 
 async def _dispatch_search_papers(state, query: str, query_mode: str = "question",
                                   topic_search_limit: int | None = None, only_sources=None, **kwargs):
-    if only_sources is not None:
+    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs") or {}
+    assignment_sources = inputs.get("only_sources")
+    if only_sources is not None or assignment_sources is not None:
         flags = {**SOURCE_FLAGS, "school_library": "include_school"}
-        if (not isinstance(only_sources, list) or not only_sources
-                or any(not isinstance(s, str) or s not in flags for s in only_sources)):
-            return {"status": "error", "code": "invalid_sources", "error": "请明确指定允许检索的来源。"}
-        only_sources = sorted(set(only_sources))
+        for selection in (assignment_sources, only_sources):
+            if selection is not None and (not isinstance(selection, list) or not selection
+                    or any(not isinstance(s, str) or s not in flags for s in selection)):
+                return {"status": "error", "code": "invalid_sources", "error": "请明确指定允许检索的来源。"}
+        only_sources = sorted(set(only_sources or assignment_sources))
+        if assignment_sources and not set(only_sources).issubset(assignment_sources):
+            return {"status": "error", "code": "invalid_sources", "error": "补查不能扩大本次任务的 only_sources。"}
         for source, flag in flags.items():
             if kwargs.get(flag) is not None and kwargs[flag] != (source in only_sources):
                 return {"status": "error", "code": "invalid_sources", "error": f"only_sources 与 {flag} 冲突。"}
@@ -599,7 +603,8 @@ async def _read_literature_screening(state, **kwargs):
 register_tool(ToolDefinition(
     name="read_literature_screening",
     result_view=RecordView(field="records", columns=("title", "decision", "reason", "matched", "missing"),
-                           metadata=("search_id", "record_count", "screening", "adjacent_only", "guidance")),
+                           metadata=("search_id", "record_count", "screening", "required_questions",
+                                     "only_sources", "unavailable_sources", "adjacent_only", "guidance")),
     description=(
         "按 question 模式的 search_id 回查本次公开来源的逐篇筛选依据。传 adjacent_only=true 查相邻工作，"
         "仅供补查；用 identity 精确查 DOI 或 title:规范化题名。按 next_offset 或 source_next_offset 翻页。"

@@ -152,6 +152,130 @@ def test_source_only_is_not_a_reviewable_submission(project):
     assert not facts["ready"] and "PDF" in " ".join(facts["gaps"])
 
 
+def _bind_study(state):
+    state.hook_state["_conversation_workspace"] = "study-A"
+    marker = state.project_worktree / ".research/workspace.json"
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text('{"version":1,"workspace_id":"study-A"}')
+
+
+@pytest.fixture
+def pending_article(project):
+    from core.paths import research_scope
+
+    state, author, _ = project
+    _bind_study(state)
+    (author.root / ".research-scope").write_text(research_scope(state))
+    record_human_input(state, "Prepare the manuscript.")
+    author.append_transcript("run_start", node_type="writing", parent_run_id=state.run_id,
+                             session_id=state.session_id)
+    _rendered(author)
+    saved = asyncio.run(w_deliver._submit_manuscript(author, source_only=True))
+    assert saved["status"] == "success"
+    record_human_input(state, "请生成 PDF 版的论文。")
+    return state, author
+
+
+@pytest.mark.asyncio
+async def test_pdf_request_returns_proposed_experiment_and_rejects_an_unregistered_copy(
+        pending_article, monkeypatch):
+    from types import SimpleNamespace
+
+    from core import coordinator_turn
+    from core.research_alignment import before_dispatch, settle
+    from tests.test_research_alignment import Review
+
+    state, author = pending_article
+    llm = Review('"article_pdf"', "aligned")
+    proposed = {"node_type": "experiment", "task": "Use Python to draw a substitute PDF."}
+    hold = await before_dispatch(state, llm, "run_node", proposed)
+    assert hold["executed"] is False
+    suggestion = hold["suggested_dispatch"]
+    assert suggestion["node_type"] == "writing" and suggestion["resume_run_id"] == author.run_id
+    assert suggestion["node_inputs"]["edit_target"] == "paper/manuscript"
+    assert llm.prompts == [{"human": ["Prepare the manuscript.", "请生成 PDF 版的论文。"]}]
+    assert hold == await before_dispatch(state, llm, "run_nodes_parallel", {"jobs": [proposed]})
+    assert await before_dispatch(state, llm, "run_node", suggestion) is None
+    assert await before_dispatch(state, llm, "run_node", dict(proposed, read_only=True)) is None
+    path = state.project_worktree / "experiments/runtime/approximation.pdf"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"unregistered bytes")
+    monkeypatch.setattr("core.research_alignment._read", lambda *_: "Correct topic.")
+    result = SimpleNamespace(status="completed", terminal_cause="model_finished")
+    coordinator_turn.record(state, result)
+    link = "[PDF](experiments/runtime/approximation.pdf)"
+    status, reply = await settle(state, llm, "completed", link)
+    assert status == "incomplete" and "仅登记了源码" in reply
+    assert not coordinator_turn.completed(state)
+    assert len(llm.prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_pdf_only_request_intercepts_an_untyped_experiment_before_child_dispatch(
+        pending_article):
+    import json
+
+    from core.agent_loop import run_loop
+    from core.llm import LLMMessage
+    from core.loader import load_harness
+    from nodes.writing.tests.test_complete_work_owner_loop import response
+    from tests.test_research_alignment import Review
+
+    state, author = pending_article
+    state.hook_state["_callable_nodes"] = ["experiment", "writing"]
+    checker = Review('"article_pdf"')
+
+    class Coordinator:
+        calls = 0
+
+        def spawn_silent(self):
+            return checker
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return response("run_node", {"node_type": "experiment",
+                    "task": "If TeX cannot be installed, redraw it manually."}, call_id="redraw")
+            assert self.calls == 2
+            result = json.loads(next(m.content for m in messages if m.tool_call_id == "redraw"))
+            assert result["executed"] is False
+            assert result["suggested_dispatch"]["resume_run_id"] == author.run_id
+            return response(text="I will keep the original project.")
+
+    messages = [LLMMessage(role="user", content="请生成 PDF 版的论文。")]
+    coordinator = Coordinator()
+    await run_loop(load_harness("_orchestrator"), state, messages, coordinator)
+    assert coordinator.calls == 2
+    assert not getattr(state, "_child_dispatches", None)
+
+
+@pytest.mark.asyncio
+async def test_explicit_preview_or_research_change_does_not_inherit_pdf_only_scope(pending_article):
+    from core.research_alignment import before_dispatch
+    from tests.test_research_alignment import Review
+
+    state, _ = pending_article
+    proposed = {"node_type": "experiment", "task": "Use Python to draw a substitute PDF."}
+    llm = Review('"article_pdf"', '"other"', '"other"')
+    assert await before_dispatch(state, llm, "run_node", proposed)
+    for request in ("可以做一份简易的阅读版。", "重新模拟结果并提供误差图。"):
+        record_human_input(state, request)
+        assert await before_dispatch(state, llm, "run_node", proposed) is None
+        assert llm.prompts[-1]["human"][-1] == request
+
+
+def test_mismatched_article_never_selects_an_author_by_recency(pending_article):
+    from core.science_evidence import uncompiled_article
+
+    state, author = pending_article
+    assert uncompiled_article(state)["author"] == author.run_id
+    state.session_id = "different"
+    assert uncompiled_article(state) is None
+    state.session_id = author.session_id
+    (author.project_worktree / "paper/manuscript/main.tex").write_text("replaced")
+    assert uncompiled_article(state) is None
+
+
 def test_focused_edit_does_not_certify_an_entire_paper(project, monkeypatch):
     state, author, _ = project
     author.project_root = author.project_worktree
@@ -301,6 +425,91 @@ def test_source_fallback_does_not_satisfy_pdf_even_after_narrower_dispatch(proje
     assert "PDF" in _handoff(state, author, aid, requested_outputs=["source"])
     research_followup.resolve(state, author.run_id, "Compiler unavailable.")
     assert research_followup.before_finish(state) == "incomplete"
+
+
+def test_missing_compiler_survives_source_only_revision_and_settlement(project, monkeypatch):
+    from types import SimpleNamespace
+
+    from core import research_followup
+    from core.coordinator_turn import identity, record
+    from core.research_alignment import settle
+    from core.session_driver import present_reply
+    from nodes.writing.tools import w_render
+    from shared.tools.library import latex
+    from tests.test_research_alignment import Review
+
+    state, author, _ = project
+    _bind_study(state)
+    record_human_input(state, "Send the PDF and sources.")
+
+    async def absent(*args, **kwargs):
+        return "spawn_failed", None, b"", b"private-error-details"
+
+    monkeypatch.setattr(latex, "_run_process", absent)
+    monkeypatch.setattr(latex, "_texlive_bin_dirs", lambda: ())
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", str(author.root))
+        render = asyncio.run(w_render._render_manuscript(author))
+    assert render["error_code"] == "toolchain_missing"
+    saved = asyncio.run(w_deliver._submit_manuscript(author, source_only=True))
+    aid = saved["artifact"]["id"]
+    assert "PDF" in _handoff(state, author, aid, requested_outputs=["source", "pdf"])
+    entry = author.project_worktree / "paper/manuscript/main.tex"
+    entry.write_text(entry.read_text() + "\n% new revision\n")
+    revised = asyncio.run(w_deliver._submit_manuscript(author, source_only=True))
+    assert revised["artifact"]["id"] == aid
+    _handoff(state, author, aid, requested_outputs=["source"])
+    research_followup.resolve(state, author.run_id, "PRIVATE")
+    assert research_followup.before_finish(state) == "incomplete"
+    state.hook_state["coordinator_turn"] = {**identity(state), "cause": "research_unresolved"}
+    reply = present_reply(state, "incomplete", "交付了源码。")
+    assert "正式 PDF" in reply and "未找到" in reply and "xelatex" in reply and "TeX Live" in reply
+    assert "重编" in reply and "private-error-details" not in reply and "PRIVATE" not in reply
+    assert present_reply(state, "incomplete", reply) == reply
+
+    # A model can omit the failure even if the last desktop scope check
+    # correctly rejects its completion claim. The user must still see why.
+    bundle = state.read_artifact(aid)["metadata"]["source_bundle_path"]
+    record(state, SimpleNamespace(status="completed", terminal_cause="model_finished"))
+    link = f"[源码]({bundle})"
+    status, outward = asyncio.run(settle(state, Review("partial"), "completed", link))
+    assert status == "incomplete" and "xelatex" in outward and bundle in outward
+
+
+@pytest.mark.parametrize("mismatch", ["render_run_id", "manuscript_project"])
+def test_render_failure_cannot_be_adopted_from_another_author_or_project(project, mismatch):
+    from nodes.writing.tools.w_project import project_spec
+
+    state, author, _ = project
+    _rendered(author)
+    report = dict(status="error", render_failure={"kind": "program", "engine": "xelatex"},
+                  render_run_id=author.run_id, manuscript_project=project_spec(author))
+    report[mismatch] = "other"
+    saved = asyncio.run(w_deliver._submit_manuscript_files(
+        author, source_only=True, compiled_report=report))
+    assert saved["status"] == "success"
+    assert "pdf_diagnosis" not in collect_science_evidence(state)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_late_full_review_settles_only_the_same_returned_revision(project, monkeypatch, changed):
+    from core import research_followup
+
+    state, author, _ = project
+    record_human_input(state, "Verify the full article.")
+    aid, _ = _write(author, monkeypatch, review=False)
+    assert _handoff(state, author, aid, final_review_scope="full")
+    if changed:
+        section = next((author.project_worktree / "paper/manuscript/sections").glob("*.tex"))
+        section.write_text(section.read_text() + "\n% revision 2\n")
+        newer, _ = _write(author, monkeypatch)
+        assert newer == aid and author.read_artifact(aid)["version"] == 2
+    else:
+        _native_reviewer(author, monkeypatch)
+        opinion = asyncio.run(w_referee._referee_review(author))
+        assert opinion["status"] == "success", opinion
+    assert collect_science_evidence(state, manuscript_id=aid)["ready"]
+    assert (research_followup.before_finish(state) is None) is not changed
 
 
 def test_independent_rebuild_and_full_review_are_separate(project, monkeypatch):

@@ -12,10 +12,8 @@ repository into authorized storage:
 4. verify the resulting file/tree using its execution target's filesystem semantics; and
 5. atomically import it into the requested authorized destination.
 
-Stated so nobody relies on more (#770): on the native backends the acquisition
-step gets a plain network switch, not per-domain filtering, and reads are not
-isolated -- the downloader can read what the host user can read.  Domain
-filtering is this tool's own pre-request check; the real egress wall is Core's.
+Core requires a restricted read domain for this networked process. Domain
+filtering is the tool's own pre-request check, separate from Core's network switch.
 """
 
 from __future__ import annotations
@@ -37,6 +35,7 @@ from time import monotonic
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from core.execution_context_facts import restricted_read_refusal
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.cancellable_subprocess import spawn_and_wait
@@ -963,6 +962,10 @@ async def _fetch_resource(
                 "kind": kind,
                 "execution_intent_binding": intent_binding,
             }
+        # Network approval cannot grant filesystem isolation. Do not solicit
+        # approval or charge a transfer attempt for an impossible launch.
+        if refusal := restricted_read_refusal():
+            return {**refusal, "kind": kind, **attempt_facts()}
         # 联网之前核对目标域名（#770）。此前白名单只在失败之后读来写指引，名单外的域名
         # 照样发出请求；原生后端的取物段直接给网，没有别处替它按域名放行。
         _require_egress_access(
@@ -1443,10 +1446,12 @@ register_tool(
 async def _describe_acquisition_capabilities(state: State, **_: Any) -> dict[str, Any]:
     """Report the runtime-effective acquisition policy without side effects."""
     policy = _egress_access_decision(state)["policy"]
+    refusal = restricted_read_refusal()
     return {
         "status": "success",
         "egress": policy,
-        "supported_kinds": ["file", "git"],
+        "supported_kinds": [] if refusal else ["file", "git"],
+        **({"execution_block": refusal} if refusal else {}),
         "size_limits": {
             "default_max_bytes": _DEFAULT_MAX_BYTES,
             "max_max_bytes": _MAX_MAX_BYTES,
@@ -1458,7 +1463,7 @@ async def _describe_acquisition_capabilities(state: State, **_: Any) -> dict[str
         "credential_policy": (
             "只支持公开 HTTPS 源：URL 不能携带用户名/密码，私有仓库、SSH、"
             "token 等任何凭据形式均不支持；下载进程只能写空 staging 目录"
-            "（原生后端不隔离读取，按域名放行是本工具联网前的自查）。"
+            "且必须具备受限读取能力。域名由本工具在联网前核对。"
         ),
     }
 

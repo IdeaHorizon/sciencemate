@@ -74,6 +74,15 @@ async def run_ready(db, *, user, project, conversation, command_id, on_progress)
         db, project_id=project.id, conversation_id=conversation.session_id, user_id=user.id
     )
     prompt = message.content
+    target = command.payload.get("target") or {}
+    if target.get("review_event_id"):
+        from app.services.network_reviews import require_pending
+        from app.services.turn_inputs import InputTarget
+
+        review = await require_pending(
+            db, conversation, current, user, InputTarget(**target), prompt
+        )
+        command.payload = {**command.payload, "networkReview": review}
     if (conversation.platform_context_snapshot or {}).get("automaticWorkspace"):
         from app.services.research_routing import resolve
         resolved = await resolve(db, user, project, conversation, command, message)

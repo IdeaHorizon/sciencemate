@@ -40,6 +40,7 @@ from .conversation_store import msg_to_jsonable, render_context_change, restore_
 #: （清除层）与真实剩余空间三个数各自为政，三层全绿、网关 400。预算的唯一
 #: owner 是 `summarizer.derived_tool_budget_bytes`：窗口减去其余一切现算。
 #: 0.45 收编为 `summarizer.WORKING_SET_SHARE_CAP`，降级为上限。
+from .decision_context import DecisionContext, MissingContext, RenderCheckpoint, digest_messages, finalize_request
 from .harness import NodeHarness
 from .llm import (
     LLMClient,
@@ -217,23 +218,6 @@ async def _void_backoff_sleep(state, delay_s: float) -> None:
 #     appended 的精确 content 与 tool_call_id
 #   - llm_request 带 request_digest/request_bytes —— 重建结果与它对账
 # 压缩、驱逐和传输规范化统一提交可回放的投影变更，不再绕过请求日志。
-
-_DIGEST_FIELDS = ("role", "content", "tool_calls", "tool_call_id",
-                  "name", "reasoning_content")
-
-
-def digest_messages(messages: list) -> tuple[int, str]:
-    """Provider-facing message fields only, excluding local rendering identity.
-
-    canonical 序列化 + sha256。任何一层想核对"模型到底收到了什么"，
-    用同一个函数算，别各自近似（同一个问题一个真相源）。"""
-    import hashlib
-    canon = json.dumps(
-        [{k: getattr(m, k, None) for k in _DIGEST_FIELDS} for m in messages],
-        sort_keys=True, ensure_ascii=False, default=str)
-    raw = canon.encode("utf-8")
-    return len(raw), hashlib.sha256(raw).hexdigest()
-
 
 def _inject_notice(state, messages: list, *, turn: int, source: str,
                    text: str) -> None:
@@ -428,6 +412,7 @@ _TERMINAL_CAUSES: dict[str, tuple[str, str]] = {
     "hook_terminal_failed":    (TERMINAL_FAILURE, "failed"),
     "provider_void":           (TERMINAL_FAILURE, "void"),
     "provider_protocol":       (TERMINAL_FAILURE, "incomplete"),
+    "missing_context":         (TERMINAL_FAILURE, "incomplete"),
     "memory_output_violation": (TERMINAL_FAILURE, "incomplete"),
     "output_limit":            (TERMINAL_FAILURE, "incomplete"),
     "pause_event":             (TERMINAL_SUSPENDED, "paused"),
@@ -879,6 +864,7 @@ async def _run_loop_body(
 
     from core import tool_catalog
     measured_tools = None
+    tool_digest = None
 
     all_tool_calls: list[dict] = []
     # issue #184：provider tool-call 协议故障的两个 per-run 簿记器。
@@ -945,6 +931,14 @@ async def _run_loop_body(
 
     from core.completion_driver import turn_offset
     from core.blockers import delegated_blocker
+
+    def context_gap(reason):
+        state.append_transcript("context_prerequisite_missing", turn=turn, reason=str(reason))
+        checkpoint.rollback(ctx, "incomplete_context")
+        return LoopResult(
+            final_text=f"本次请求缺少可核实的必要依据（{reason}），已停止本轮操作并保留历史。",
+            status="incomplete", terminal_cause="missing_context", turns=turn,
+            max_turns=_max_turns, tool_calls=all_tool_calls, messages=messages)
 
     def apply_direction(turn):
         decision = supervision.pending(state)
@@ -1107,44 +1101,8 @@ async def _run_loop_body(
                               tool_calls=all_tool_calls, messages=messages, status="incomplete",
                               terminal_cause="unattended_blocker")
 
-        # ── (-0.5) 外部 injected_messages 注入 ────────────────────────
-        # 写法：上层 / 主 harness 用 `inject_into_node` 工具往本 run 的
-        # state.hook_state['injected_messages'] 追加 {content, source} 字典；
-        # 下一轮 turn 开始就被消费为 system 消息加进 messages，下次 LLM 调用就能看到。
-        #
-        # 注意：role=system + content 即 caller 传进来的字面内容 —— 框架不再
-        # 二次包装。caller 责任：传"权威指令"形态的 content（命令式语气、
-        # 明确 action）。chat.py 里 orchestrator 已经做了这步包装；run_node.py
-        # 调试模式由 _fake_orchestrator_handle_interrupt 做包装。
-        injected = state.hook_state.pop("injected_messages", None) or []
-        if injected:
-            _notice_texts: list[str] = []
-            for item in injected:
-                content = item.get("content") or ""
-                source = item.get("source") or "external"
-                if not content.strip():
-                    continue
-                _txt = f"📨 调度器中途注入（source={source}, turn {turn}）：\n{content}"
-                if item.get("user_message_id") and item.get("user_text"):
-                    message_id = item["user_message_id"]
-                    delivered = state.hook_state.setdefault("delivered_research_messages", {})
-                    delivered[message_id] = {
-                        "dispatch_id": state.parent_dispatch_id, "text": item["user_text"],
-                        "delivered_at": item.get("injected_at", ""),
-                    }
-                    _txt += f"\n用户原话 [{message_id}]：{item['user_text']}"
-                _notice_texts.append(_txt)
-                messages.append(framework_notice(_txt))
-                if item.get("pending_input_id"):
-                    state.append_transcript("inbox_item_consumed", message_id=item["pending_input_id"])
-            state.append_transcript(
-                "user_message_injected", turn=turn,
-                count=len(injected),
-                previews=[(item.get("content") or "")[:200] for item in injected],
-                sources=[item.get("source") or "external" for item in injected],
-                # #734：重建请求要的是**实际 append 的文本**，preview 不够
-                notice_texts=_notice_texts,
-            )
+        from core.session_inbox import awaiting_direction, consume_notices
+        consume_notices(state, messages, turn)
 
         # ── (-0.3) token 软预算提醒（不硬停）──────────────────────────────
         # 演进史：审计 高危#6 要求"零成本熔断" → v3.1 加了累计 tokens_used ≥
@@ -1185,14 +1143,17 @@ async def _run_loop_body(
         # 一次尝试"而是"更难的一次"（hook 重灌 + 空 assistant 追加，实测每轮
         # +2118 token 单调发散，症状是上下文太大、重试却把上下文做得更大）。
         # 先保留轮初视图；若后续整理提交了投影，再将回滚点更新到该投影。
-        _turn_rollback_messages = list(messages)
-        _turn_rollback_len = len(messages)
+        checkpoint = RenderCheckpoint(ctx, hooks)
 
         # ── (1) on_turn_start hooks 注入 ─────────────────────────────
         if state.node_type in {"_orchestrator", "analysis"}:
             from core.research_iteration import present as present_research
             present_research(state, messages, turn=turn, first=turn == first_turn)
-        pre_msgs = await loop_hooks.run_on_turn_start(hooks, ctx)
+        try:
+            pre_msgs = await loop_hooks.run_on_turn_start(hooks, ctx)
+        except MissingContext as reason:
+            final_result = context_gap(reason)
+            break
         if pre_msgs:
             for m in pre_msgs:
                 messages.append(m)
@@ -1216,7 +1177,7 @@ async def _run_loop_body(
             if state.hook_state.pop("_refresh_resource_bindings", False):
                 bound_resources = await remote_resources.bound_resources(state)
             refreshed = coordinator_tools.mounted(
-                all_schemas, state.hook_state.get("_coordinator_tool_groups", ()), bound_resources
+                all_schemas, state.hook_state.get("_coordinator_tool_groups", ()), bound_resources, state=state
             )
             if refreshed != tool_schemas:
                 tool_schemas = refreshed
@@ -1237,35 +1198,33 @@ async def _run_loop_body(
             request_tools = selected
         request_tools = tool_catalog.project(harness, state, request_tools)
         if request_tools != measured_tools:
-            tool_catalog.measure(state, request_tools)
+            tool_digest = tool_catalog.measure(state, request_tools)
             measured_tools = request_tools
 
         timing.switch("context")
-        # Evict older tool views. Their receipts remain available by range.
-        from .tool_result_view import page_byte_limit, project_tool_results
-        if (_wv := _ctx_view.get(state)) is not None:
-            tool_view = project_tool_results(harness, state, messages, output_tokens=_output_budget)
-            _ws_budget = _summarizer.derived_tool_budget_bytes(
-                harness, state, tool_view, output_tokens=_output_budget)
-            _dropped = _wv.enforce_budget(messages, max_bytes=_ws_budget,
-                                          protect_turn_ge=turn - 1, rendered=tool_view)
-            if _dropped:
-                render_context_change(state, messages, _wv.apply(messages),
-                                      turn=turn, source="working_set_eviction")
-                state.append_transcript(
-                    "working_set_evicted", turn=turn, count=_dropped,
-                    budget_bytes=_ws_budget, **_wv.stats(),
-                )
+        from .context_lifecycle import (
+            RequestPreparation, prepare_request_client, refocus_history,
+        )
+        from .tool_result_view import page_byte_limit
 
-        from .context_lifecycle import prepare_request_client, project_long_request, refocus_history
+        try:
+            decision = DecisionContext.capture(ctx, request_tools)
+        except MissingContext as reason:
+            final_result = context_gap(reason)
+            break
+        preparation = RequestPreparation(harness, state, messages)
+        preparation.evict(turn=turn, output_tokens=_output_budget, report=True)
         if state.hook_state.pop("_refocus_after_stall", False):
             refocus_history(harness, state, messages, turn=turn, reason="stalled_revision",
                             output_tokens=_output_budget)
+            preparation.invalidate()
         request_llm, compacted = await prepare_request_client(
-            harness, state, messages, llm, turn=turn, output_tokens=_output_budget)
+            harness, state, messages, llm, turn=turn, output_tokens=_output_budget,
+            preparation=preparation)
+        if decision.restore(ctx):
+            preparation.invalidate()
         if compacted:
-            _turn_rollback_messages = list(messages)
-            _turn_rollback_len = len(messages)
+            checkpoint = RenderCheckpoint(ctx, hooks)
         model_binding = model_request_identity(request_llm)
         if model_binding != state.hook_state.get("model_binding"):
             state.append_transcript("model_binding_applied", turn=turn, model_binding=model_binding)
@@ -1278,23 +1237,14 @@ async def _run_loop_body(
         # 部分独自超窗（真实数据里极罕见）——那是结构性放不下，明确失败，
         # 绝不发出一个注定 400 的请求（issue #710）。
         _send_output_budget = _output_budget
-        tool_view = project_tool_results(harness, state, messages, output_tokens=_send_output_budget)
+        tool_view = preparation.project(_send_output_budget)
         _eff, _window, _over, _cap_known = _summarizer.presend_overflow(
-            harness, state, tool_view, output_tokens=_send_output_budget)
-        _gate_reproject = _over > 0
-        if _gate_reproject:
-            if (_wv := _ctx_view.get(state)) is not None:
-                _budget2 = _summarizer.derived_tool_budget_bytes(
-                    harness, state, tool_view, output_tokens=_send_output_budget)
-                _dropped2 = _wv.enforce_budget(messages, max_bytes=_budget2,
-                                               protect_turn_ge=turn - 1, rendered=tool_view)
-                if _dropped2:
-                    render_context_change(state, messages, _wv.apply(messages),
-                                      turn=turn, source="working_set_eviction")
+            harness, state, tool_view, output_tokens=_send_output_budget, estimate=preparation.usage.total)
+        if _over > 0:
+            preparation.evict(turn=turn, output_tokens=_send_output_budget)
+            tool_view = preparation.project(_send_output_budget)
             _eff, _window, _over, _cap_known = _summarizer.presend_overflow(
-                harness, state, project_tool_results(harness, state, messages,
-                                                      output_tokens=_send_output_budget),
-                output_tokens=_send_output_budget)
+                harness, state, tool_view, output_tokens=_send_output_budget, estimate=preparation.usage.total)
             if _over > 0 and _send_output_budget - _over >= _MIN_OUTPUT_TOKENS:
                 _send_output_budget -= _over
                 _over = 0
@@ -1310,8 +1260,7 @@ async def _run_loop_body(
                 # 不发。非工具部分独自超窗 —— 驱逐与收缩输出都救不了。
                 # 明确失败、指名框架侧成因，好过发一个注定 400 的请求让
                 # 网关替我们把 run 杀了、报错还指着 provider（issue #710）。
-                render_context_change(state, messages, _turn_rollback_messages,
-                                      turn=turn, source="presend_rollback")
+                checkpoint.rollback(ctx, "presend_rollback")
                 _msg = (
                     f"⛔ context 装不下：有效 prompt ≈{_eff} tokens ≥ 窗口 {_window}"
                     f"（输出预算已收缩到下限仍差 {_over} tokens）。"
@@ -1326,46 +1275,22 @@ async def _run_loop_body(
                 )
                 break
 
-        # Keep full canonical state through compaction and the last LRU pass.
-        # Only now may an owner remove a proven duplicate from its own slot in
-        # a disposable request view. The checkpoint/rollback view stays full.
-        # The gate has already rendered this exact view unless it had to
-        # evict receipts or change the output allowance.
-        if _gate_reproject:
-            tool_view = project_tool_results(
-                harness, state, messages, output_tokens=_send_output_budget)
-        request_ctx = replace(ctx, messages=tool_view)
-        _request_messages = loop_hooks.place_background_snapshots(
-            hooks, loop_hooks.project_final_request(hooks, request_ctx))
-        _request_messages = project_long_request(
-            harness, state, _request_messages, output_tokens=_send_output_budget)
-        _req_bytes, _req_digest = digest_messages(_request_messages)
-        if _request_messages is not messages:
-            try:
-                state.append_transcript(
-                    "final_request_projection", turn=turn, request_only=True,
-                    canonical_digest=digest_messages(messages)[1],
-                    request_digest=_req_digest,
-                    splices=[{"start": i, "delete": 1, "messages": [msg_to_jsonable(after)]}
-                             for i, (before, after) in reversed(list(enumerate(zip(messages, _request_messages))))
-                             if before != after],
-                )
-            except Exception:
-                # The model must only see a view that can be reconstructed.
-                if tool_view is not messages:
-                    raise
-                _request_messages = messages
-                _req_bytes, _req_digest = digest_messages(messages)
-        from .context_lifecycle import RequestContext
-        _request_context = RequestContext.measure(harness, state, _request_messages,
-                                                  output_tokens=_send_output_budget)
+            tool_view = preparation.project(_send_output_budget)
+
+        try:
+            _request_messages, _request_context, _req_bytes, _req_digest, coverage = finalize_request(
+                ctx, hooks, preparation, decision, tool_view, _send_output_budget)
+        except MissingContext as reason:
+            final_result = context_gap(reason)
+            break
         _local_prompt_est = _request_context.message_tokens
         timing.switch("other")
         # ── (2) LLM 调用 ────────────────────────────────────────────
         state.append_transcript(
             "llm_request", turn=turn, n_messages=len(_request_messages),
             request_bytes=_req_bytes, request_digest=_req_digest,
-            n_tools=len(request_tools or []), model_binding=model_binding)
+            n_tools=len(request_tools or []), model_binding=model_binding,
+            tools_digest=tool_digest, context_coverage=coverage)
         # The transport may stream before the coordinator knows whether this
         # is a tool call, an answer, or a draft. Only buffer this request's
         # public preview. Neither the shared client nor its binding is changed.
@@ -1422,8 +1347,7 @@ async def _run_loop_body(
                 _new_cap = (min(int(_old_cap), _server_window)
                             if _old_cap else _server_window)
                 state.hook_state[_summarizer.PROVIDER_HARD_CAP_KEY] = _new_cap
-            render_context_change(state, messages, _turn_rollback_messages,
-                                  turn=turn, source="context_overflow_rollback")
+            checkpoint.rollback(ctx, "context_overflow_rollback")
             state.append_transcript(
                 "context_overflow_rolled_back", turn=turn,
                 attempt=_ctx400_retries, max_attempts=_CTX400_MAX_RETRIES,
@@ -1446,6 +1370,12 @@ async def _run_loop_body(
 
         from core.conversation_store import unresolved_tool_calls
         delivered = read_progress.acknowledge(state, _request_messages, turn=turn)
+        if response.tool_calls or (response.content or "").strip():
+            from core import knowledge_delivery
+            knowledge_delivery.acknowledge(state, _request_messages, turn=turn, request_digest=_req_digest)
+        if coordinator and (response.tool_calls or (response.content or "").strip()):
+            from core.research_iteration import acknowledge
+            acknowledge(state, _request_messages, turn=turn)
         occupied_ids = set(unresolved_tool_calls(messages)) | set(research_isolation.held_names(state))
         for call in response.tool_calls or []:
             original_id = call.get("id")
@@ -1751,6 +1681,14 @@ async def _run_loop_body(
             reasoning_content=response.reasoning_content,
         ))
 
+        # A reply completed against stale input must not close the run or
+        # publish a document. Tool responses still need their paired receipts.
+        if not response.tool_calls and awaiting_direction(state):
+            checkpoint.rollback(ctx, "direction_refresh_required")
+            state.append_transcript("turn_transition", turn=turn, reason="direction_refresh_required")
+            _persist_messages_checkpoint(state, messages, turn=turn)
+            continue
+
         if read_back:
             _inject_notice(state, messages, turn=turn, source="answer_readback", text=read_back)
             answer_reviewed = messages[-1].content
@@ -1945,9 +1883,8 @@ async def _run_loop_body(
                 if _void_retries < len(_VOID_RETRY_DELAYS):
                     _wait_s = _VOID_RETRY_DELAYS[_void_retries]
                     _void_retries += 1
-                    _removed = len(messages) - _turn_rollback_len
-                    render_context_change(state, messages, _turn_rollback_messages,
-                                          turn=turn, source="void_turn_rollback")
+                    _removed = len(messages) - len(checkpoint.messages)
+                    checkpoint.rollback(ctx, "void_turn_rollback")
                     _will_compress, _retry_est = _summarizer.should_compress(
                         harness, messages, turn + 1, state=state,
                         output_tokens=_output_budget)
@@ -1977,8 +1914,7 @@ async def _run_loop_body(
                     continue
                 # 重试用尽：回滚仍然生效（不把失败提交进历史），亮出结构化标记
                 # 供上层消费（executor 失败分类 / chat continuous 驻定重放）。
-                render_context_change(state, messages, _turn_rollback_messages,
-                                      turn=turn, source="void_turn_final_rollback")
+                checkpoint.rollback(ctx, "void_turn_final_rollback")
                 state.hook_state["_void_turn_final"] = {
                     "turn": turn, "retries": _void_retries,
                     "prompt_tokens": _pt, "completion_tokens": _ct,
@@ -2095,11 +2031,15 @@ async def _run_loop_body(
                 repair.note_success(tool_name)      # 一次成功即清零
                 if deferred is None and tool_name in allowed_tools:
                     deferred = await supervision.before_action(state, tool_name, args)
-                    if (deferred is None and coordinator and tool_name in {"write_file", "edit_file"}
+                    if (deferred is None and coordinator
+                            and tool_name in {"write_file", "edit_file",
+                                              "run_node", "run_nodes_parallel"}
                             and not supervision.pending(state, blocking_only=True)):
-                        from core.research_alignment import before_write
+                        from core.research_alignment import before_dispatch, before_write
 
-                        deferred = await before_write(state, request_llm, tool_name, args)
+                        review = (before_write if tool_name in {"write_file", "edit_file"}
+                                  else before_dispatch)
+                        deferred = await review(state, request_llm, tool_name, args)
                 if deferred is not None:
                     _executed_for_real = False
                     result = deferred
@@ -2570,6 +2510,7 @@ def _persist_messages_checkpoint(state, messages: list[LLMMessage],
                                    *, turn: int) -> None:
     """Atomically publish messages, dispatch anchors and their recovery state."""
     path = _checkpoint_path(state)
+    from core.checkpoint_history import CheckpointHistory, message_blocks
     from core.conversation_store import state_snapshot, tool_call_state, write_snapshot
     payload = {
         **state_snapshot(state),
@@ -2578,7 +2519,8 @@ def _persist_messages_checkpoint(state, messages: list[LLMMessage],
         "written_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "messages": [msg_to_jsonable(m) for m in messages],
     }
-    pending, paused_calls = tool_call_state(messages)
+    blocks = message_blocks(payload["messages"])
+    pending, paused_calls = tool_call_state(messages, state=state, blocks=blocks)
     from core.research_isolation import held_names
     pending.update(held_names(state))
     anchors = {key: at for key, at in getattr(state, "_tool_dispatches", {}).items() if key in pending}
@@ -2599,7 +2541,9 @@ def _persist_messages_checkpoint(state, messages: list[LLMMessage],
     # timestamps. An unconfirmed tool may have no surviving timestamp.
     if not pending and not state.hook_state.get("_unconfirmed_tool_calls") and state.parent_dispatch_id:
         payload["settled_parent_dispatch_id"] = state.parent_dispatch_id
-    write_snapshot(path, payload)
+    history = getattr(state, "_checkpoint_history", None) or CheckpointHistory()
+    write_snapshot(path, payload, history=history, blocks=blocks)
+    state._checkpoint_history = history
     state._child_dispatches = payload["child_dispatches"]
     state._tool_dispatches = anchors
 
@@ -2622,6 +2566,10 @@ def load_messages_checkpoint(state) -> tuple[list[LLMMessage], int] | None:
     msgs = restore_messages(
         state, data.get("messages") or [],
         through=data.get("written_at"))
+    # Capture the boundary we actually reopened. The next tool intent will
+    # overwrite this checkpoint before its isolation check runs.
+    from core.research_isolation import restored_dispatch
+    state._restored_dispatch = restored_dispatch(state, data, msgs)
     return msgs, int(data.get("turn") or 0)
 
 
@@ -2647,7 +2595,9 @@ async def _grace_wrapup(*, llm, messages: list[LLMMessage], state, turn: int) ->
     任何异常都吞掉回退到旧文案 —— 收尾是锦上添花，不能让它把 run 弄挂。
     """
     try:
-        wrap_msgs = list(messages) + [
+        from .manual_receipts import project_manual
+
+        wrap_msgs = project_manual(state, messages) + [
             LLMMessage(role="user", content=_GRACE_PROMPT)
         ]
         resp = await llm.chat(wrap_msgs, tools=None)

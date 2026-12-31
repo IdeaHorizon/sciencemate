@@ -1,24 +1,24 @@
 """框架内置 hook：memory_delta（默认启用）+ scratchpad（opt-in 范例）。
 
-- memory_delta：每轮 LLM 调用前，把"自上轮以来新写入的 memory"作为 system message
-                inject 进消息流。让 LLM 实时看到自己 / 其它机制写入的新 memory。
-                **agent_loop 永远调用它（不靠 yaml 启用）**。
-
+- memory_delta：核对项目规则、交接和手册，按修订替换框架快照。
 - scratchpad：每轮 inject state.scratchpad 全部笔记。pair with `write_scratchpad`
               工具（在 tools/builtin.py）。**opt-in**：要在 harness yaml 写
               `loop_hooks: [scratchpad]` 才生效，否则不动。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 
+from core import knowledge_delivery
 from core.naming import canonical_node_type
 
 from . import closure as _closure
 from .llm import LLMMessage, framework_notice, framework_notice_body, is_framework_notice
-from .loop_hooks import HookContext, LoopHook, register_loop_hook
+from .loop_hooks import HookContext, LoopHook, include_supplement, register_loop_hook
 
 #: 本模块的四处 `except` 都用它记账。它此前**根本不存在** —— 于是那几个
 #: 处理器自己会抛 NameError，把"注入失败但不打断这一轮"变成"这一轮当场炸"。
@@ -40,88 +40,108 @@ register_loop_hook(LoopHook(
 
 # ── memory_delta ─────────────────────────────────────────────────────────────
 
-_MEMORY_DELTA_KEY = "memory_delta_last_check"
+def _memory_slot(ctx: HookContext, slot: str, body: str, *, legacy=(), required=False):
+    """Keep one current frame. Historical tool receipts and caller messages stay intact."""
+    current = [
+        m for m in ctx.messages if m.role == "user" and is_framework_notice(m) and (
+            m.context_slot == slot or
+            (legacy and not m.context_slot and framework_notice_body(m).startswith(legacy))
+        )
+    ]
+    message = replace(framework_notice(body), context_slot=slot) if body else None
+    if required and message:
+        ctx.require_slot(slot, evidence=body)
+    if len(current) == 1 and message and current[0] == message:
+        return []
+    if current:
+        from core.conversation_store import render_context_change
+
+        expired = {id(m) for m in current}
+        render_context_change(ctx.state, ctx.messages,
+                              [m for m in ctx.messages if id(m) not in expired],
+                              turn=ctx.turn, source=slot)
+    return [message] if message else []
+
+
+def _manual_update(ctx: HookContext):
+    """An unchanged backlog is available for lookup, never drained across turns."""
+    from core.memory_delivery import MANUAL_PREFIXES, manual_selection
+
+    legacy = MANUAL_PREFIXES
+    ctx.state._manual_hints = include_supplement(ctx.harness, "memory_onboarding")
+    if not ctx.state._manual_hints:
+        ctx.state.hook_state.pop("_memory_manual_selection", None)
+        return _memory_slot(ctx, "memory_manual", "", legacy=legacy)
+    tools = [str(getattr(t, "name", t)) for t in ctx.harness.tools]
+    selected = manual_selection(ctx.state, ctx.harness.node_type, tools)
+    state = ctx.state.hook_state
+    # Pre-upgrade watermarks recorded what was offered, not what remains visible.
+    state.pop("_memory_manual_versions", None)
+    state.pop("memory_delta_last_check", None)
+    signature = hashlib.sha256(selected.body.encode()).hexdigest() if selected.body else None
+    previous = state.get("_memory_manual_selection")
+    state["_memory_manual_selection"] = signature
+    if ctx.turn > 1 and signature and signature == previous:
+        # A deliberately evicted optional manual should not be forced back in.
+        if not any(m.context_slot == "memory_manual" and is_framework_notice(m)
+                   for m in ctx.messages):
+            return _memory_slot(ctx, "memory_manual", "", legacy=legacy)
+    new = _memory_slot(ctx, "memory_manual", selected.body, legacy=legacy)
+    if new:
+        event = "memory_onboarding_injected" if ctx.turn == 1 else "memory_delta_injected"
+        ctx.state.append_transcript(event, turn=ctx.turn, node_type=ctx.harness.node_type,
+                                    bytes=len(selected.body.encode()), entry_ids=list(selected.entries),
+                                    excerpt_ids=list(selected.excerpts))
+    return new
 
 
 def _memory_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
-    """Deliver bounded new/revised MEMORY.md records using durable per-entry watermarks."""
-    last_check = ctx.state.hook_state.get(_MEMORY_DELTA_KEY)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    """Revalidate controls and private handoffs independently of optional manual hints."""
+    from core.memory_delivery import (
+        bind_constitution, constitution_block, constitution_span, current_handoff,
+    )
 
-    # Compare real manual records. Legacy manual entries have no created_at.
-    import hashlib
-    import json
-    from core import memory as M
-    from core.memory_delivery import ONBOARDING_BYTE_CAP, constitution_block
+    try:
+        current = constitution_block(ctx.state, required=True) or ""
+    except (OSError, UnicodeError) as error:
+        from core.decision_context import MissingContext
 
-    current_constitution = constitution_block(ctx.state) or ""
-    prior_constitution = ctx.state.hook_state.get("_memory_constitution_text")
-    if prior_constitution is not None and prior_constitution != current_constitution:
-        if ctx.messages and ctx.messages[0].role == "system":
-            opening = ctx.messages[0].content or ""
-            if prior_constitution and prior_constitution in opening:
-                ctx.messages[0].content = opening.replace(prior_constitution, current_constitution, 1)
-            elif current_constitution:
-                ctx.messages[0].content = opening + "\n\n" + current_constitution
-            ctx.state.append_transcript("memory_constitution_refreshed", turn=ctx.turn)
-    ctx.state.hook_state["_memory_constitution_text"] = current_constitution
+        raise MissingContext("project_rules_unreadable") from error
+    if ctx.messages and ctx.messages[0].role == "system":
+        first = ctx.messages[0]
+        opening = first.content or ""
+        span = constitution_span(ctx.state, opening)
+        # The final verifier rejects ambiguous legacy openings. Do not delete
+        # or reinterpret a quote from the user's instructions as our section.
+        if span is not None:
+            start, end = span
+            if start == end == len(opening) and current and opening:
+                opening += "\n\n"
+                start = end = len(opening)
+            opening = opening[:start] + current + opening[end:]
+            if opening != first.content:
+                from core.conversation_store import render_context_change
 
-    tools = {str(getattr(t, "name", t)) for t in ctx.harness.tools}
-    entries = [e for e in M.manual_entries(ctx.state)
-               if ctx.harness.node_type in e.nodes or tools.intersection(e.tools)]
-    versions = {e.entry_id: hashlib.sha256(json.dumps(e.as_dict(), sort_keys=True).encode()).hexdigest()
-                for e in entries}
-    key = "_memory_manual_versions"
-    previous = ctx.state.hook_state.get(key)
-    if previous is None and last_check is None:
-        ctx.state.hook_state[key] = {}
+                render_context_change(ctx.state, ctx.messages,
+                                      [replace(first, content=opening), *ctx.messages[1:]],
+                                      turn=ctx.turn, source="memory_constitution")
+                ctx.state.append_transcript("memory_constitution_refreshed", turn=ctx.turn)
+            bind_constitution(ctx.state, opening, current, start)
     else:
-        previous = previous if isinstance(previous, dict) else {}
-        changed = [e for e in entries if previous.get(e.entry_id) != versions[e.entry_id]]
-        header = "📌 项目手册新增或修订（完整记录仍在 MEMORY.md）：\n"
-        sent, lines, size = [], [], len(header.encode())
-        for entry in changed:
-            text = entry.text
-            if len(text.encode()) > ONBOARDING_BYTE_CAP // 2:
-                text = text.encode()[:ONBOARDING_BYTE_CAP // 2].decode(errors="ignore")
-                text += f"…（摘录；完整条件用 memory_recall(query='{entry.entry_id}')）"
-            line = f"- [{entry.entry_id} rev={entry.revision}] {text}"
-            if size + len(line.encode()) + 1 > ONBOARDING_BYTE_CAP:
-                break
-            lines.append(line)
-            size += len(line.encode()) + 1
-            sent.append(entry.entry_id)
-        current = {k: v for k, v in previous.items() if k in versions}
-        current.update({k: versions[k] for k in sent})
-        ctx.state.hook_state[key] = current
-        if lines:
-            ctx.state.hook_state[_MEMORY_DELTA_KEY] = now_iso
-            ctx.state.append_transcript("memory_delta_injected", turn=ctx.turn,
-                                        entry_ids=sent, pending=len(changed) - len(sent))
-            return [framework_notice(header + "\n".join(lines))]
+        ctx.state.hook_state["_memory_constitution_text"] = current
 
-    ctx.state.hook_state[_MEMORY_DELTA_KEY] = now_iso
-    return None
-
-
-def _memory_delta_on_turn_end(ctx: HookContext) -> list[LLMMessage] | None:
-    """工具调度后再检查一次 —— 这是为了让 turn N 写入的 memory 在 turn N+1 之前被注入。
-
-    on_turn_start 在 turn N+1 开始时跑，所以会看到 turn N 写的 memory。这里其实
-    不需要再做一次 —— 但保留这个钩子作为对称性参考（未来如果要在工具结果后立刻
-    inject 而不等下一 turn）。
-    """
-    return None
+    handoff, contested = current_handoff(ctx.state)
+    notices = _memory_slot(ctx, "memory_handoff", handoff, required=contested)
+    if ctx.turn != 1:
+        notices.extend(_manual_update(ctx))
+    return notices or None
 
 
 register_loop_hook(LoopHook(
     name="memory_delta",
-    description=(
-        "每轮 LLM 调用前 inject 自上轮以来新写入的 memory（作为 system message）。"
-        "默认启用，让 LLM 实时看到自己写的 memory，不靠主动查 topic 文件。"
-    ),
+    description="逐轮复核项目规则和带依据的交接，按需更新手册快照。",
     on_turn_start=_memory_delta_on_turn_start,
-    on_turn_end=_memory_delta_on_turn_end,
+    render_state=("_memory_manual_selection", "_memory_constitution_text", "_memory_constitution_span"),
 ))
 
 
@@ -145,7 +165,7 @@ _SCRATCHPAD_FIRST_PRINCIPLES = """📝 你的白板 —— run 内跨轮工作�
   - 关键决策的暗线："为啥选 A 不选 B"
 
 **板上不该有**（各有归宿，写这儿等于浪费板面）：
-  - 可复用的经验 → memory_note（直接入册，跨 run 活）
+  - 新的通用经验 → memory_note。已记录的不重复写，发现有误时按 ID 更正
   - 结论 / 发现 / 数据 → save_artifact、research_state
   - 用户立的规矩 → memory_write(section='law')
   - 已经做完的事的流水账 —— 做完了就从板上擦掉
@@ -210,6 +230,7 @@ register_loop_hook(LoopHook(
         "用途：让 LLM 跨压缩保持'我在哪 / 下一步 / 哪些路堵死'。"
     ),
     on_turn_start=_scratchpad_on_turn_start,
+    render_state=(_SCRATCHPAD_INTRO_KEY,),
 ))
 
 
@@ -264,201 +285,17 @@ register_loop_hook(LoopHook(
 
 # ── kb_delta ─────────────────────────────────────────────────────────────────
 
-_KB_DELTA_KEY = "kb_delta_last_check"
-# v3：只有 concepts + claims 进 delta inject（experiments / chunks 量大噪音多）
-_KB_ENTITIES = ("concepts", "claims")
 
 
 def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
-    """每轮检查 KB 是否有新写入（concept/claim/synthesis），
-    新增就 inject system message。跟 memory_delta 对称。"""
-    last_check = ctx.state.hook_state.get(_KB_DELTA_KEY)
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    # v3.1（审计 规模项）：kb_delta 曾每 turn 全量读+解析所有 KB jsonl —— KB
-    # 到几千条后成为每轮固定开销。绝大多数 turn 没有 KB 写入：先用
-    # (mtime_ns, size) 指纹判断文件组是否变过，没变直接跳过全量扫描。
-    fp_key = _KB_DELTA_KEY + "_file_fps"
-    old_fp: dict = ctx.state.hook_state.get(fp_key) or {}
-    from pathlib import Path
-    from core.knowledge_retrieval import is_current, judgment_label, read_scope
-    new_fp: dict = {}
-    paths = set()
-    for entity in (*_KB_ENTITIES, "chunks", "experiments"):
-        for scope in ("org", "project"):
-            try:
-                p = ctx.state._kb_path(entity, scope)
-            except Exception:
-                continue
-            if p is not None:
-                paths.add(p)
-                if scope == "project":
-                    paths.add(p.parent / "kb_edges.jsonl")
-    # A research judgment can land before KB projection, including while a
-    # concurrent reader is still running. Watch the ledger as well as KB files.
-    root = getattr(ctx.state, "project_worktree", None)
-    if root:
-        from core.ledger import workspace_store
-        paths.add(workspace_store(root).ledger_path)
-        for rel in ctx.state.hook_state.get("_kb_watched_files", []):
-            if isinstance(rel, str) and not Path(rel).is_absolute() and ".." not in Path(rel).parts:
-                paths.add(Path(root) / rel)
-    if getattr(ctx.state, "root", None):
-        paths.add(Path(ctx.state.root) / "records.jsonl")
-    for p in paths:
-        try:
-            st_ = p.stat()
-            new_fp[str(p)] = [st_.st_mtime_ns, st_.st_ctime_ns, st_.st_size, st_.st_ino]
-        except OSError:
-            new_fp[str(p)] = None
-    ctx.state.hook_state[fp_key] = new_fp
-    if old_fp and new_fp == old_fp:
-        ctx.state.hook_state[_KB_DELTA_KEY] = now_iso
-        return None
-
-    # 区分两类变化：新建（created_at > last_check）vs. 状态变更（updated_at > last_check 但 created_at < last_check）
-    all_new: list[tuple[str, list[dict]]] = []
-    all_updated: list[tuple[str, list[dict]]] = []
-    withheld: list[dict] = []
-    previous = ctx.state.hook_state.get("_kb_restrictions", {})
-    restricted = {}
-    watched = set()
-    last_check = last_check or now_iso
-    kb_read = read_scope(ctx.state)
-    for entity in _KB_ENTITIES:
-        records = kb_read.views(entity)
-        new: list[dict] = []
-        updated: list[dict] = []
-        for r in records:
-            created = r.get("created_at", "")
-            updated_at = r.get("updated_at", "") or created
-            for pin in (r.get("research_judgment") or {}).get("file_pins") or []:
-                if isinstance(pin, dict) and isinstance(pin.get("project_path"), str):
-                    watched.add(pin["project_path"])
-            if root:
-                for pin in (r.get("research_judgment") or {}).get("artifact_pins") or []:
-                    head = workspace_store(root).head(pin.get("artifact_id"), include_saves=False)
-                    if head:
-                        watched.add(head.path)
-            if not is_current(r):
-                key = r.get("id")
-                if r.get("restriction"):
-                    restricted[key] = [r["restriction"], (r.get("research_judgment") or {}).get("version")]
-                if (created > last_check or updated_at > last_check
-                        or restricted.get(key) != previous.get(key)):
-                    withheld.append(r)
-                continue
-            if created > last_check:
-                new.append(r)
-            elif updated_at > last_check:
-                updated.append(r)
-        if new:
-            all_new.append((entity, new))
-        if updated:
-            all_updated.append((entity, updated))
-
-    initial = _KB_DELTA_KEY not in ctx.state.hook_state
-    ctx.state.hook_state[_KB_DELTA_KEY] = now_iso
-    ctx.state.hook_state["_kb_restrictions"] = restricted
-    ctx.state.hook_state["_kb_watched_files"] = sorted(watched)
-    if initial:
-        return None
-
-    if not all_new and not all_updated and not withheld:
-        return None
-
-    # 条目正文可能来自外部（文献转述、晋升上来的 org 卡）—— 进 prompt 只许走数据框（#730）。
-    from shared.lib.external_content import record_view, render_frame
-
-    lines: list[str] = []
-    if withheld:
-        lines.append("⏸ 以下 KB 条目未生效、待复审或已退出使用，不作为当前知识。"
-                     "如果此前送达过，请以本次状态为准；完整历史仍可按 ID 核查：")
-        lines.append(render_frame("\n".join(
-            f"- {r.get('id', '?')}: status={r.get('status', '?')}, adoption={r.get('adoption', 'not_declared')} "
-            f"{judgment_label(r)}"
-            for r in withheld[:8]), via="kb",
-            witnesses=[(r.get("id"), record_view(r)) for r in withheld[:8]]))
-        if len(withheld) > 8:
-            lines.append(f"另有 {len(withheld) - 8} 条失效。依赖此前 KB 材料前，请先按 ID 重新核验。")
-
-    # Bound the ordinary feed independently of corrections. Never send a
-    # partial row without its conditions or judgment.
-    available = 8
-    for group in (all_updated, all_new):
-        for _, entries in group:
-            del entries[available:]
-            available -= len(entries)
-        group[:] = [(e, entries) for e, entries in group if entries]
-    if all_new:
-        total = sum(len(n) for _, n in all_new)
-        lines.append(f"📚 KB 新增（turn {ctx.turn}）：自上轮以来新写入 {total} 条 KB 条目：")
-        lines.append(render_frame(
-            "\n".join(_format_kb_brief(entity, r)
-                      for entity, new_entries in all_new for r in new_entries),
-            via="kb",
-            witnesses=[(r.get("id"), record_view(r))
-                       for _, new_entries in all_new for r in new_entries]))
-
-    if all_updated:
-        total = sum(len(u) for _, u in all_updated)
-        lines.append(f"📝 KB 变更（turn {ctx.turn}）：{total} 条 KB 条目状态有更新（含合并 / 状态机变更）：")
-        body: list[str] = []
-        for entity, updated_entries in all_updated:
-            for r in updated_entries:
-                extra = ""
-                if entity == "claims":
-                    extra = (
-                        f" → status={r.get('status', '?')}"
-                        f" (review_history={len(r.get('review_history') or [])})"
-                    )
-                body.append(_format_kb_brief(entity, r) + extra)
-        lines.append(render_frame(
-            "\n".join(body), via="kb",
-            witnesses=[(r.get("id"), record_view(r))
-                       for _, updated_entries in all_updated for r in updated_entries]))
-
-    if all_new or all_updated:
-        lines.append("")
-        lines.append(
-            "（仅对仍生效的新/更新条目按适用条件做 cross-link；待复审条目先核对来源。"
-            "create_claim(..., concept_ids=[...]) /"
-            " update_claim_status(claim_id=..., new_status=...) / "
-            "create_claim(claim_type='synthesis', sources=[<claim_ids>], ...)）"
-        )
-
-    return [LLMMessage(role="system", content="\n".join(lines))]
-
-
-def _format_kb_brief(entity: str, r: dict) -> str:
-    rid = r.get("id", "?")
-    if entity == "concepts":
-        return (f"- [concept {rid}] {r.get('canonical_name', '?')} "
-                f"({r.get('concept_type', '?')}): {(r.get('description') or '')[:100]}")
-    if entity == "claims":
-        srcs = r.get("sources") or []
-        ct = r.get("claim_type") or "?"
-        from core.knowledge_retrieval import judgment_label
-        scope = json.dumps(r.get("scope_dimensions") or {}, ensure_ascii=False, sort_keys=True)
-        if len(scope) > 200:
-            scope = "条件过长，使用前必须按 ID 核验"
-        elif scope == "{}":
-            scope = "未知，不得假定普适"
-        return (f"- [claim {rid}] [{ct}/{r.get('status', 'provisional')}] "
-                f"{(r.get('claim_text') or '')[:120]} "
-                f"(sources={len(srcs)}, conf={r.get('confidence', 0.5)}) "
-                f"scope={scope} {judgment_label(r)}")
-    return f"- [{entity} {rid}]"
+    return knowledge_delivery.refresh(ctx)
 
 
 register_loop_hook(LoopHook(
     name="kb_delta",
-    description=(
-        "每轮 LLM 调用前 inject 自上轮以来新写入的 KB 条目（concept/claim/"
-        "synthesis），作为 system message。默认启用，跟 memory_delta "
-        "对称。让 LLM 实时看到自己写的 KB 内容，便于后续 cross-link。"
-    ),
+    description="按当前委托核对项目知识、反证和原件定位，替换过期内容。",
     on_turn_start=_kb_delta_on_turn_start,
+    render_state=(knowledge_delivery.SCAN, knowledge_delivery.OFFER),
 ))
 
 
@@ -467,7 +304,7 @@ register_loop_hook(LoopHook(
 _REFLECTION_PROMPT_DEFAULT = (
     "你已经跑了 {turn} 轮。在继续之前，请简短自检：\n"
     "  1. 我刚刚这 {window} turn 实际推进了什么？哪些 artifact 真的写出来了？\n"
-    "  2. 有没有走过死胡同？把它用 `memory_note(category='pitfall')` 记一条。\n"
+    "  2. 有新的可复用教训才记入手册。原条目依旧适用就保留，已有反证时按修订号更正。\n"
     "  3. 我当前的假设 / 工作方向还成立吗？不成立的话考虑换一个；关键方向决策"
     "可以写进 artifact 的 reasoning 段或 `memory_note(category='pitfall')`。\n"
     "  4. 离 required_outputs 还差什么？最有效的下一步是什么？\n"
@@ -846,37 +683,13 @@ def _citation_integrity_on_turn_end(ctx: HookContext) -> list[LLMMessage] | None
     return None
 
 
-# ── memory_onboarding（turn 1：本节点该知道的既往教训）────────────────────
-#
-# 取代 `pre_run_briefing`。删掉的不是"注入历史"这件事，是它的**门控**：
-# 旧 hook 要求非空 query（`node_inputs.research_question` 或 `harness.kb_query`），
-# 而 `kb_query: ""` 在两个消费方语义相反 —— context_engine 读作"没填就派生
-# 一个，不许绕开"，这里读作 falsy 直接 return None。实测 9 节点裸调度
-# **8 个收不到任何东西**，其中 hypothesis 连主动检索工具都没有。
-#
-# 现在按 `applies_to` 机械匹配，无 query、无 opt-in：讲的是你这个节点、
-# 或你能调到的工具上，本项目付过学费的教训。
+# ── memory_onboarding ──────────────────────────────────────────────────────
 
 
 def _memory_onboarding_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     if ctx.turn != 1:
-        return None    # 后续轮由首用附单在动手时刻送达，不重复灌
-    try:
-        from core.memory_delivery import onboarding_slice
-
-        names = [str(getattr(t, "name", t)) for t in (getattr(ctx.harness, "tools", None) or [])]
-        md = onboarding_slice(ctx.state, ctx.harness.node_type, names, track_delivery=True)
-    except Exception as e:
-        log.debug("memory onboarding failed: %s", e)
         return None
-    if not md:
-        return None
-    ctx.state.append_transcript(
-        "memory_onboarding_injected", turn=ctx.turn,
-        node_type=ctx.harness.node_type, bytes=len(md.encode("utf-8")))
-    # role=user：中段以 system 注入实测会让模型复述注入文本、输出膨胀 3×
-    # （PR#462）。turn 1 虽在段首，但保持与其余注入一致的角色语义。
-    return [LLMMessage(role="user", content=md)]
+    return _manual_update(ctx) or None
 
 
 # ── user_files（用户交来的文件：这是机械事实，不是靠前端塞一行字）──────────
@@ -1021,6 +834,7 @@ register_loop_hook(LoopHook(
         "基于本会话上次观察的路径与登记摘要提示材料变化。首次仅陈述现有清单。"
     ),
     on_turn_start=_user_files_on_turn_start,
+    render_state=(_USER_FILES_KEY,),
     emits=("user_files_injected",),
 ))
 
@@ -1036,7 +850,7 @@ register_loop_hook(LoopHook(
 
 
 def _law_review_gate_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
-    if ctx.turn != 1 or ctx.harness.node_type != "_reviewer":
+    if ctx.harness.node_type != "_reviewer":
         return None
     try:
         from core.memory_delivery import law_checklist
@@ -1044,10 +858,12 @@ def _law_review_gate_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
         laws = law_checklist(ctx.state)
     except Exception as e:
         log.debug("law checklist failed: %s", e)
-        return None
+        laws = []
+    legacy = ("## ⚖️ 用户所立铁律",)
     if not laws:
+        _memory_slot(ctx, "memory_laws", "", legacy=legacy)
         return None
-    lines = ["## ⚖️ 用户所立铁律 —— 本次审查必须**逐条回答**", ""]
+    lines = ["## ⚖️ 现行科研铁律 —— 本次审查必须**逐条回答**", ""]
     for i, law in enumerate(laws, 1):
         lines.append(f"{i}. {law}")
     lines += [
@@ -1055,21 +871,20 @@ def _law_review_gate_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
         "对每一条给出：**遵守 / 违反 / 不适用**，并给出判据（指向产物里的具体位置）。",
         "「不适用」也要说清为什么不适用 —— 略过不答等于没审。",
         "",
-        "这些是**用户亲口立的**，不是我建议的检查项。发现违反时亮红旗写进 "
+        "依据本轮要求与项目约定核对，若与原话有出入请标明。发现违反时亮红旗写进 "
         "concerns，不必因此直接 revise —— 由人决定怎么处理。",
     ]
-    ctx.state.append_transcript("law_checklist_injected", turn=ctx.turn,
-                                n_laws=len(laws))
-    return [LLMMessage(role="user", content="\n".join(lines))]
+    new = _memory_slot(ctx, "memory_laws", "\n".join(lines), legacy=legacy, required=True)
+    if new:
+        ctx.state.append_transcript("law_checklist_injected", turn=ctx.turn, n_laws=len(laws))
+    return new or None
 
 
 register_loop_hook(LoopHook(
     name="law_review_gate",
     description=(
         "reviewer 进场时把 MEMORY.md 的科研铁律逐条展开成**必答检查项**。"
-        "铁律是用户亲口立的规矩，散文式地混在背景里等于没有 —— 它必须变成"
-        "审查时不能略过的问题。红旗强度：发现违反写进 concerns 供人决断，"
-        "不直接阻断产出。"
+        "根据本次请求复核，发现违反写进 concerns 供人决断，不直接阻断产出。"
     ),
     on_turn_start=_law_review_gate_on_turn_start,
 ))
@@ -1077,13 +892,9 @@ register_loop_hook(LoopHook(
 
 register_loop_hook(LoopHook(
     name="memory_onboarding",
-    description=(
-        "turn 1 注入本项目手册中**适用于本节点**的既往教训。匹配按 "
-        "`applies_to`（nodes 命中本节点，或 tools 与本节点工具面相交）"
-        "机械判定，不做语义相关性判断 —— 相关性会漏，且解释不了为什么没送到。\n\n"
-        "无 query 门控、无 opt-in：这些是本项目付过学费买来的东西。"
-    ),
+    description="按节点、工具与当前任务选择一份有界的手册，记录节选范围。",
     on_turn_start=_memory_onboarding_on_turn_start,
+    render_state=("_memory_manual_selection",),
 ))
 
 
@@ -1437,6 +1248,7 @@ register_loop_hook(LoopHook(
         "没人看的抽屉。"
     ),
     on_turn_start=_org_orientation_on_turn_start,
+    render_state=(_ORG_ORIENTATION_KEY,),
 ))
 
 
@@ -1447,6 +1259,7 @@ register_loop_hook(LoopHook(
         "全部机械扫盘。Workspace-First 的定向层：全局可读 ≠ 全局了解。"
     ),
     on_turn_start=_project_orientation_on_turn_start,
+    render_state=(_ORIENTATION_KEY,),
 ))
 
 
@@ -1732,6 +1545,7 @@ register_loop_hook(LoopHook(
         "同内容不重复注入（保驻定重放与 prompt cache）。"
     ),
     on_turn_start=_situation_router_on_turn_start,
+    render_state=("_routed_approval_mode", "_routed_workspace_revision", "_routed_science_revision"),
 ))
 
 

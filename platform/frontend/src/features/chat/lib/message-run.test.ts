@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { latestMessageRun, messageRunOwners, reconcileInterjection } from "./message-run.ts";
+import { latestMessageRun, messageRunOwners, reconcileInputReceipt } from "./message-run.ts";
 
 test("latest Run ownership comes from the latest explicit message.runId", () => {
   assert.deepEqual(latestMessageRun([
@@ -41,7 +41,7 @@ test("every distinct Run is owned by its final attributable message", () => {
 import { messageRunSegments } from "./message-run.ts";
 
 test("interjection receipts replace the optimistic identity before hydration", () => {
-  const messages = reconcileInterjection([
+  const messages = reconcileInputReceipt([
     { id: "start", role: "assistant", text: "Working", runId: "root", sequence: 1267 },
     { id: "local-user", role: "user", text: "Check the host" },
     { id: "empty-answer", role: "assistant", text: "" },
@@ -59,12 +59,12 @@ test("interjection receipts replace the optimistic identity before hydration", (
 });
 
 test("two live interjections keep distinct windows without refreshing the chat", () => {
-  const first = reconcileInterjection([
+  const first = reconcileInputReceipt([
     { id: "start", role: "assistant", text: "Working", runId: "root", sequence: 1267 },
     { id: "local-1", role: "user", text: "Check" },
     { id: "answer-1", role: "assistant", text: "" },
   ], "local-1", "answer-1", { runId: "root", messageId: "user-1", messageSequence: 1444 });
-  const second = reconcileInterjection([
+  const second = reconcileInputReceipt([
     ...first,
     { id: "local-2", role: "user", text: "Also check memory" },
     { id: "answer-2", role: "assistant", text: "" },
@@ -77,14 +77,14 @@ test("two live interjections keep distinct windows without refreshing the chat",
 });
 
 test("an interjection is still a reply mount when it is the first known run message", () => {
-  const messages = reconcileInterjection([
+  const messages = reconcileInputReceipt([
     { id: "local", role: "user", text: "Question" },
   ], "local", "empty", { runId: "root", messageId: "user", messageSequence: 1444 });
   assert.equal(messageRunSegments(messages)[0].interjection, true);
 });
 
 test("older receipts keep the existing identity and sequence", () => {
-  const messages = reconcileInterjection([
+  const messages = reconcileInputReceipt([
     { id: "local", role: "user", text: "Question", sequence: 12 },
   ], "local", "empty", { runId: "root" });
   assert.equal(messages[0].id, "local");
@@ -203,4 +203,18 @@ test("插话消息是挂载点，且被标成 interjection；开启 run 的那�
   // 挂载点身份没被拿掉：插话之后的活动落在它自己的窗口里
   assert.equal(byMessage.get("m-interject")?.window.start, 1691);
   assert.equal(byMessage.get("m-interject")?.window.end, null);
+});
+
+test("progress results remain visible during streaming and are not duplicated by concurrent hydration", () => {
+  const live = { id: "stream", role: "assistant" as const, text: "", runId: "root" };
+  const question = { id: "tmp", role: "user" as const, text: "Status?" };
+  const receipt = { routed: "recorded", status: "completed", runId: null, commandId: "cmd",
+    messageId: "question", messageSequence: 4, reply: "Confirmed progress", replyMessageId: "reply", replySequence: 5 };
+  const later = { id: "later", role: "user" as const, text: "Next", sequence: 7 };
+  const messages = reconcileInputReceipt([live, later, question], "tmp", "reply-placeholder", receipt);
+  assert.deepEqual(messages.map(m => m.id), ["stream", "question", "reply", "later"]);
+  assert.equal(messages[0], live);
+  assert.equal(messages[1].text, "Status?");
+  assert.deepEqual(messages[2], { id: "reply", role: "assistant", commandId: "cmd", sequence: 5, text: receipt.reply });
+  assert.deepEqual(reconcileInputReceipt([...messages, question], "tmp", "tmp-2", receipt), messages);
 });

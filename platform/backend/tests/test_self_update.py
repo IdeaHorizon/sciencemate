@@ -638,3 +638,80 @@ def test_a_private_update_source_gets_the_token_on_every_request(monkeypatch) ->
 
 def test_the_default_update_source_is_a_public_repo() -> None:
     assert su.DEFAULT_UPDATE_SOURCE == "https://github.com/IdeaHorizon/sciencemate"
+
+
+def _offline_status(root, harness):
+    def offline(_url):
+        raise OSError("offline")
+
+    return su.check_for_update(root, harness, "", offline, offline, lang="en")[0]
+
+
+@pytest.mark.parametrize("locked", ["apply_error.txt", "staged.json"])
+def test_cleanup_cannot_reverse_a_committed_switch(tmp_path, monkeypatch, locked):
+    _stage(tmp_path, "1.0.0")
+    assert su.apply_staged_at_launch(tmp_path) == "1.0.0"
+    _stage(tmp_path, "1.1.0")
+    with monkeypatch.context() as probe:
+        probe.setattr(su, "why_the_payload_cannot_start", lambda path: "exit=1")
+        assert su.apply_staged_at_launch(tmp_path) is None
+    path = su.apply_error_path(tmp_path)
+    assert "exit=1" in path.read_text(encoding="utf-8")
+    current = su.active_payload_dir(tmp_path) / "harness"
+    assert "cannot start" in _offline_status(tmp_path, current).apply_error
+
+    unlink = Path.unlink
+
+    def in_use(file, *args, **kwargs):
+        if file.name == locked:
+            raise PermissionError("file in use")
+        return unlink(file, *args, **kwargs)
+
+    with monkeypatch.context() as cleanup:
+        cleanup.setattr(Path, "unlink", in_use)
+        assert su.apply_staged_at_launch(tmp_path) == "1.1.0"
+        harness = su.active_payload_dir(tmp_path) / "harness"
+        status = _offline_status(tmp_path, harness)
+        assert status.just_updated["to"] == "1.1.0"
+        assert status.apply_error is None
+    assert su.apply_staged_at_launch(tmp_path) is None
+    su.reconcile_apply_error(tmp_path, harness)
+    assert not path.exists() and not su.staged_pointer_path(tmp_path).exists()
+    assert su.read_pointer(tmp_path).previous == "1.0.0"
+
+
+def test_only_the_active_payload_retires_a_legacy_failure(tmp_path, monkeypatch):
+    _stage(tmp_path, "1.0.0")
+    assert su.apply_staged_at_launch(tmp_path) == "1.0.0"
+    active = su.active_payload_dir(tmp_path)
+    error = su.apply_error_path(tmp_path)
+    error.write_text(json.dumps({"zh": "旧记录", "en": "old failure", "evidence": "exit=1"}))
+    bundled = _bundled(tmp_path, "1.0.0")
+    su.reconcile_apply_error(tmp_path, bundled)
+    assert error.exists()
+    app = active / "extras" / "app"
+    app.mkdir(parents=True)
+    (app / "launcher.py").touch()
+    su.reconcile_apply_error(tmp_path, active / "harness")
+    assert error.exists(), "launcher has not handed over to the payload backend"
+    monkeypatch.setattr(su, "__file__", str(app / "services" / "self_update.py"))
+    marker = active / "harness" / su.VERSION_MARKER
+    marker.write_text("1.0.1")
+    su.reconcile_apply_error(tmp_path, active / "harness")
+    assert error.exists() and su.active_payload_dir(tmp_path) is None
+    marker.write_text("1.0.0")
+    assert _offline_status(tmp_path, active / "harness").apply_error is None
+    su.reconcile_apply_error(tmp_path, active / "harness")
+    assert not error.exists()
+
+
+def test_rollback_cancels_the_failed_retry(tmp_path, monkeypatch):
+    for version in ("1.0.0", "1.1.0"):
+        _stage(tmp_path, version)
+        assert su.apply_staged_at_launch(tmp_path) == version
+    _stage(tmp_path, "1.2.0")
+    monkeypatch.setattr(su, "why_the_payload_cannot_start", lambda path: "exit=1")
+    assert su.apply_staged_at_launch(tmp_path) is None
+    assert su.rollback(tmp_path) == "1.0.0"
+    assert su.apply_staged_at_launch(tmp_path) is None
+    assert su.staged_version(tmp_path) is None and not su.apply_error_path(tmp_path).exists()

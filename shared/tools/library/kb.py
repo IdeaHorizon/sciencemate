@@ -941,9 +941,15 @@ async def _search_kb(
     projection: str = "summary",
     conditions: dict | None = None,
     alternate_queries: list[str] | None = None,
-    **_: Any,
+    **unknown: Any,
 ) -> dict:
-    from core.knowledge_retrieval import read_scope
+    from core.knowledge_retrieval import candidates, id_entity, read_scope, retrieve
+
+    if unknown:
+        return {"status": "error", "error": "Unknown search_kb parameter(s): "
+                + ", ".join(sorted(unknown)) + ". Use entity_type and status_filter."}
+    if entity_type and entity_type not in ENTITIES:
+        return {"status": "error", "error": "Expected entity_type in " + ", ".join(ENTITIES)}
     state = read_scope(state)
     if alternate_queries is not None:
         if (not isinstance(alternate_queries, list) or len(alternate_queries) > 3
@@ -955,17 +961,21 @@ async def _search_kb(
             return {"status": "error", "error": "Counterevidence applies to claims only"}
         entity_type = "claims"
     include_invalid = include_invalid or purpose in {"history", "counterevidence"}
-    # entity_type 不传 = 全景仪表盘（原 kb_overview）。「看大势」和「按条件找」
-    # 是同一个动作的两档，不是两个工具 —— 后者只是前者加了 where 子句。
-    if not (entity_type or "").strip():
-        return frame_payload(await _kb_overview(state, recent_n=recent_n), via="kb")
-    # entity_type / projection 的枚举由 parameters_schema 声明，派发口核一次。
-    records = state.views(entity_type, scope)
-    # A request for the review queue is an explicit historical/governance read,
-    # not an invitation to put these claims back into normal task context.
-    review_queue = status_filter == "needs_review"
-    out: list[dict] = []
-    for r in records:
+    claims_only = bool(claim_type or source_contains or confidence_min is not None or confidence_max is not None)
+    if claims_only and concept_type or (entity_type and (
+            (claims_only and entity_type != "claims") or (concept_type and entity_type != "concepts"))):
+        return {"status": "error", "error": "Filters refer to incompatible KB entity types."}
+    if not entity_type:
+        if claims_only:
+            entity_type = "claims"
+        elif concept_type:
+            entity_type = "concepts"
+        elif not (query.strip() or scope or concept_ids or status_filter or conditions or include_invalid):
+            return frame_payload(await _kb_overview(state, recent_n=recent_n), via="kb")
+        else:
+            entity_type = id_entity(query) or ""
+
+    def matches(entity_type, r):
         if purpose == "counterevidence":
             # Withdrawn and unverified are not equivalent to a negative finding.
             verdict = (r.get("research_judgment") or {}).get("status")
@@ -974,49 +984,55 @@ async def _search_kb(
                 isinstance(o, dict) and o.get("relation") == "challenges" for o in observations
             )
             if (verdict or r.get("status")) != "refuted" and not disputed:
-                continue
-        # Let retrieve separate corrections from effective results *after*
-        # filters. Dropping them here loses evidence of a withdrawn premise.
-        # type filter
+                return False
         if entity_type == "concepts" and concept_type:
             if r.get("concept_type") != concept_type:
-                continue
+                return False
         if entity_type == "claims" and claim_type:
             if r.get("claim_type") != claim_type:
-                continue
+                return False
 
         # status filter
         if status_filter:
             if r.get("status") != status_filter:
-                continue
+                return False
 
         # confidence range（only for claims）
         if entity_type == "claims":
             conf = r.get("confidence", 0.5)
             if confidence_min is not None and conf < confidence_min:
-                continue
+                return False
             if confidence_max is not None and conf > confidence_max:
-                continue
+                return False
 
         # concept_ids overlap（claims / experiments）
         if concept_ids:
             r_concepts = set(r.get("concept_ids") or []) | set(r.get("about_concept_ids") or [])
             if not r_concepts & set(concept_ids):
-                continue
+                return False
 
         # source_contains（claims）
         if source_contains and entity_type == "claims":
             srcs = r.get("sources") or []
             if not any(source_contains in str(s) for s in srcs):
-                continue
+                return False
 
-        out.append(r)
+        return True
 
-    from core.knowledge_retrieval import retrieve
-    found = retrieve(state, entity_type, query, records=out, limit=limit,
-                     scope=scope, include_invalid=include_invalid or review_queue, conditions=conditions, current_view=True)
-    out = found["records"]
-
+    # Filter once per type. Keep one result budget for the entire search and
+    # frame once, so cross-type searches preserve the original witness per row.
+    by_type = {}
+    for kind in ([entity_type] if entity_type else ENTITIES):
+        rows = [r for r in candidates(state, kind, query, scope) if matches(kind, r)]
+        by_type[kind] = retrieve(
+            state, kind, query, records=rows, limit=limit, scope=scope, conditions=conditions,
+            include_invalid=include_invalid or status_filter == "needs_review", current_view=True, rebuild=False,
+        )
+    total = sum(v["total_matched"] for v in by_type.values())
+    health = by_type[entity_type]["health"] if entity_type else {
+        "mode": "all", "entities": {k: v["health"] for k, v in by_type.items()}
+    }
+    corrections = by_type.get("claims", {}).get("corrections", [])
     # 有界投影 + token 预算：保证单次结果与 KB 总量无关（根因修复 2026-07 —— curator
     # dreaming 一次 limit=200 拉回 159 条全量 claim = 83k tokens 顶爆 context）。
     # summary（默认）只返回摘要行；full 超预算自动降级。想看全文用 get_kb_record。
@@ -1033,18 +1049,33 @@ async def _search_kb(
     notices, _ = budget_rows([
         {"id": r["id"], "judgment": judgment_label(r),
          **({WITNESS_FIELD: r[WITNESS_FIELD]} if WITNESS_FIELD in r else {})}
-        for r in found["corrections"]
+        for r in corrections
     ], max_tokens=DEFAULT_RESULT_TOKEN_BUDGET // 3)
     cost = len(json.dumps(notices, ensure_ascii=False).encode()) if notices else 0
     remaining = DEFAULT_RESULT_TOKEN_BUDGET - cost
-    result = budget_kb_search(out, entity_type, projection=projection, max_tokens=remaining)
+    if entity_type:
+        result = budget_kb_search(by_type[entity_type]["records"], entity_type,
+                                  projection=projection, max_tokens=remaining, query=query)
+    else:
+        # Entity-level BM25 scores have different corpus statistics. Interleave
+        # ranks within the same condition match instead of comparing raw scores.
+        ranked = []
+        for kind, group in by_type.items():
+            for rank, row in enumerate(group["records"]):
+                hit = row["retrieval"]
+                condition = hit["condition_match"]["status"]
+                priority = {"exact": 0, "not_requested": 0, "unknown": 1, "conflict": 2}
+                ranked.append(((priority[condition], rank, -hit["lexical_score"]), kind, row))
+        ranked.sort(key=lambda item: item[0])
+        mixed = [dict(row, entity_type=kind) for _, kind, row in ranked[:limit]]
+        result = budget_kb_search(mixed, "all", projection=projection, max_tokens=remaining, query=query)
     if notices:
         result["corrections_only"] = notices
-    result["total_matched"] = found["total_matched"]
-    result["retrieval_health"] = found["health"]
+    result["total_matched"] = total
+    result["retrieval_health"] = health
     if purpose == "counterevidence":
         result["use"] = "仅用于核对反驳及其适用条件，不能作为正向依据。"
-    result["truncated"] = result["truncated"] or found["total_matched"] > len(out)
+    result["truncated"] = result["truncated"] or total > result["returned"]
     # 兼容旧 caller：保留 count 字段（= returned）。
     result["count"] = result["returned"]
     # KB 里存的是外部来源与历史记录（#730）：读进对话只许走数据框，入库见证一并呈现。
@@ -1075,6 +1106,8 @@ register_tool(
             "  - status_filter：'open'/'provisional'/'validated' 等\n"
             "  - include_invalid：默认 False（隐藏 refuted/superseded/needs_review 与未采纳提案）；"
             "显式 status_filter='needs_review' 可读取复审队列，不会将它们恢复为正常知识\n"
+            "  - 命中材料正文时 summary 返回原文片段、行号与可识别的表头上下文。"
+            "用 get_kb_record(**read_ref) 续读。表首行和单位须核原件，截断行不可直接当数据。\n"
             "  - **projection**：'summary'（默认，每条只回 id + 一行摘要 + 关键字段）"
             "/ 'full'（回全量 record）。**先 summary 扫，再对想深读的具体 id 用 "
             "`get_kb_record` 拿全文**——像用搜索引擎先看标题摘要再点开。full 模式"
@@ -1088,8 +1121,7 @@ register_tool(
             "properties": {
                 "entity_type": {"type": "string",
                     "enum": ["concepts", "claims", "experiments", "chunks"],
-                    "description": "不传 = 返回 KB 全景（各 entity 总数 + claim "
-                                   "按 type/status 分布 + 各 entity 最近 N 条）"},
+                    "description": "省略时有 query 则跨类型搜索。无查询、无过滤条件时返回全景。"},
                 "recent_n": {"type": "integer", "default": 5, "minimum": 1,
                     "maximum": 50,
                     "description": "全景档：每个 entity 列几条最近记录"},
@@ -1123,8 +1155,7 @@ register_tool(
                 "include_invalid": {"type": "boolean", "default": False,
                     "description": "包括 refuted/superseded/deprecated"},
             },
-            # entity_type 不再必填：不传 = 全景仪表盘（原 kb_overview）。
-            # 「看大势」和「按条件找」是同一个动作的两档，不是两个工具。
+            "additionalProperties": False,
         },
         risk_level="low",
     ),
@@ -1446,26 +1477,45 @@ async def _get_kb_record(
     revision: int | None = None,
     offset: int = 0,
     limit: int = 12000,
+    text_offset: int | None = None,
+    text_sha256: str | None = None,
     conditions: dict | None = None,
     **_: Any,
 ) -> dict:
     # entity 枚举由 parameters_schema 声明（enum=ENTITIES），派发口核一次。
     if offset and revision is None:
         return {"status": "error", "error": "分页续读必须带上一页返回的 revision，避免拼接不同修订"}
-    rec = state.get_kb_record(entity, kb_id, revision=revision)
+    window = text_offset is not None or text_sha256 is not None
+    if window and (entity != "chunks" or offset or revision is None or not text_sha256
+                   or type(text_offset) is not int):
+        return {"status": "error", "error": "Use a complete chunk read_ref without JSON offset."}
+    rec = state.get_kb_record(entity, kb_id, revision=None if window else revision)
     if rec is None:
         return {"status": "error",
                 "error": f"找不到 {entity}/{kb_id}（已被 supersede 或不存在）"}
     # Keep the requested historical bytes intact for pagination, but make
     # today's reading restrictions visible on every page.
     from core.knowledge_retrieval import effective_views, is_current, judgment_label
-    current = state.get_kb_record(entity, kb_id) if revision is not None else rec
+    current = state.get_kb_record(entity, kb_id) if revision is not None and not window else rec
     view_now = effective_views(state, entity, [current])[0] if current else {}
     current_use = {"revision": view_now.get("revision"), "status": view_now.get("status"),
                    "allowed": bool(current and is_current(view_now) and
                                    rec.get("revision") == view_now.get("revision")),
                    "judgment": judgment_label(view_now),
                    "restriction": view_now.get("restriction")}
+    if window:
+        from core.knowledge_passage import read_window
+        from shared.lib.external_content import WITNESS_FIELD
+
+        if not current_use["allowed"] or (rec.get("revision") or 0) != revision:
+            return {"status": "error", "error": "Source or revision unavailable. Repeat search_kb."}
+        try:
+            page = read_window(rec, text_sha256, text_offset, max(256, min(int(limit), 16000)))
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        return frame_payload({"status": "success", "entity": entity, "kb_id": kb_id,
+                              "revision": revision, "current_use": current_use, **page},
+                             via="kb", witness=rec.get(WITNESS_FIELD))
     evidence_status = None
     if entity == "claims":
         from core.knowledge_retrieval import evidence_view
@@ -1529,6 +1579,8 @@ register_tool(
                 "revision": {"type": "integer", "minimum": 0, "description": "历史修订；省略读取当前版本"},
                 "conditions": {"type": "object", "description": "当前任务的完整适用条件。省略时只供审阅。"},
                 "offset": {"type": "integer", "minimum": 0, "description": "大型记录分页的 next_offset"},
+                "text_offset": {"type": "integer", "minimum": 0, "description": "仅材料 read_ref，正文 UTF-8 字节位置"},
+                "text_sha256": {"type": "string", "description": "与 text_offset 和 revision 配套的正文摘要"},
                 "limit": {"type": "integer", "minimum": 256, "maximum": 16000},
             },
             "required": ["entity", "kb_id"],
@@ -2670,6 +2722,13 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
     返回每条问题的处置（也写进 transcript 事件 `kb_claim_projected`），让
     "投影了没有、落成了什么"是可查的事实而不是日志里的一句话。
     """
+    from core.learning_review import prepare_question, record_projection
+    from core.side_effect_contract import promised_read_only
+
+    if promised_read_only(state) is not None:
+        state.append_transcript("kb_claim_projection_skipped", reason="read_only")
+        return []
+
     from core.prereg_commitments import parse_questions
     from core.study_history import pinned_protocol
 
@@ -2771,6 +2830,7 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
             state.patch_derived("claims", claim_id, {"adoption": "adopted"})
             outcome["adoption"] = "adopted"
 
+        prepare_question(state, meta, claim_id, judgment)
         target = _VERDICT_TO_CLAIM_STATUS[verdict]
         current = (state.get_kb_record("claims", claim_id) or {}).get("status")
         if verdict == "inconclusive" and current in {"validated", "provisional", "needs_review"}:
@@ -2810,4 +2870,5 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
     from core.daily_learning import capture_projection
 
     capture_projection(state, outcomes)
+    record_projection(state, meta, outcomes)
     return outcomes

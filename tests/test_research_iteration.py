@@ -23,6 +23,7 @@ project = followup.project
 
 def show(state, messages, *, first=True):
     iteration.present(state, messages, turn=1, first=first)
+    iteration.acknowledge(state, messages, turn=1)
     items = [m for m in messages if m.context_slot == iteration.SLOT]
     assert len(items) <= 1
     if items:
@@ -297,3 +298,178 @@ def test_branch_hints_and_measurements_do_not_merge_similar_question_names(owner
     assert "独立复现" in show(owner, [])
     rows.append(dict(rows[0], dispatch_id="test3"))
     assert "可选思路" not in show(owner, [])
+
+
+def test_recent_comparison_surfaces_without_hypotheses_and_respects_scope(owner):
+    from tests.test_result_review import measured
+
+    owner.hook_state.update(autonomy_mode=research.MODE, continuous_loop=True)
+    measured(owner, dispatch="result-without-hypotheses")
+    notice = show(owner, [])
+    assert "检验已返回待裁决" in notice and "result-without-hypotheses" in notice
+    assert followup.QUESTION in notice
+    assert "事前判据" not in notice  # This diagnostic was inferred only after return.
+    record_human_input(owner, "进展如何？")
+    notice = show(owner, [])
+    assert followup.QUESTION in notice and "进展如何" not in notice
+    record_human_input(owner, "Choose a different research goal.")
+    assert not show(owner, [])
+
+
+@pytest.mark.asyncio
+async def test_long_history_prioritizes_original_goal_main_gap_and_real_intervention(
+    owner, monkeypatch
+):
+    from core.llm import framework_notice_body
+
+    analyst = await setup(owner, extend=False)
+    issues = [
+        dict(
+            id=f"G{i}",
+            role="critical",
+            claim="Unresolved. " * 40,
+            question="Uncertain preliminary result. " * 20,
+        )
+        for i in range(9)
+    ]
+    issues[-1].update(question="What matched control could rule out reweighting?")
+    result = await _update_research_state(
+        analyst,
+        verdict="continue",
+        issue_updates=issues,
+        direction_updates=[
+            dict(id=f"D{i}", question="Unrelated historical idea. " * 20, reason="Reason." * 50)
+            for i in range(4)
+        ],
+    )
+    assert result["status"] == "success"
+    await followup.review(owner, monkeypatch)
+    # Only the rendered view is mocked. The study return above is a real unbound dispatch.
+    target = dict(required_all=["Q4"], required_issues=["G8"])
+    monkeypatch.setattr(iteration.research_target, "current", lambda _: target)
+    monkeypatch.setattr(iteration.research_target, "brief", lambda _: "Bound claim: Q4 with G8")
+
+    msgs = []
+    body = show(owner, msgs)
+    assert followup.QUESTION in body and "Bound claim: Q4" in body
+    assert "matched control" in body and body.index("G8") < body.index("G0")
+    assert "Q4" in body and "refuted" in body and "仅列部分" in body
+    assert followup.LEAD["alternative"] in body and followup.LEAD["distinguishing_evidence"] in body
+    assert len(framework_notice_body(msgs[0])) <= 3200
+
+
+def test_parallel_pending_prioritizes_primary_return_time_and_excludes_other_goals(
+    owner, monkeypatch
+):
+    owner.hook_state.update(autonomy_mode=research.MODE, continuous_loop=True)
+    current = dict(
+        goal_digest=available_goal_digest(owner),
+        child_status="completed",
+        sources_current=True,
+        owed_by="analysis",
+    )
+    rows = [
+        dict(current, returned_at="b", dispatch_id="main-new", question_ids=["Q4"]),
+        dict(current, returned_at="a", dispatch_id="main-old", question_ids=["Q4"]),
+        dict(current, returned_at="c", dispatch_id="recent-side", question_ids=["Q1"]),
+        dict(
+            current,
+            returned_at="d",
+            dispatch_id="unrelated",
+            question_ids=["Q4"],
+            goal_digest="other",
+        ),
+    ]
+    monkeypatch.setattr(iteration, "study_status", lambda _: rows)
+    monkeypatch.setattr(iteration.research_target, "current", lambda _: {"required_all": ["Q4"]})
+    notice = show(owner, [])
+    assert '"检验已返回待裁决": "main-new"' in notice
+    assert '"共待裁决": "3"' in notice and "unrelated" not in notice
+    rows[0].update(owed_by=None, action="revise", assessment=dict(artifact_id="Main", version=2))
+    assert '"关联意见": "Main"' in show(owner, [])
+    rows[0]["sources_current"] = False
+    assert '"关联意见": "Main"' not in show(owner, [])
+
+
+def test_only_acknowledge_visible_cue_never_cycle_or_consume_on_eviction(owner, monkeypatch):
+    from core.research_insight import Lead
+
+    owner.hook_state.update(autonomy_mode=research.MODE, continuous_loop=True)
+    leads = dict(change=Lead("first", "First cue"), line=Lead("second", "Second cue"))
+    monkeypatch.setattr(iteration, "snapshot", lambda *_: (["Evidence"], leads))
+    msgs = []
+    iteration.present(owner, msgs, turn=1, first=True)
+    assert "First cue" in msgs[0].content
+    iteration.acknowledge(owner, [], turn=1)  # The request projection evicted this notice.
+    assert "_research_insights" not in owner.hook_state
+    assert "First cue" in show(owner, [], first=False)
+    assert owner.hook_state["_research_insights"]["seen"] == ["first"]
+    assert "可选思路" not in show(owner, [])
+    leads.pop("change")
+    assert "Second cue" in show(owner, [])
+    assert owner.hook_state["_research_insights"]["seen"] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_void_turn_replays_cue_then_acknowledges_success_once(owner, monkeypatch):
+    from core import agent_loop
+    from core.llm import LLMResponse
+
+    await setup(owner, extend=False)
+    monkeypatch.setattr(agent_loop, "_VOID_RETRY_DELAYS", (0,))
+    notices = []
+
+    class Retry:
+        async def chat(self, messages, **kwargs):
+            (notice,) = [m.content for m in messages if m.context_slot == iteration.SLOT]
+            notices.append(notice)
+            assert "_research_insights" not in owner.hook_state
+            if len(notices) == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[],
+                    usage={"completion_tokens": 1},
+                    finish_reason="stop",
+                    protocol_leak=True,
+                    leak_kind="empty",
+                )
+            return response(text="The control is informative.")
+
+    await run_loop(
+        load_harness("_orchestrator"),
+        owner,
+        [LLMMessage(role="user", content=followup.QUESTION)],
+        Retry(),
+    )
+    assert len(notices) == 2 and notices[0] == notices[1] and "可选思路" in notices[0]
+    assert len(owner.hook_state["_research_insights"]["seen"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_only_change_clears_slot_even_with_same_revision(owner):
+    from core.side_effect_contract import declare_read_only
+
+    await setup(owner, extend=False)
+    msgs = []
+    assert "Q4" in show(owner, msgs)
+    declare_read_only(owner, "Review only.")
+    assert not show(owner, msgs, first=False)
+    assert not msgs
+
+
+@pytest.mark.asyncio
+async def test_later_host_hold_suppresses_stale_recommendation(owner, monkeypatch):
+    from tests.test_continuous_question_case import CASE, review
+
+    await setup(owner, extend=True)
+    report, _ = await review(owner, monkeypatch, CASE, "offset.txt")
+    assert report["direction_choice"]["action"] == "continue"
+    iteration.note_delivery(
+        owner,
+        dict(
+            child_status="completed", returned_assessment=dict(report, article_hold="Missing Q2.")
+        ),
+        available_goal_digest(owner),
+    )
+    notice = show(owner, [])
+    assert "Missing Q2." in notice and '"取舍": "continue"' not in notice

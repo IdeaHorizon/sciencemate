@@ -93,9 +93,10 @@ def _restore_original_metadata(paper: dict[str, Any]) -> bool:
     # Missing/broken indexes must not prevent recovery from valid JSON caches.
     try:
         if Path(INDEX_DB).is_file():
-            candidate = LocalPaperIndex(str(INDEX_DB)).get_papers_by_identity(
-                [Paper(title=str(paper.get("title") or ""), doi=doi)]
-            ).get(doi)
+            requested = Paper(title=str(paper.get("title") or ""), doi=str(paper.get("doi") or ""),
+                              arxiv_id=arxiv_reference(paper).identifier)
+            index = LocalPaperIndex(str(INDEX_DB))
+            candidate = index.get_papers_by_identity([requested]).get(original)
             if candidate is not None and accept(candidate):
                 return True
     except Exception as exc:
@@ -168,9 +169,28 @@ def _article_dir_name(paper: dict[str, Any]) -> str:
     return f"no-doi-{digest}"
 
 
+def _article_directory(root: str | Path, paper: dict[str, Any]) -> Path:
+    """Leave preprints archived under older title or journal keys in place."""
+    article = Path(root) / _article_dir_name(paper)
+    if arxiv_reference(paper).number:
+        return article
+    separate = article.with_name("publication-" + article.name)
+    if separate.is_dir():
+        return separate
+    index = article / "index" / "index.json"
+    if index.is_file():
+        try:
+            saved = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return article
+        if isinstance(saved, dict) and arxiv_reference(saved).number:
+            return separate
+    return article
+
+
 def _article_layout(root: str, paper: dict[str, Any]) -> dict[str, Path]:
     """Create the shared cross-run layout for one paper."""
-    article = Path(root) / _article_dir_name(paper)
+    article = _article_directory(root, paper)
     layout = {"article": article, "index": article / "index",
               "paper": article / "paper", "figure": article / "figure"}
     for path in layout.values():
@@ -186,7 +206,7 @@ def _write_article_index(record: dict[str, Any], index_dir: Path) -> str:
     figure_status = str(record.get("figure_status") or image.get("status") or "not_requested")
     manifest = {
         "schema_version": 1,
-        "paper_id": _article_dir_name(record),
+        "paper_id": index_dir.parent.name,
         "components": {
             "index": {
                 "status": str(record.get("index_status") or "acquired"),
@@ -334,7 +354,8 @@ def _archive_one(
         saved = json.loads((index_dir / "index.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         saved = {}
-    if isinstance(saved, dict) and _has_figure(saved) and _article_dir_name(saved) == article_dir.name:
+    if (isinstance(saved, dict) and _has_figure(saved)
+            and _article_directory(output_dir, saved) == article_dir):
         _retain_archived_figure(record, saved)
     if deadline is not None and time.monotonic() >= deadline:
         record["fulltext_status"] = "deferred"
@@ -628,7 +649,7 @@ def archive_indexes_only(
         )
         manifest = {
             "schema_version": 1,
-            "paper_id": _article_dir_name(record),
+            "paper_id": article_dir.name,
             "components": {
                 "index": {
                     "status": record["index_status"],
@@ -839,7 +860,7 @@ async def _archive_papers(
             return
         # Only revisit this batch and its canonical archive, never write
         # through a legacy location or a caller-supplied directory.
-        article = Path(output_dir).resolve() / _article_dir_name(row)
+        article = _article_directory(Path(output_dir).resolve(), row)
         if Path(row["index_dir"]) == article / "index" and Path(row["article_dir"]) == article:
             figures[article] = row
 

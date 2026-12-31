@@ -127,15 +127,22 @@ def _fire(st, node_type="experiment", turn=1):
         HookContext(state=st, harness=h, turn=turn, messages=[]))
 
 
-@pytest.mark.parametrize("inputs", [{}, {"kb_query": "unrelated"}, {"research_question": "unrelated"}])
-def test_onboarding_is_independent_of_query(tmp_path, mem_worktree, inputs):
-    """裸调度（node_inputs 空、kb_query 空）也必须送达 —— 这是重建的全部意义。"""
+@pytest.mark.parametrize("inputs,expected", [
+    ({}, True),
+    ({"kb_query": "unrelated"}, True),
+    ({"research_question": "unrelated"}, False),
+    ({"research_question": "QC"}, True),
+])
+def test_onboarding_considers_task_but_does_not_require_kb_query(tmp_path, mem_worktree, inputs, expected):
+    """无任务时按适用面给开工提示。明确任务有匹配才注入，不拿 KB 查询替代当前任务。"""
     bootstrap()
     st = _mem_state(tmp_path, mem_worktree)
     st.hook_state["node_inputs"] = inputs
     out = _fire(st)
-    assert out is not None
-    assert "CANARY" in (out[0].content or "")
+    if expected:
+        assert out and "CANARY" in (out[0].content or "")
+    else:
+        assert not out
 
 
 def test_onboarding_only_fires_on_turn_1(tmp_path, mem_worktree):

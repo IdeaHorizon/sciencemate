@@ -124,6 +124,19 @@ def _needs_model_sync(method: str, path: str) -> bool:
     return False
 
 
+async def project_endpoint(server_id: str) -> tuple[str, str]:
+    """Resolve HTTP requests and event subscriptions against the same saved connection."""
+    record = remote_servers.get(server_id)
+    if record is None:
+        raise ThereIsNoSuchHomeError(
+            "项目所在的服务器连接已丢失，请恢复连接。",
+            en="The project's server connection is missing. Restore it to continue.",
+            status=409,
+        )
+    base = await tunnels.endpoint(record)
+    return base, remote_servers.credentials_for(record["id"])["api_token"]
+
+
 class PersonalProjectsRelay:
     def __init__(self, app):
         self.app = app
@@ -136,20 +149,12 @@ class PersonalProjectsRelay:
 
         started = False
         try:
-            record = remote_servers.get(server_id)
-            if record is None:
-                raise ThereIsNoSuchHomeError(
-                    "项目所在的服务器连接已丢失，请恢复连接。",
-                    en="The project's server connection is missing. Restore it to continue.",
-                    status=409,
-                )
-            base = await tunnels.endpoint(record)
+            base, token = await project_endpoint(server_id)
             sync_status: str | None = None
             if _needs_model_sync(scope["method"], scope["path"]):
                 from app.services.remote_models import ensure_desktop_defaults
 
                 sync_status = await ensure_desktop_defaults(server_id)
-            token = remote_servers.credentials_for(server_id)["api_token"]
             body = bytearray()
             while True:
                 message = await receive()

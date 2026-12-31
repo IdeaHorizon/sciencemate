@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
 from app.config import settings
+from app.database import is_sqlite_busy
 from app.models.execution import ASSERTS_ACTIVE_WORK, Command, Run, RunStatus
 from app.services.run_liveness import ACTIVITY_LEASE_SECONDS
 
 logger = logging.getLogger(__name__)
 MAX_RESUMES_PER_PASS = 5
+SQLITE_ADMISSION_BACKOFF = (0.1, 0.3, 0.9)
 MAX_RECOVERY_ATTEMPTS = 3
 RESEARCH_RETRY_INTERVAL = timedelta(minutes=15)
 _resuming: set[str] = set()
@@ -45,26 +49,54 @@ def worker_presence(project_id: str, session_id: str) -> str:
     path = _session_lock_path(project_id, session_id)
     if path is None:
         return "unknown"
+    # The worker first takes the OS lock, then publishes its identity. A
+    # partial registry (or the previous generation's PID) cannot grant a turn.
+    held = _session_lock_held(path)
+    if held is True:
+        return "live"
     pid = registry_row(path).get("pid")
     if not isinstance(pid, int) or pid <= 1:
         return "unknown"
-    if not harness_module("shared.lib.process_control").alive(pid):
+    if held is False:
         return "dead"
     # A failed probe or unreachable control socket cannot authorize a second writer.
-    return "dead" if _session_lock_held(path) is False else "live"
+    return "live" if harness_module("shared.lib.process_control").alive(pid) else "dead"
+
+
+def _recovery_worker(project_id: str, session_id: str) -> str:
+    """Only a worker we control and can confirm idle may accept a continuation."""
+    from app.services.harness_sessions import harness_session_manager, read_worker_activity
+
+    key = project_id, session_id
+    if not harness_session_manager.has_live_runtime(*key):
+        return worker_presence(*key)
+    activity = read_worker_activity(*key)
+    if (activity is not None and activity.declared == "idle"
+            and not harness_session_manager.is_occupied(*key)
+            and harness_session_manager.paused_binding(*key) is None):
+        return "idle"
+    return "live"
+
+
+def _ordered_roots():
+    return (
+        select(Run)
+        .where(Run.tenant_id == settings.runtime_tenant_id, Run.parent_run_id.is_(None))
+        .order_by(Run.created_at.desc(), Run.id.desc())
+    )
+
+
+async def _latest_root(db, project_id: str, session_id: str) -> Run | None:
+    return await db.scalar(
+        _ordered_roots()
+        .where(Run.project_id == project_id, Run.session_id == session_id)
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
 
 
 async def _latest_runs(db) -> list[Run]:
-    rows = (
-        await db.scalars(
-            select(Run)
-            .where(
-                Run.tenant_id == settings.runtime_tenant_id,
-                Run.parent_run_id.is_(None),
-            )
-            .order_by(Run.created_at.desc(), Run.id.desc())
-        )
-    ).all()
+    rows = await db.scalars(_ordered_roots())
     latest = {}
     for run in rows:
         latest.setdefault((run.project_id, run.session_id), run)
@@ -107,14 +139,13 @@ async def find_resumable_continuous_runs(
     db,
     *,
     now: datetime | None = None,
-    own_reservation: str | None = None,
 ) -> list[ResumeTarget]:
     targets = []
     # Select the latest root across all statuses before trying any recovery.
     # A later user action supersedes the entire older command lineage.
     for run in await _latest_runs(db):
         try:
-            target = await _resumable(db, run, now or datetime.now(UTC), own_reservation)
+            target = await _resumable(db, run, now or datetime.now(UTC), None)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
             # One corrupt command or inaccessible worker directory cannot
             # authorize this run or prevent every other session from resuming.
@@ -129,7 +160,6 @@ async def _resumable(db, run: Run, at: datetime, own_reservation: str | None):
     from app.models.execution import RunAttempt, SessionProjection
     from app.models.project import OperationMode, Project, ProjectStatus
     from app.services import run_liveness
-    from app.services.harness_sessions import harness_session_manager
     from app.services.local_execution import project_autonomy_policy
 
     active = {s.value for s in ASSERTS_ACTIVE_WORK}
@@ -163,22 +193,8 @@ async def _resumable(db, run: Run, at: datetime, own_reservation: str | None):
     ongoing = policy.mode == OperationMode.CONTINUOUS_RESEARCH
     if not policy.resume_after_restart or ((unsent or disconnected) and not ongoing):
         return None
-    live = harness_session_manager.has_live_runtime(run.project_id, run.session_id)
-    idle = False
-    if live and (can_reuse_idle or ongoing):
-        from app.services.harness_sessions import read_worker_activity
-
-        activity = read_worker_activity(run.project_id, run.session_id)
-        idle = bool(
-            activity is not None
-            and activity.declared == "idle"
-            and not harness_session_manager.is_occupied(run.project_id, run.session_id)
-            and harness_session_manager.paused_binding(run.project_id, run.session_id) is None
-        )
-    if live and not idle:
-        return None
-    presence = worker_presence(run.project_id, run.session_id)
-    if presence == "live" and not idle:
+    presence = _recovery_worker(run.project_id, run.session_id)
+    if presence == "live":
         return None
     attempt = await db.scalar(
         select(RunAttempt)
@@ -221,7 +237,7 @@ async def _resumable(db, run: Run, at: datetime, own_reservation: str | None):
         return None
     reserved_only = (pending and command.kind == "run.continue"
                      and (attempt is None or not attempt.sandbox_manifest))
-    if idle and not (can_reuse_idle or reserved_only):
+    if presence == "idle" and not (can_reuse_idle or (ongoing and reserved_only)):
         # A live worker may be handing its terminal to the original observer.
         # Only the unstarted reservation (no frozen execution) is reclaimable.
         return None
@@ -270,7 +286,6 @@ async def _claim_open_command(db, command, *, now: datetime) -> bool:
         )
         .values(updated_at=now)
     )
-    await db.commit()
     return claimed.rowcount == 1
 
 
@@ -303,6 +318,10 @@ async def _claim_continuation(db, target, session, user):
     # A manual Continue and an unattended retry must not both claim a turn,
     # including the interval between recording intent and creating the Run.
     await lock_inputs(db, session)
+    # Inspecting an old journal or waiting for a writer can outlast worker
+    # startup. Never reserve a successor over a newly registered owner.
+    if _recovery_worker(target.project_id, target.session_id) == "live":
+        return None
     predecessor = await db.get(Run, target.run_id, populate_existing=True)
     if (predecessor is None or predecessor.session_id != target.session_id
             or predecessor.project_id != target.project_id
@@ -324,11 +343,7 @@ async def _claim_continuation(db, target, session, user):
     now = datetime.now(UTC)
     # Recheck the latest decision under the input lock, including reclaims
     # of an old command. A later user stop must win the admission race.
-    latest = await db.scalar(select(Run).where(
-        Run.session_id == target.session_id, Run.project_id == target.project_id,
-        Run.parent_run_id.is_(None), Run.tenant_id == session.tenant_id,
-    ).order_by(Run.created_at.desc(), Run.id.desc()).limit(1)
-        .execution_options(populate_existing=True))
+    latest = await _latest_root(db, target.project_id, target.session_id)
     if latest is None:
         return None
     if latest.id != target.run_id and (
@@ -367,7 +382,6 @@ async def _claim_continuation(db, target, session, user):
             payload={"reason": "recovery_attempt_budget", "attempts": depth},
             dedupe_key=f"recovery-budget:{target.run_id}",
         )
-        await db.commit()
         return None
     deadline = (predecessor.summary or {}).get("researchDeadline")
     source = await db.scalar(select(Command).where(
@@ -394,14 +408,66 @@ async def _claim_continuation(db, target, session, user):
         updated_at=now,
     )
     db.add(command)
-    await db.commit()  # unique command key arbitrates two first-time consumers
+    await db.flush()  # unique command key arbitrates two first-time consumers
     return command
 
 
-async def _resume_one(factory, target: ResumeTarget) -> None:
+async def _prepare_resume(db, target: ResumeTarget) -> dict | None:
+    """Claim one command and persist its context in the same short transaction."""
     from app.models.execution import SessionProjection
     from app.models.project import Project
     from app.models.user import User
+    from app.services.harness_sessions import terminal_result_on_disk
+    from app.services.local_execution import RejoinTarget, _open_command_for_run
+    from app.services.sessions import build_platform_context_snapshot
+
+    latest = await _latest_root(db, target.project_id, target.session_id)
+    if latest is None or await _resumable(db, latest, datetime.now(UTC), target.run_id) != target:
+        return None
+    session = await db.get(SessionProjection, target.session_id, with_for_update=True)
+    if session is None:
+        return None
+    driver = session.initiating_user_id or session.created_by_user_id
+    user = await db.get(User, driver) if driver else None
+    project = await db.get(Project, target.project_id)
+    if user is None or not user.is_active or project is None:
+        return None
+
+    run = await db.get(Run, target.run_id)
+    result = None
+    if run is not None and run.status in {s.value for s in ASSERTS_ACTIVE_WORK}:
+        result, request_id = await asyncio.to_thread(terminal_result_on_disk, run)
+    if result is not None:
+        command = await _open_command_for_run(db, run_id=run.id)
+        if command is None or not await _claim_open_command(db, command, now=datetime.now(UTC)):
+            return None
+        operation = {
+            "message": "",
+            "rejoin": RejoinTarget(run_id=run.id, request_id=request_id, disk_result=result),
+        }
+    else:
+        command = await _claim_continuation(db, target, session, user)
+        if command is None:
+            return None
+        operation = {
+            "message": _CONTINUATION_MESSAGE,
+            "system_continuation": True,
+            "continuation": command,
+        }
+    session.platform_context_snapshot = build_platform_context_snapshot(
+        project=project, session=session,
+    )
+    return {
+        **operation,
+        "project": project,
+        "user": user,
+        "conversation": session,
+        "platform_context_snapshot": session.platform_context_snapshot,
+    }
+
+
+async def _resume_one(factory, target: ResumeTarget, *, admission=None) -> None:
+    from app.services.harness_sessions import _replay_worker_events
     from app.services.local_execution import execute_local_turn
 
     async def _noop_progress(_event):
@@ -409,64 +475,30 @@ async def _resume_one(factory, target: ResumeTarget) -> None:
 
     try:
         async with factory() as db:
-            # Recheck current facts without temporarily dropping our reservation.
-            eligible = await find_resumable_continuous_runs(db, own_reservation=target.run_id)
-            if target not in eligible:
+            # SQLAlchemy rolls back the entire admission on a failed flush/commit.
+            # Re-read the user's intent on each attempt. Never replay execution.
+            for delay in (0, *SQLITE_ADMISSION_BACKOFF):
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    async with admission or nullcontext(), db.begin():
+                        turn = await _prepare_resume(db, target)
+                    break
+                except OperationalError as exc:
+                    if not is_sqlite_busy(exc):
+                        raise
+            else:
+                logger.warning("SQLite still busy, deferring recovery of run %s", target.run_id)
                 return
-            session = await db.get(SessionProjection, target.session_id, with_for_update=True)
-            driver = session.initiating_user_id or session.created_by_user_id
-            user = await db.get(User, driver) if driver else None
-            project = await db.get(Project, target.project_id)
-            if user is None or not user.is_active or project is None:
+            if turn is None:
                 return
-            run = await db.get(Run, target.run_id)
-            if run is not None and run.status in {s.value for s in ASSERTS_ACTIVE_WORK}:
-                from app.services.harness_sessions import (
-                    _replay_worker_events,
-                    terminal_result_on_disk,
+            if rejoin := turn.get("rejoin"):
+                await _replay_worker_events(
+                    db, run=await db.get(Run, rejoin.run_id), owner_user_id=turn["user"].id,
+                    request_id=rejoin.request_id, terminal_result=rejoin.disk_result,
                 )
-                from app.services.local_execution import RejoinTarget, _open_command_for_run
-
-                result, request_id = await asyncio.to_thread(terminal_result_on_disk, run)
-                if result is not None:
-                    command = await _open_command_for_run(db, run_id=run.id)
-                    if command is None or not await _claim_open_command(
-                        db,
-                        command,
-                        now=datetime.now(UTC),
-                    ):
-                        return
-                    await _replay_worker_events(
-                        db, run=run, owner_user_id=user.id,
-                        request_id=request_id, terminal_result=result,
-                    )
-                    await db.commit()
-                    await execute_local_turn(
-                        db,
-                        user=user,
-                        conversation=session,
-                        message="",
-                        project=project,
-                        on_progress=_noop_progress,
-                        rejoin=RejoinTarget(
-                            run_id=run.id, request_id=request_id, disk_result=result
-                        ),
-                    )
-                    return
-            command = await _claim_continuation(db, target, session, user)
-            if command is None:
-                return
-            await db.commit()  # no writer may be held while waiting on the worker
-            await execute_local_turn(
-                db,
-                user=user,
-                conversation=session,
-                message=_CONTINUATION_MESSAGE,
-                project=project,
-                on_progress=_noop_progress,
-                system_continuation=True,
-                continuation=command,
-            )
+                await db.commit()
+            await execute_local_turn(db, **turn, on_progress=_noop_progress)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -481,10 +513,16 @@ async def resume_interrupted_continuous_runs(factory) -> list[str]:
     async with factory() as db:
         for run in await _latest_runs(db):
             try:
-                if run.status not in {
-                    s.value for s in ASSERTS_ACTIVE_WORK
-                } and not (_retryable_provider_failure(run) or _unsent_research_continuation(run)
-                           or _disconnected_research(run)):
+                # A failed attempt to start a new worker may be newer than the
+                # run that still owns the session. Adopt the owner independently
+                # of whether that failed command is eligible for another turn.
+                if run.status not in {s.value for s in ASSERTS_ACTIVE_WORK} and not (
+                    _disconnected_research(run)
+                    or _retryable_provider_failure(run)
+                    or _unsent_research_continuation(run)
+                    or (run.status == RunStatus.FAILED.value
+                        and worker_presence(run.project_id, run.session_id) == "live")
+                ):
                     continue
                 session = await db.get(SessionProjection, run.session_id)
                 if (session is None or session.project_id != run.project_id
@@ -501,6 +539,7 @@ async def resume_interrupted_continuous_runs(factory) -> list[str]:
             except Exception:
                 logger.exception("Cannot attach to worker for run %s", run.id)
         targets = await find_resumable_continuous_runs(db)
+        admission = asyncio.Lock() if db.get_bind().dialect.name == "sqlite" else None
     # Rotate by session, not successor id. A failed admission can return
     # immediately and remain at the head of the newest-first list forever.
     eligible = {(t.project_id, t.session_id): t for t in targets}
@@ -521,7 +560,7 @@ async def resume_interrupted_continuous_runs(factory) -> list[str]:
         del _waiting[key]
         _resuming.add(target.run_id)
         task = asyncio.create_task(
-            _resume_one(factory, target), name=f"resume-{target.run_id[:12]}"
+            _resume_one(factory, target, admission=admission), name=f"resume-{target.run_id[:12]}"
         )
         # Cancellation before the coroutine's first line skips its finally.
         task.add_done_callback(lambda _, rid=target.run_id: _resuming.discard(rid))

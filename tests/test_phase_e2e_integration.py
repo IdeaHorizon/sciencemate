@@ -123,11 +123,13 @@ async def test_full_phase_pipeline(e2e_state):
     h = load_harness("literature")
     msgs = build_messages(h, state, {})
     sys_text = msgs[0].content or ""
-    user_text = msgs[1].content or ""
+    [snapshot] = [m for m in msgs if m.context_slot == "project_knowledge"]
+    user_text = snapshot.content
+    assert "历史记录参考" not in msgs[1].content
     # KB 启发式 rule 注入 system prompt（Phase E）
     assert "KB 使用启发式" in sys_text
     assert "I disagree with claim_" in sys_text
-    # KB 状态注入 user prompt + caveat 标签（Phase D）
+    # KB 在独立、可替换的框架消息中保留 caveat，不污染委托。
     assert "历史记录参考" in user_text or "ground truth" in user_text
     # claim_a / claim_dead 都该在注入（at least 1 命中）
     assert (final_a["id"] in user_text) or (final_dead["id"] in user_text)

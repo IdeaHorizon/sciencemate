@@ -52,6 +52,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from core.review_revision import COMPARISON_FIELDS, MEASUREMENT_FIELDS
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 
@@ -88,6 +89,23 @@ _PROJECT_STEP_ACTIONS = (
     "rescope",
     "flag_duplicate_work",
 )
+
+
+_REFERENCES = {"type": "array", "items": {
+    "type": "object", "additionalProperties": False,
+    "description": "Cite a file path and its observed sha256, or an artifact_id with observed version and content_hash. Omit unknown pins. Use a separate reference for each comparison.",
+    "properties": {
+        "path": {"type": "string"}, "sha256": {"type": "string"},
+        "artifact_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
+        "content_hash": {"type": "string"}, "location": {"type": "string"},
+        "comparison": {
+            "type": "object", "additionalProperties": False,
+            "description": "Reviewer observation at this page/table location. Preserve adjacent groups separately. Record original values including precision and put derived results with their denominator and arithmetic in calculation.",
+            "properties": {key: {"type": "string", "minLength": 1}
+                           for key in COMPARISON_FIELDS},
+            "required": list(MEASUREMENT_FIELDS)},
+    }}}
+_TARGET_HASH = {"type": "string", "description": "Optional observed sha256 from the selected final_claim_targets entry."}
 
 
 _PRINTED_EVIDENCE = {"type": "object", "properties": {
@@ -271,6 +289,7 @@ async def _compose_review_critique(
     references: list[dict] | None = None,
     revision_assessments: list[dict] | None = None,
     target_id: str = "",
+    target_sha256: str | None = None,
     claim_status: str = "",
     claim_checks: list[dict] | None = None,
     # set_scores
@@ -329,6 +348,7 @@ async def _compose_review_critique(
                  [{"prior_concern_id": prior_concern_id, "disposition": disposition,
                    "rationale": rationale, "references": references, "printed_evidence": printed_evidence}] if is_revision else
                  [{"target_id": target_id, "status": claim_status,
+                   **({"target_sha256": target_sha256} if target_sha256 is not None else {}),
                    "rationale": rationale, "references": references, "printed_evidence": printed_evidence}])
         if not isinstance(batch, list) or not batch:
             return {"status": "error", "error": "Provide a nonempty findings list; small batches avoid long tool-call arguments"}
@@ -917,30 +937,24 @@ register_tool(
                 "disposition": {"type": "string", "enum": ["maintained", "resolved", "withdrawn", "unverified"]},
                 "rationale": {"type": "string"},
                 "printed_evidence": _PRINTED_EVIDENCE,
-                "references": {"type": "array", "items": {"type": "object", "properties": {
-                    "path": {"type": "string"}, "artifact_id": {"type": "string"},
-                    "location": {"type": "string"}}, "additionalProperties": False}},
+                "references": _REFERENCES,
                 "revision_assessments": {"type": "array", "minItems": 1, "items": {
                     "type": "object", "properties": {
                         "prior_concern_id": {"type": "string"},
                         "printed_evidence": _PRINTED_EVIDENCE,
                         "disposition": {"type": "string", "enum": ["maintained", "resolved", "withdrawn", "unverified"]},
                         "rationale": {"type": "string"},
-                        "references": {"type": "array", "items": {"type": "object", "properties": {
-                            "path": {"type": "string"}, "artifact_id": {"type": "string"},
-                            "location": {"type": "string"}}, "additionalProperties": False}}},
+                        "references": _REFERENCES},
                     "required": ["prior_concern_id", "disposition", "rationale"], "additionalProperties": False}},
-                "target_id": {"type": "string"},
+                "target_id": {"type": "string"}, "target_sha256": _TARGET_HASH,
                 "claim_status": {"type": "string", "enum": ["supported", "contradicted", "unverified", "out_of_scope"]},
                 "claim_checks": {"type": "array", "minItems": 1, "items": {
                     "type": "object", "properties": {
-                        "target_id": {"type": "string"},
+                        "target_id": {"type": "string"}, "target_sha256": _TARGET_HASH,
                         "printed_evidence": _PRINTED_EVIDENCE,
                         "status": {"type": "string", "enum": ["supported", "contradicted", "unverified", "out_of_scope"]},
                         "rationale": {"type": "string"},
-                        "references": {"type": "array", "items": {"type": "object", "properties": {
-                            "path": {"type": "string"}, "artifact_id": {"type": "string"},
-                            "location": {"type": "string"}}, "additionalProperties": False}}},
+                        "references": _REFERENCES},
                     "required": ["target_id", "status", "rationale"], "additionalProperties": False}},
                 "scores": {"type": "object"},
                 "project_verdict": {"type": "string", "enum": list(_PROJECT_VERDICTS)},

@@ -7,6 +7,8 @@ import {
   isComposerSendDisabled,
   shouldSubmitComposerKey,
 } from "../lib/composer-keyboard";
+import { takeFilePaste } from "../lib/clipboard-files";
+import { pushError } from "@/stores/notification";
 import { draftHasPendingPaste, isLongPaste } from "../lib/long-paste";
 import { useT } from "@/shared/i18n";
 
@@ -30,6 +32,7 @@ export function ChatComposer({
   stopping,
   canInterject,
   onLongPaste,
+  onPasteFiles,
 }: {
   draft: string;
   setDraft: (v: string) => void;
@@ -57,6 +60,7 @@ export function ChatComposer({
    * 原样：一次提交没回来之前别让人重复发。
    */
   canInterject?: boolean;
+  onPasteFiles?: (files: File[]) => void;
   /**
    * 贴进来的东西够长（见 lib/long-paste）就不进输入框，交给调用方存成文件。
    * 不传 = 这里没有上传通道（全局启动器），照常贴。
@@ -100,13 +104,24 @@ export function ChatComposer({
   );
   const handlePaste = useCallback(
     (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      if (onPasteFiles) {
+        const files = takeFilePaste(e);
+        if (files) {
+          if (files.length) onPasteFiles(files);
+          else pushError(t({
+            zh: "无法读取剪贴板中的文件，请用“添加文件”选择原件。",
+            en: "Could not read the files from the clipboard. Choose them with Add a file.",
+          }));
+          return;
+        }
+      }
       if (!onLongPaste) return;
       const text = e.clipboardData.getData("text/plain");
       if (!isLongPaste(text)) return;
       e.preventDefault();
       onLongPaste(text, { start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd });
     },
-    [onLongPaste],
+    [onLongPaste, onPasteFiles, t],
   );
 
   return (

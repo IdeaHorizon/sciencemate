@@ -40,7 +40,6 @@ from app.services.research_permissions import check_permissions as _check_permis
 from app.services.research_permissions import older_version as _older_version
 from app.services.say import SaidToAPerson
 from app.services.sessions import (
-    append_session_message,
     build_platform_context_snapshot,
     require_drive_access,
 )
@@ -404,17 +403,7 @@ def apply_choice(catalogue, sid, selection, decision, owner_id, lang, title):
 
 
 async def finish_dialogue(db, session, command, reply, *, status="completed"):
-    await append_session_message(
-        db,
-        session_id=session.session_id,
-        command_id=command.id,
-        role="assistant",
-        actor_user_id=None,
-        content=reply,
-    )
-    command.kind = turn_inputs.CLOSED
-    command.result = {"status": status, "dialogue_only": True}
-    await db.commit()
+    await turn_inputs.close_dialogue(db, command, reply, status)
     return {
         "reply": reply,
         "status": status,

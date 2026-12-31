@@ -1,3 +1,4 @@
+import type { InputTarget } from "../../../lib/generated/chat-request.ts";
 import { activityForSnapshot } from "../../execution/lib/run-activity-detail.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
 import { belongsToRun } from "../../execution/lib/run-scope.ts";
@@ -15,6 +16,20 @@ export function isProgressQuestion(text: string): boolean {
   const chinese = /^(?:请问|问一下|请告诉我)?(?:这次|当前|现在|目前)?(?:的)?(?:任务|实验|仿真|模拟|计算|研究)?(?:现在|目前|当前)?(?:执行到哪(?:一)?步了?|到哪(?:一)?步了?|跑到哪(?:里|一步)了?|进度(?:怎么样了?|如何了?|是多少|到哪了|呢)?|进展(?:怎么样了?|如何了?|是什么|呢)?|有什么(?:新)?进展|最新进展是什么|最近一次进展是什么|有新进展吗)$/u;
   const english = /^(?:status(?: update)?|progress(?: update)?|any (?:news|updates?|progress)|how(?:[’\x27]s| is) (?:it|the (?:task|simulation|experiment|run)) going|what(?:[’\x27]s| is) the (?:current status|latest (?:update|progress)))$/iu;
   return clauses.every(clause => chinese.test(clause) || english.test(clause));
+}
+
+/** Only a standalone question about the displayed turn bypasses its worker.
+ * The ordinary chat request still owns delivery, retries and durable history.
+ */
+export function progressTarget(
+  target: InputTarget | undefined, text: string,
+  context: { liveRunId?: string | null; answering: boolean; stopping: boolean; hasFiles: boolean },
+): InputTarget | undefined {
+  if (target?.mode !== "steer" || target.review_event_id || target.run_id !== context.liveRunId
+      || context.answering || context.stopping || context.hasFiles || !isProgressQuestion(text)) {
+    return target;
+  }
+  return { mode: "progress", run_id: target.run_id };
 }
 
 export function progressAnswer(

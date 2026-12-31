@@ -37,8 +37,9 @@ export interface DurationBudget {
 }
 
 export interface InputTarget {
-  mode: "steer" | "next" | "after_stop" | "continue";
+  mode: "steer" | "next" | "after_stop" | "continue" | "progress";
   run_id: string;
+  review_event_id?: string | null;
 }
 
 /**

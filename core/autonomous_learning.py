@@ -770,6 +770,10 @@ def briefing(state):
     )
 
 
+def skill_name(family):
+    return "checked-" + family[-12:]
+
+
 def methods(state, node_type):
     """Declarative parameter recipe. No installation, files, tools or executable code."""
     from .skill_registry import Skill
@@ -783,7 +787,7 @@ def methods(state, node_type):
     record = next(r for r in view["records"] if r["eligible"] and r["choice"] == active)
     return [
         Skill(
-            name="checked-" + view["family"][-12:],
+            name=skill_name(view["family"]),
             origin="method",
             status="validated",
             description="Independently checked parameter choices for " + view["topic"],

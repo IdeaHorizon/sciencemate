@@ -12,6 +12,8 @@ _FIELDS = {
     "instrument": (),
     "discover": ("spec",),
     "confirm": ("plan", "bridge"),
+    "landscape": ("domain", "query", "conditions", "limit", "budget"),
+    "register_pilot": ("tests", "pilots", "conditions"),
     "lessons": ("query", "domain", "limit"),
     "inquire": ("key", "domain", "mode", "protocol", "scope", "plan", "bridge"),
     "survey": ("domain", "mode", "protocol", "scope", "spec"),
@@ -45,6 +47,7 @@ _FIELDS = {
 }
 OPERATIONS = tuple(_FIELDS)
 _WRITES = {
+    "register_pilot",
     "discover",
     "confirm",
     "inquire",
@@ -141,6 +144,16 @@ def _run(g, op, args):
         from . import inquiry_runtime
 
         return inquiry_runtime.execute(g, op, **args)
+    if op == "landscape":
+        from .research_landscape import landscape
+
+        return dict(landscape=landscape(g, **args))
+    if op == "register_pilot":
+        from .science_validation import freeze
+
+        # The caller specifies the question, never the strategy, split, score or outcome.
+        receipt = freeze(g, tests=args["tests"], pilots=args["pilots"], context=args["conditions"])
+        return dict(commitment=receipt, use="pending_independent_validation")
     if op == "lessons":
         view = inquiry.lessons(g, **args)
         if args.get("domain") and not view["cases"]:
@@ -176,12 +189,17 @@ def _run(g, op, args):
             out = dict(brief(n), excerpt=n["statement"][:160])
             if n["origin"] == "host":
                 out.update(measurement=n["measurement"], conditions=n["conditions"])
+            elif n["origin"] == "calculation":
+                out.update(claim_direction=n["claim_direction"], conditions=n["conditions"])
             return out
 
         view = dict(nodes=[preview(n) for n in nodes])
         if not nodes and args.get("kind") not in (None, "evidence"):
             # A negative result for one type is not a lack of data.
             matches = g.search(args.get("query", ""), kind="evidence", limit=2)
+            if args.get("kind") == "method":
+                # Raw observation titles can contain private column and arm names.
+                matches = [n for n in matches if n["origin"] != "observation"]
             if matches:
                 view.update(
                     related_evidence=[preview(n) for n in matches],
@@ -226,7 +244,7 @@ def _run(g, op, args):
             and any(abs(p - q) > 1e-12 for p, q in zip(o["positive"], o["negative"], strict=True))
         ]
         suggested = max(useful, key=lambda i: options[i]["gain"], default=None)
-        if validation is not None and (
+        if validation is None or (
             validation["status"] != "supported" or validation["selected"] != suggested
         ):
             suggested = None
@@ -282,8 +300,14 @@ def execute(state, operation, science):
     ):
         return dict(status="error", reason="read_only")
     try:
-        out = _run(Graph(state, read_only=not write), operation, args)
-        return frame_payload(dict(status="success", **out), via="kb")
+        graph = Graph(state, read_only=not write)
+        out = _run(graph, operation, args)
+        result = frame_payload(dict(status="success", **out), via="kb")
+        if operation == "inspect" and state.node_type == "analysis":
+            from .research_decisions import offer_read
+
+            offer_read(graph, out["view"]["node"], result["view"])
+        return result
     except KeyError as exc:
         # Only name public arguments. Never echo an internal missing key.
         error = dict(status="error", reason="missing_science_field")

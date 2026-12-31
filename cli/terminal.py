@@ -206,8 +206,11 @@ def list_unconfirmed_calls(state, messages=None) -> dict[str, str]:
     return {str(k): str(v) for k, v in found.items()}
 
 
-def track_execution_gate(calls: dict[str, str] | None) -> dict[str, str]:
+def track_execution_gate(calls: dict[str, str] | None, *, state=None) -> dict[str, str]:
     """更新本进程闸跟踪；calls 空则清掉。返回当前仍阻塞的调用表。"""
+    from core import research_isolation
+
+    _GATE_BLOCK["isolated"] = bool(calls and state is not None and research_isolation.active(state))
     if not calls:
         _GATE_BLOCK["calls"] = {}
         _GATE_BLOCK["first_seen"] = 0.0
@@ -227,11 +230,15 @@ def gate_blocked_for_s() -> float | None:
 
 
 def execution_gate_notice(calls: dict[str, str], *, blocked_for_s: float | None = None) -> str:
-    """用户可见：执行入口被未确认旧动作锁住 —— 不是还在算。"""
+    """区分持续科研的局部隔离和其他模式的执行锁。"""
     items = list(calls.items())
     preview = ", ".join(f"{cid[-8:] if len(cid) > 8 else cid}→{name}" for cid, name in items[:3])
     if len(items) > 3:
         preview += f" …共{len(items)}个"
+    if _GATE_BLOCK.get("isolated") and calls == _GATE_BLOCK["calls"]:
+        return _amber("【持续科研】待核对原调用") + _dim(
+            f"（{preview}）\n   框架会按原编号核对进度，可能冲突的操作已隔离。请勿重复提交作业。"
+        )
     blocked = blocked_for_s if blocked_for_s is not None else gate_blocked_for_s()
     age = (
         _dim(f" · 本会话已提示阻塞 {_fmt_duration(blocked)}")
@@ -259,14 +266,14 @@ def emit_execution_gate_notice(
     min_interval_s: float = 30.0,
 ) -> bool:
     """若闸仍锁着，在提示符上方刷阻塞说明。返回是否发出。"""
-    calls = track_execution_gate(list_unconfirmed_calls(state, messages))
+    calls = track_execution_gate(list_unconfirmed_calls(state, messages), state=state)
     if not calls:
         return False
     now = time.monotonic()
     last = float(_GATE_BLOCK.get("last_emit") or 0.0)
     if not force and last and (now - last) < max(5.0, min_interval_s):
         return False
-    note_activity("执行入口已锁（未确认旧动作）")
+    note_activity("原调用待核对" if _GATE_BLOCK["isolated"] else "执行入口已锁（未确认旧动作）")
     _emit_above_prompt(execution_gate_notice(calls))
     _GATE_BLOCK["last_emit"] = now
     return True
@@ -275,10 +282,12 @@ def emit_execution_gate_notice(
 def execution_gate_status_lines(state, messages=None) -> list[str]:
     """给 /status 用的闸状态行。"""
     calls = list_unconfirmed_calls(state, messages)
-    track_execution_gate(calls)
+    track_execution_gate(calls, state=state)
     if not calls:
         return ["  execution_gate: open"]
     preview = ", ".join(f"{k}={v}" for k, v in list(calls.items())[:5])
+    if _GATE_BLOCK["isolated"]:
+        return ["  execution_gate: isolated", f"  unconfirmed   : {preview}"]
     blocked = gate_blocked_for_s()
     age = f", blocked_for={_fmt_duration(blocked)}" if blocked is not None else ""
     return [

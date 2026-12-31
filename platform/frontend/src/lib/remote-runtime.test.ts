@@ -255,3 +255,57 @@ test("saved SSH logins stay bound to the selected server, method and key", () =>
   assert.equal(canReuseRemoteLogin(server, { ...form, identity_file: "other" }), false);
   assert.equal(canReuseRemoteLogin(server, { ...form, auth_method: "password" }), false);
 });
+
+test("signing in sends only the explicit login to the recorded desktop connection", async () => {
+  const { client, requests } = recordingClient({ connected: true });
+  const login = { auth_method: "password" as const, secret: "test-only", remember_secret: false };
+  await client.loginRemoteServer("remote:lab", login);
+  assert.equal(requests.length, 1);
+  const [{ url, init }] = requests;
+  assert.match(url, /remote-servers\/remote%3Alab\/login$/);
+  assert.equal(init.method, "POST");
+  assert.deepEqual(JSON.parse(String(init.body)), login);
+  assert.equal(new Headers(init.headers).get("X-Project"), null);
+  assert.equal(new Headers(init.headers).get("X-Remote-Server"), null);
+});
+
+test("an old status cannot overwrite the connection recovered during a request", async () => {
+  let finish!: (value: Response) => void;
+  let reads = 0;
+  const client = new ApiClient(async () => {
+    if (++reads === 1) return new Promise<Response>(resolve => { finish = resolve; });
+    return Response.json({ state: "online" });
+  });
+  const old = client.remoteServerAvailability("remote:lab");
+  client.invalidateRemoteAvailability("remote:lab");
+  assert.equal((await client.remoteServerAvailability("remote:lab")).state, "online");
+  finish(Response.json({ state: "authentication_required" }));
+  await old;
+  assert.equal((await client.remoteServerAvailability("remote:lab")).state, "online");
+  assert.equal(reads, 2);
+});
+
+test("connection changes refresh the list and only the affected remote project sessions", async () => {
+  const { QueryClient } = await import("@tanstack/react-query");
+  const { refreshRemoteConnection } = await import("./query/remote-connection.ts");
+  const { qk } = await import("./query/keys.ts");
+  const cache = new QueryClient();
+  cache.setQueryData(qk.projects(), [
+    { id: "a", home: { kind: "remote", connection_id: "remote:lab" } },
+    { id: "b", home: { kind: "remote", connection_id: "remote:other" } },
+    { id: "c", home: { kind: "local" } },
+  ]);
+  for (const id of ["a", "b", "c"]) {
+    cache.setQueryData(qk.project(id), { id });
+    cache.setQueryData(qk.sessions(id), []);
+  }
+  cache.setQueryData(qk.remoteAvailability("remote:lab"), { state: "authentication_required" });
+  await refreshRemoteConnection(cache, "remote:lab");
+  assert.ok(cache.getQueryState(qk.projects())?.isInvalidated);
+  assert.ok(cache.getQueryState(qk.remoteAvailability("remote:lab"))?.isInvalidated);
+  for (const id of ["a", "b", "c"]) {
+    assert.equal(cache.getQueryState(qk.project(id))?.isInvalidated, id === "a");
+    assert.equal(cache.getQueryState(qk.sessions(id))?.isInvalidated, id === "a");
+  }
+  cache.clear();
+});

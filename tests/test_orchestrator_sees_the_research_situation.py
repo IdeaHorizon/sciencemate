@@ -204,3 +204,32 @@ class TestRenderingStaysCheap:
         lines = render_situation_facts(self._situation())
         assert not any("🎯" in line for line in lines)
         assert not any("📊" in line for line in lines)
+
+
+def test_sourced_claim_inventory_uses_current_workspace_and_all_visible_rows(tmp_path):
+    import json
+    from tests.test_kb_workspace_effective import managed
+
+    a = managed(tmp_path)
+    b = managed(tmp_path, "B")
+    with a._kb_path("claims", "project").open("w") as rows:
+        for i in range(505):
+            print(json.dumps({"id": f"claim_{i:012d}", "claim_text": f"Observed time {i}",
+                              "status": "withdrawn" if i == 0 else "active",
+                              "scope": "project", "sources": ["chunk_000000000001"]}), file=rows)
+    a._kb_path("chunks", "project").write_text(json.dumps(
+        {"id": "chunk_000000000001", "scope": "project", "text": "Source measurements"}))
+    assert _evidence_inventory(a).anchored_claims == 504
+    assert _evidence_inventory(b).anchored_claims == 0
+
+
+def test_claim_inventory_read_failure_is_independent_of_execution_records():
+    class BrokenKnowledge(_FakeState):
+        def list_kb(self, entity, **options):
+            raise OSError("unavailable")
+
+    inventory = _evidence_inventory(BrokenKnowledge([{"type": "experiment_log"}], project_id="p"))
+    assert inventory.anchored_claims is None
+    assert inventory.observed and inventory.record_total == 1
+    lines = render_situation_facts(ResearchSituation(None, None, inventory, None, None))
+    assert any("数量未知" in line for line in lines)

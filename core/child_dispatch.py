@@ -8,6 +8,7 @@ execution/finishing path with that exact handle.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from core.naming import canonical_node_fields, same_node
@@ -298,8 +299,12 @@ class ChildReceiptUnavailable(ValueError):
     """The bound child ended but its completion receipt cannot be read."""
 
 
-def child_facts(state, record: dict) -> tuple[Path, dict | None]:
-    """Inspect one bound child, never choose a child by node type or recency."""
+def child_facts(state, record: dict, *, observe: Callable[[dict], None] | None = None) -> tuple[Path, dict | None]:
+    """Inspect one bound child, never choose a child by node type or recency.
+
+    Callers may collect related events during the same scan. Those observations
+    alone never establish a return without the matching terminal summary.
+    """
     run_id = record["child_run_id"]
     if not isinstance(run_id, str) or Path(run_id).name != run_id or run_id in (".", ".."):
         raise ValueError("Invalid child run handle")
@@ -317,6 +322,8 @@ def child_facts(state, record: dict) -> tuple[Path, dict | None]:
                 event = json.loads(line)
             except ValueError:
                 continue
+            if observe is not None:
+                observe(event)
             if event.get("event") == "run_start":
                 if (
                     not same_node(event.get("node_type"), record["node_type"])

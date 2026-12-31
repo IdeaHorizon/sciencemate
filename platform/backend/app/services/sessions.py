@@ -16,6 +16,7 @@ from app.services import execution_view as _view
 from app.services import run_liveness as _liveness
 from app.models.artifact import ArtifactVersion
 from app.models.execution import (
+    ASSERTS_ACTIVE_WORK,
     AWAITING_HUMAN_RUN_STATUSES,
     PARKED_WAITING_FOR_HUMAN,
     TERMINAL_RUN_STATUSES,
@@ -1284,6 +1285,16 @@ async def session_execution_view(
             bound_run = candidate
     if bound_run is not None:
         current_run = bound_run
+    elif current_run is not None and current_run.status == RunStatus.FAILED.value:
+        # A newer failed launch did not displace an earlier in-flight RPC.
+        # Keep both historical facts intact, but display the actual owner.
+        live = harness_session_manager.live_binding(*worker_key)
+        if live and live.session_id == session.session_id and live.run_id != current_run.id:
+            candidate = await db.scalar(root_runs.where(Run.id == live.run_id))
+            if (candidate and candidate.status in {s.value for s in ASSERTS_ACTIVE_WORK}
+                    and harness_session_manager.live_binding(*worker_key) == live
+                    and harness_session_manager.is_occupied(*worker_key)):
+                current_run = candidate
     observed = await _liveness.observed_status_map(db, [current_run] if current_run else [])
     pending_approval = await _pending_approval(
         db, run=current_run, consult_history=bound_run is not None,
@@ -1455,6 +1466,16 @@ async def session_response(
     current_run, execution_state, execution_view = await session_execution_view(
         db, user=user, project=project, session=session
     )
+    if current_run:
+        from app.services.network_reviews import candidates, prompt
+
+        execution_view["networkReviews"] = [
+            {key: item[key] for key in (
+                "eventId", "blockerId", "node", "host", "scope", "target",
+                "reason", "whatFor", "ready",
+            )} | {"prompt": prompt(item, _language_for(user))}
+            for item in await candidates(db, session, current_run)
+        ]
     # 「有多少没发布的改动」「有没有冲突」现算自 git（RFC X1）。从前它们是
     # change_items / merge_conflicts 两张表的计数 —— 而那两张表是 git 的投影，
     # 投影和事实分叉时不报错，只是把一个错的数字画在界面上。

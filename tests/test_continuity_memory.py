@@ -527,6 +527,14 @@ async def test_evidence_change_invalidates_handoff_without_rewriting_hypothesis(
     result = await read(reopened(st), "project")
     assert result["stale"] == "science_reference_unavailable" and "decision" not in result
     assert graph.inspect(original["id"])["check"]["status"] == "counterevidence"
+    # No intervening write is needed for live, authorized counterevidence.
+    assert result["evidence_check"]["readings"][0]["estimate"] == -3
+    from core.memory_delivery import current_handoff
+
+    notice, disputed = current_handoff(st)
+    assert disputed and "已失效" in notice and "counterevidence" in notice
+    assert NOTE["reason"] not in notice and '"estimate":-3' in notice
+    assert result["revision"] == 1 and not result["effective"]
     ack = await write(st, science_id=item["id"], expected_revision=1)
     assert ack["text_withheld"] == "counterevidence"
     current = await read(reopened(st), "project")
@@ -624,3 +632,32 @@ async def test_handoff_limit_reports_byte_constraint_without_echo(st):
     assert response["code"] == "short_decision_reason_and_next_step_required"
     assert "512 UTF-8" in response["error"] and phrase not in str(response)
     assert (await read(st, "project"))["revision"] == 0
+
+
+@pytest.mark.asyncio
+async def test_live_context_does_not_freeze_or_replay_a_private_plan_after_revocation(st):
+    from core.context_engine import build_messages
+    from core.harness import NodeHarness
+    from core.loop_hooks import HookContext, list_hooks, run_on_turn_start
+
+    assert (await write(st))["status"] == "success"
+    harness = NodeHarness(node_type="_orchestrator", tools=["memory_recall"])
+    ctx = HookContext(harness, st, build_messages(harness, st, {}), 1)
+    assert NOTE["reason"] not in ctx.messages[0].content
+    hooks = list_hooks(["memory_delta", "memory_onboarding"])
+
+    async def current():
+        ctx.messages.extend(await run_on_turn_start(hooks, ctx))
+        ctx.turn += 1
+        return [m.content for m in ctx.messages if m.context_slot == "memory_handoff"]
+
+    [initial] = await current()
+    assert NOTE["reason"] in initial
+    assert (await write(st, reason="New verified reason", expected_revision=1))["revision"] == 2
+    [updated] = await current()
+    assert "New verified reason" in updated and NOTE["reason"] not in updated
+    memory.append_law(st, text="Use latest station data", derived_from=["Quote"])
+    [expired] = await current()
+    assert "已失效" in expired and "New verified reason" not in expired
+    assert cm.forget_project(st, expected_revision=2) == 3
+    assert await current() == []

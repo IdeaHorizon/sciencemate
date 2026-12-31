@@ -10,6 +10,7 @@ import json
 from core.llm import LLMMessage, framework_notice
 from core.loop_hooks import LoopHook, register_loop_hook
 
+from .evidence import review_evidence
 from .tools.critique_builder import _DRAFT_KEY, _summarize
 
 
@@ -444,6 +445,13 @@ def _reviewer_orientation(ctx):
     from core.coordinator_update import full_review_started
     full_review_started(state)
     return [notice]
+
+
+register_loop_hook(LoopHook(
+    name="review_evidence",
+    description="Surface the assigned comparison observations, table openings and coverage gaps.",
+    on_turn_start=review_evidence, context_slot="review_evidence",
+))
 
 
 register_loop_hook(LoopHook(

@@ -105,20 +105,25 @@ def _through_request(entries, request):
     return []
 
 
+def request_scope(state) -> tuple[str | None, str | None]:
+    """A child inherits the workspace of its assignment even without desktop focus."""
+    hook = getattr(state, "hook_state", {})
+    ref = hook.get("human_intake_ref") or {}
+    return (getattr(state, "session_id", None) or ref.get("session_id"),
+            hook.get("_conversation_workspace") or ref.get("workspace"))
+
+
 def session_human_requests(state) -> list[dict]:
     """Host-authored human inputs through this assignment, including on recovery."""
-    ref = state.hook_state.get("human_intake_ref")
-    session = state.session_id or (ref or {}).get("session_id")
-    workspace = state.hook_state.get("_conversation_workspace") or (ref or {}).get("workspace")
-    entries = _session_entries(load_intake(getattr(state, "project_root", None)), session, workspace)
-    return _through_request(entries, ref)
+    intake = load_intake(getattr(state, "project_root", None))
+    entries = _session_entries(intake, *request_scope(state))
+    return _through_request(entries, state.hook_state.get("human_intake_ref"))
 
 
 def record_human_input(state, text, *, source="user"):
     """Bind the actual input before building the root prompt or dispatching any child."""
-    session_id = getattr(state, "session_id", None) or getattr(state, "run_id", "")
-    workspace = state.hook_state.get("_conversation_workspace") or (
-        state.hook_state.get("human_intake_ref") or {}).get("workspace")
+    session_id, workspace = request_scope(state)
+    session_id = session_id or getattr(state, "run_id", "")
     intake = record_intake(state.project_root, text, source=source, session_id=session_id, workspace=workspace,
                            submission=getattr(state, "submission_id", None))
     if source == "user" and getattr(state, "node_type", None) == "_orchestrator":
@@ -343,8 +348,8 @@ def render_intake_section(project_root: Path | None,
         lines += ["", _CROSS_SESSION_CAUTION]
     lines += [
         "",
-        "**纪律**：定义、刻度方向、判据、限定条件必须与原文一致。若你的操作化"
-        "与原文有出入（例如把两个条件简化成一个、或把等级方向调转），必须在产出里"
-        "**显式说明这是有意的设计选择及理由**，不得静默改写。",
+        "请按原文说明比较对象、测量方法、刻度方向、判断标准和适用条件。"
+        "如果实际做法有变化，例如合并了两个条件或反转了等级顺序，"
+        "请分别写明原要求、实际做法、变更理由及其对结论的影响，不得静默改写。",
     ]
     return "\n".join(lines)

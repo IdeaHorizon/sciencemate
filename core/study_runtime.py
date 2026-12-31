@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -120,7 +121,43 @@ def bind(
     return protocol
 
 
-def _binding(state):
+def _verify_attempts(db, book, run):
+    """A historical attempt consumes its slot but cannot attest a corrected check."""
+    if run.comparative or not run.results:
+        return ()
+    attempted = []
+    answers = {item["decision_id"]: item for item in run.results.values()}
+    # At most eight. Look up by the compound primary key, not the full receipt log.
+    checks = db.execute(
+        """SELECT c.id, c.decision, c.verdict, e.body FROM method_checks c JOIN events e
+           ON e.scope=c.scope AND e.kind='procedure_check' AND e.id=c.id
+           WHERE c.scope=? AND c.actor=? AND c.retired=0 AND c.decision IN ("""
+        + ",".join("?" for _ in answers)
+        + ")",
+        (book.scope, run.identity, *answers),
+    )
+    for row in checks:
+        proof = json.loads(row["body"])
+        answer = answers[row["decision"]]
+        if (
+            digest(proof) == row["id"]
+            and proof["decision"] == row["decision"]
+            and proof["actor"] == run.identity
+            and proof["protocol"] == run.protocol
+            and proof["verdict"] == row["verdict"] == learn._verdict(answer["passed"])
+            and "supersedes" not in proof
+        ):
+            # Unknown is still a consumed attempt. Reuse the verified receipt
+            # on both live and resumed runs, without adding it to cohort failures.
+            attempted.append(proof["choice"])
+            del answers[row["decision"]]
+    if answers:
+        raise PermissionError("prior check changed; bind a new study run")
+    return tuple(attempted)
+
+
+@contextmanager
+def _access(state):
     run = getattr(state, "_checked_run", None)
     if not run or promised_read_only(state) is not None:
         raise PermissionError("no writable host study")
@@ -131,30 +168,67 @@ def _binding(state):
         or state.node_type not in run.study.nodes
     ):
         raise PermissionError("study scope changed")
-    with book.transaction() as db:
-        binding, _ = learn._bound(book, db)
+    with learn.read_snapshot(book) as db:
+        binding, spec = learn._bound(book, db)
         if binding["protocol"] != run.protocol:
             raise PermissionError("study protocol changed")
-    return run
+        attempted = _verify_attempts(db, book, run)
+        yield run, book, db, binding, spec, attempted
+
+
+def _binding(state):
+    with _access(state) as (run, *_):
+        return run
+
+
+def _remaining(run):
+    return 0 if any(r["passed"] for r in run.results.values()) else run.attempts - len(run.results)
+
+
+def _next_check(run, view, attempted, last=None):
+    """Never grant an extra attempt or reveal a reference."""
+    from .procedure_trials import plan
+
+    remaining = _remaining(run)
+    if not remaining:
+        return dict(action="stop", remaining=0)
+    guide = plan(run.study.choices, view, last=last, attempted=attempted)
+    if last is not None:
+        guide["validation"] = "Failed. Do not report this value. Recheck the design and retry."
+    return dict(remaining=remaining, **guide)
+
+
+def inspect_study(state, *, guidance=True, last=None):
+    """Read the contract and its authorized evidence in one snapshot.
+
+    Only a deliberate protocol lookup or a failed measurement requests guidance.
+    An automatic orientation keeps the original contract and never preloads a recipe.
+    """
+    with _access(state) as (run, book, db, binding, spec, attempted):
+        protocol = dict(
+            topic=run.study.topic,
+            conditions=deepcopy(run.study.conditions),
+            choices=deepcopy(run.study.choices),
+            mode="comparison" if run.comparative else "procedure",
+            remaining=_remaining(run),
+        )
+        result = {"protocol": protocol}
+        if run.judgment:
+            protocol["judgment"] = deepcopy(science.verify(book, db, run))
+        elif guidance and not run.comparative:
+            view = (
+                learn._view(db, binding, spec, state.node_type, full=True)
+                if protocol["remaining"]
+                else {}
+            )
+            guide = _next_check(run, view, attempted, last)
+            if "action" in guide:
+                result["next_check"] = guide
+        return result
 
 
 def describe(state):
-    run = _binding(state)
-    extra = {}
-    if run.judgment:
-        book = Notebook(state, read_only=True)
-        with book.transaction() as db:
-            extra["judgment"] = deepcopy(science.verify(book, db, run))
-    return dict(
-        **extra,
-        topic=run.study.topic,
-        conditions=deepcopy(run.study.conditions),
-        choices=deepcopy(run.study.choices),
-        mode="comparison" if run.comparative else "procedure",
-        remaining=0
-        if any(r["passed"] for r in run.results.values())
-        else run.attempts - len(run.results),
-    )
+    return inspect_study(state, guidance=False)["protocol"]
 
 
 async def execute(state, choice, *, evidence=None, probability=None):

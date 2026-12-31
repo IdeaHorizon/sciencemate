@@ -63,9 +63,33 @@ async def _write_brief(state: Any, title: str, genre: str = "", must_haves: list
                        language_body: str | None = None, language_figures: str | None = None,
                        authors: list | None = None, venue: str | None = None,
                        structure_variant: str | None = None, keywords: list | None = None,
-                       notes: str = "", required_questions: list | None = None, **_: Any) -> dict:
-    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs", {})
-    genre = genre or ("sci_article_zh" if _lang_code(language_body or inputs.get("language_body"), "en") == "zh" else "sci_article_en")
+                       notes: str | None = None, required_questions: list | None = None, **_: Any) -> dict:
+    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs") or {}
+    task = str(inputs.get("research_question") or inputs.get("task") or "")
+    # The same author may revise only the layout or an individual requirement.
+    # Keep omitted fields within the original assignment, never across requests.
+    previous = load_brief(state) if task.strip() else {}
+    if not isinstance(previous, dict) or previous.get("source_request") != task:
+        previous = {}
+    if required_questions is None:
+        required_questions = previous.get("required_questions", inputs.get("required_questions"))
+    if must_haves is None:
+        must_haves = previous.get("must_haves", inputs.get("must_haves"))
+    language = previous.get("language") or {}
+    language_body = language_body or language.get("body") or inputs.get("language_body")
+    language_figures = language_figures or language.get("figures")
+    genre = genre or previous.get("genre") or inputs.get("genre") or (
+        "sci_article_zh" if _lang_code(language_body, "en") == "zh" else "sci_article_en")
+    if structure_variant is None and genre == previous.get("genre"):
+        structure_variant = previous.get("structure_variant")
+    if authors is None:
+        authors = previous.get("authors")
+    if keywords is None:
+        keywords = previous.get("keywords")
+    if notes is None:
+        notes = previous.get("notes")
+    if venue is None:
+        venue = previous.get("venue", inputs.get("target_venue"))
     try:
         g = load_genre(genre)
     except ValueError as exc:
@@ -101,13 +125,13 @@ async def _write_brief(state: Any, title: str, genre: str = "", must_haves: list
                 "invalid_requirements": invalid_requirements, "submitted_requirements": must_haves}
     # Keep the original request authoritative. Numbering is not evidence that a
     # sentence is a mechanically testable requirement or needs a made-up regex.
-    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs", {})
-    task = str(inputs.get("research_question") or "")
     numbered = [l.strip() for l in task.splitlines() if re.match(r"^\s*\d{1,2}[\.、．)]\s*\S", l)]
     genre_language = g["structure"].get("language") or {}
-    language_body = _lang_code(language_body or inputs.get("language_body"), genre_language.get("body", "en"))
+    language_body = _lang_code(language_body, genre_language.get("body", "en"))
     language_figures = _lang_code(language_figures, genre_language.get("figures", "en"))
     questions = []
+    if required_questions is not None and not isinstance(required_questions, list):
+        return {"status": "error", "error": "required_questions 必须是问题列表，保留已有简报。"}
     for index, question in enumerate(required_questions or [], 1):
         item = {"id": f"Q{index}", "text": question} if isinstance(question, str) else question
         if (not isinstance(item, dict) or not str(item.get("id") or "").strip()
@@ -122,7 +146,7 @@ async def _write_brief(state: Any, title: str, genre: str = "", must_haves: list
         "genre": genre, "structure_variant": structure_variant, "title": title.strip(),
         "language": {"body": language_body, "figures": language_figures},
         "authors": [a for a in (authors or []) if a] or None,
-        "venue": venue or inputs.get("target_venue") or None, "keywords": [k for k in (keywords or []) if k] or None,
+        "venue": venue or None, "keywords": [k for k in (keywords or []) if k] or None,
         "must_haves": mh, "notes": notes or "",
         "source_request": task, "requested_revisions": inputs.get("rewrite_spec") or "",
         "required_questions": questions, "document_kind": document_kind,
@@ -174,7 +198,8 @@ register_tool(
             "原要求原文即可保存。可选的机械条件支持 refs>=N、forbid=<正则> 和 require=<片段>；其余要求保留原文供审读）、"
             "作者（没有就不填，不写占位）、语言用代码：zh / en、"
             "刊物、骨架变体。required_questions 只逐条保留用户明确要求的多问（id/text），"
-            "不由模板生成问题。"
+            "不由模板生成问题。同一请求下修订简报时省略的字段沿用已有内容，列表传 [] 可清空。"
+            "仅在用户明确调整范围时修改其要求和问题。"
             "研究论文可单主问或必要相依多问；项目逐项回顾用 project_summary。返回体裁摘要与读者画像。"
         ),
         parameters_schema={

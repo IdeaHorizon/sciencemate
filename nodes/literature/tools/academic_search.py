@@ -6,7 +6,9 @@ remain in their respective adapters. Do not import platform_runtime here.
 """
 from __future__ import annotations
 
-from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
+from shared.contrib.literature_identity import (
+    PublicationIdentityIndex, arxiv_reference, record_identity,
+)
 from .search_audit import audited_search, screening_record
 
 import asyncio
@@ -118,6 +120,8 @@ def _index_paper(paper: Any, query: str, *, relevance: float | None = None) -> d
         "metadata_provenance": dict(getattr(paper, "metadata_provenance", {}) or {}),
         "publication_category": _publication_category(paper),
     }
+    if identifier := arxiv_reference(paper).identifier:
+        result["arxiv_id"] = identifier
     result["index_completeness"] = {k: bool(result.get(k)) for k in ("title", "authors", "year", "venue", "doi", "abstract", "url")}
     return result
 
@@ -800,6 +804,7 @@ async def run_literature_search(
     progress: Callable[[dict[str, Any]], None] | None = None,
     *,
     enabled_sources: set[str] | None = None,
+    strict_sources: bool = False,
     year_from: int | None = None,
     screening: dict | None = None,
     full_abstracts: bool = False,
@@ -885,10 +890,15 @@ async def run_literature_search(
 
     sources = ({"arxiv", "biorxiv", "medrxiv", "pubmed", "crossref", "cnki", "openalex"}
                if enabled_sources is None else set(enabled_sources))
-    if not sources or sources - KNOWN_SOURCES:
+    if not sources or sources - KNOWN_SOURCES or (strict_sources and enabled_sources is None):
         raise AcademicSearchError("invalid_sources", "至少启用一个有效的检索来源")
 
+    # Unlike the legacy candidate switches, only_sources applies to all retrieval.
+    # The shared index merges providers by DOI without complete field provenance.
+    # It cannot supply restricted exact hits, previews, translations or metadata.
     def lookup_indexed_title():
+        if strict_sources:
+            return []
         try:
             papers = get_index().find_exact_title(query)
             return filter_papers_by_sources(papers, sources)[0] if enabled_sources is not None else papers
@@ -900,6 +910,8 @@ async def run_literature_search(
     known_title_papers = await asyncio.to_thread(lookup_indexed_title)
     timings["indexed_title_lookup"] = round(time.perf_counter() - title_lookup_started, 3)
 
+    title_requested = not (request.get("continuation") or known_title_papers) and "crossref" in sources
+
     async def lookup_exact_title():
         # This request uses the original input, so it does not need to wait for
         # the model. Its results are admitted once the strategy is available.
@@ -910,7 +922,7 @@ async def run_literature_search(
                 return [], None
             if known_title_papers:
                 return known_title_papers, None
-            if "crossref" not in sources:
+            if not title_requested:
                 return [], None
             async with httpx.AsyncClient(follow_redirects=True) as client:
                 return await CrossrefSearch(client).search_title(
@@ -1027,7 +1039,7 @@ async def run_literature_search(
 
     def mark_exact_titles(records):
         normalized = _normalized_academic_title(query)
-        exact_title_keys.update(paper_identity(paper) for paper in records
+        exact_title_keys.update(record_identity(paper) for paper in records
                                 if known_title_papers or _normalized_academic_title(paper.title) == normalized)
 
     def preview_rows(records):
@@ -1038,7 +1050,7 @@ async def run_literature_search(
         cached = manager.local_index.get_papers_by_identity(records) if manager.local_index else {}
         indexed = []
         for paper in records:
-            old = cached.get(paper_identity(paper))
+            old = cached.get(record_identity(paper))
             if (old and not paper.abstract and old.abstract
                     and _cached_abstract_matches_title(paper.title, old.abstract)):
                 paper.abstract = old.abstract
@@ -1057,7 +1069,7 @@ async def run_literature_search(
         for row in preview_candidates:
             # A later evidence verdict can withdraw a previously visible match.
             current = dict(row, relevance_assessment=dict(row["relevance_assessment"] or {}),
-                           exact_title_match=paper_identity(row) in exact_title_keys)
+                           exact_title_match=record_identity(row) in exact_title_keys)
             reviewer.apply(current)
             indexed.append(current)
         selected, excluded = _select_academic_search_results(indexed, limit=None, strict_core=True)
@@ -1080,8 +1092,8 @@ async def run_literature_search(
         # Preserve the same field precedence as the ordinary final source merge.
         shared = [p for p in source_records if title_identities.find(p) is not None] if title_records else []
         if shared:
-            keys = {paper_identity(p) for p in shared}
-            separate = [row for row in source_rows if paper_identity(row) not in keys]
+            keys = {record_identity(p) for p in shared}
+            separate = [row for row in source_rows if record_identity(row) not in keys]
             merged = manager._merge_results(deepcopy(shared), deepcopy(title_records))
             preview_candidates = separate + preview_rows(merged)
         else:
@@ -1124,6 +1136,8 @@ async def run_literature_search(
             arxiv_timeout_seconds=10,
             # UI 和 E2E 共用召回额度；不改变 SearchManager 的默认值或资讯采集策略。
             per_source_limits=academic_source_limits,
+            # The shared index also schedules unscoped background refreshes.
+            use_local_index=not strict_sources,
         )
         if manager.local_index:
             manager.local_index.register_harvest_query(query)
@@ -1139,9 +1153,12 @@ async def run_literature_search(
             reviewer.on_reviewed = publish_preview
             exact_title_task.add_done_callback(publish_title_results)
         journal_recall_keys: set[str] = set()
-        candidate_metadata_sources = {"openalex", "openaire"}
-        final_metadata_sources = {"pubmed"}
-        slow_abstract_sources = {"publisher_landing", "oa_pdf_discovery"}
+        def metadata_sources(*providers):
+            return set(providers).intersection(sources) if strict_sources else set(providers)
+
+        candidate_metadata_sources = metadata_sources("openalex", "openaire")
+        final_metadata_sources = metadata_sources("pubmed")
+        slow_abstract_sources = metadata_sources("publisher_landing", "oa_pdf_discovery")
         from nodes.literature.tools.filter import compute_relevance_score
 
         finish_stage("strategy_ready")
@@ -1297,6 +1314,7 @@ async def run_literature_search(
         finish_stage("source_search")
         title_join_started = time.perf_counter()
         report("exact_title", "正在按原始输入执行精确标题检索")
+        title_error = None
         try:
             title_results, title_error = await exact_title_task
             mark_exact_titles(title_results)
@@ -1309,6 +1327,7 @@ async def run_literature_search(
                 **({"error_type": title_error} if title_error else {}),
             )
         except Exception as exc:
+            title_error = type(exc).__name__
             report(
                 "exact_title",
                 f"原始标题检索暂不可用：{type(exc).__name__}",
@@ -1326,7 +1345,7 @@ async def run_literature_search(
                 except (TypeError, ValueError):
                     return True  # Preserve unknown years for explicit evidence review.
             merged_papers = [paper for paper in merged_papers if within_year(paper)]
-        unique = {paper_identity(paper): paper for paper in merged_papers if paper_identity(paper)}
+        unique = {key: paper for paper in merged_papers if (key := record_identity(paper))}
         # Index 级复用：主题查询候选来自远程，完整标题查询可直接定位库内记录。
         # 其余本地论文只按身份补字段，不添加候选。
         local_index_hits = 0
@@ -1409,7 +1428,7 @@ async def run_literature_search(
         obvious_missing = []
         fallback_missing = []
         for key, paper in unique.items():
-            if key in local_index_hit_keys:
+            if not candidate_metadata_sources or key in local_index_hit_keys:
                 continue
             # 摘要用于相关度判断；作者、年份、期刊和链接用于完整 Index 展示。
             # 任一核心字段缺失都进入补齐池，不因检索源已经返回标题而假装完整。
@@ -1538,7 +1557,7 @@ async def run_literature_search(
             key = (str(indexed.get("doi") or "").strip().lower()
                    or "title:" + " ".join(str(indexed.get("title") or "").lower().split()))
             raw_paper = unique.get(key)
-            if key in local_index_hit_keys:
+            if key in local_index_hit_keys or not (final_metadata_sources or slow_abstract_sources):
                 continue
             if not raw_paper or not str(getattr(raw_paper, "doi", "") or "").strip():
                 continue
@@ -1555,11 +1574,11 @@ async def run_literature_search(
             )
             # 所有最终缺摘要论文都只调用一次 PubMed。若某篇此前未进入候选补齐，
             # 再补做一次 OpenAlex/OpenAIRE；已处理过的 DOI 不重复。
-            final_fast_targets = list(final_missing_targets)
+            final_fast_targets = list(final_missing_targets) if final_metadata_sources else []
             final_candidate_targets = [
                 paper
                 for paper in final_missing_targets
-                if ((str(getattr(paper, "doi", "") or "").strip().lower()
+                if candidate_metadata_sources and ((str(getattr(paper, "doi", "") or "").strip().lower()
                      or "title:" + " ".join(
                          str(getattr(paper, "title", "") or "").lower().split()
                      )) not in candidate_enriched_keys)
@@ -1578,7 +1597,7 @@ async def run_literature_search(
                 manager._enrich_metadata_cross_source(
                     final_fast_targets, final_metadata_sources
                 )
-            ]
+            ] if final_fast_targets else []
             if final_candidate_targets:
                 fast_jobs.append(
                     manager._enrich_metadata_cross_source(
@@ -1599,7 +1618,7 @@ async def run_literature_search(
             # 出版商落地页和 OA PDF 只服务最终展示结果；每个 DOI 在本轮仅进入一次。
             final_slow_targets = [
                 paper for paper in final_missing_targets
-                if not str(getattr(paper, "abstract", "") or "").strip()
+                if slow_abstract_sources and not str(getattr(paper, "abstract", "") or "").strip()
             ]
             slow_status = "success"
             if final_slow_targets:
@@ -1673,13 +1692,10 @@ async def run_literature_search(
             manager.local_index.record_paper_translations(papers)
 
         finish_stage("title_translation")
-        if manager.local_index and hasattr(manager.local_index, "hydrate_translations"):
-            manager.local_index.hydrate_translations(papers)
-            manager.local_index.record_paper_translations(papers)
 
         # 学术搜索只获取 Index，但仍创建统一的三要素目录；paper/figure 明确标记为
         # 本流程未尝试，交给七天一次的后台补齐任务处理。
-        if papers:
+        if papers and not strict_sources:
             try:
                 from core.paths import literature_papers_dir
                 from nodes.literature.tools.archive_papers import archive_indexes_only
@@ -1709,7 +1725,7 @@ async def run_literature_search(
             source_counts[source] = source_counts.get(source, 0) + 1
         exclusion_counts: dict[str, int] = {}
         exclusion_samples: dict[str, list[dict[str, Any]]] = {}
-        ranks = {paper_identity(p): i for i, p in enumerate(papers, 1)}
+        ranks = {record_identity(p): i for i, p in enumerate(papers, 1)}
         if screening is not None:
             zh = strategy.get("core_concepts_zh") or []
             screening.update(planner_groups=strategy.get("planner_groups", {}),
@@ -1724,7 +1740,7 @@ async def run_literature_search(
                 strict_core=bool(search_plan),
             )
             if screening is not None:
-                row = screening_record(candidate, reason, ranks.get(paper_identity(candidate)))
+                row = screening_record(candidate, reason, ranks.get(record_identity(candidate)))
                 screening["records"].append(row)
             if reason:
                 exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
@@ -1805,4 +1821,33 @@ async def run_literature_search(
         if diagnostics.get("direct_query"):
             warnings.append({"code": "query_plan_unavailable", "detail": "Used the original query without claiming a bilingual translation.",
                              "query_provenance": diagnostics["query_provenance"]})
-        return {"query": query, "search_plan": public_plan, "decomposed_queries": queries, "papers": papers, "total": len(papers), "candidate_count": len(scored_papers), "excluded_low_relevance": low_relevance_count, "minimum_relevance": _ACADEMIC_SEARCH_MIN_RELEVANCE, "required_core_terms": _academic_core_terms(queries[0]), "source_counts": source_counts, "requested_sources": sorted(sources), "attempted_sources": sorted({s for a in audits for s in a.get("attempted_sources", [])}), "unavailable_sources": sorted({s for a in audits for s in a.get("unavailable_sources", [])}), "warnings": warnings, "from_cache": all(bool(a.get("from_cache")) for a in audits) if audits else False, "search_mode": "remote", "timings": timings, "strategy_diagnostics": {k:v for k,v in diagnostics.items() if k != "started_at"}, "continuation": {"version":1,"query":query_key(query),"pagination_scope":pagination_scope,"groups":next_groups, **({"per_category_limit":category_limit,"accepted":accepted} if category_limit else {})} if next_groups else None}
+        # A provider can fail on one query and answer another. Keep individual
+        # warnings, and reserve "unavailable" for sources with no successful call.
+        attempted, unavailable, completed = set(), set(), set()
+        if title_requested:
+            attempted.add("crossref")
+            (unavailable if title_error else completed).add("crossref")
+        for audit in audits:
+            tried = set(audit.get("attempted_sources") or [])
+            failed = set(audit.get("unavailable_sources") or [])
+            attempted.update(tried)
+            unavailable.update(failed)
+            completed.update(tried - failed)
+            journal_status = audit.get("journal_recall", {}).get("status")
+            if journal_status in {"ok", "error"}:
+                attempted.add("crossref")
+                (completed if journal_status == "ok" else unavailable).add("crossref")
+        return {
+            "query": query, "search_plan": public_plan, "decomposed_queries": queries,
+            "papers": papers, "total": len(papers), "candidate_count": len(scored_papers),
+            "excluded_low_relevance": low_relevance_count, "minimum_relevance": _ACADEMIC_SEARCH_MIN_RELEVANCE,
+            "required_core_terms": _academic_core_terms(queries[0]), "source_counts": source_counts,
+            "requested_sources": sorted(sources), "attempted_sources": sorted(attempted),
+            "unavailable_sources": sorted(unavailable - completed), "warnings": warnings,
+            "from_cache": bool(audits) and all(bool(a.get("from_cache")) for a in audits),
+            "search_mode": "remote", "timings": timings,
+            "strategy_diagnostics": {k: v for k, v in diagnostics.items() if k != "started_at"},
+            "continuation": {"version": 1, "query": query_key(query), "pagination_scope": pagination_scope,
+                             "groups": next_groups, **({"per_category_limit": category_limit, "accepted": accepted}
+                                                       if category_limit else {})} if next_groups else None,
+        }

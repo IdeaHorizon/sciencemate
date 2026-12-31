@@ -17,7 +17,7 @@ from core.planned_task_proposal import (
     ProposalPending,
     TaskProposal,
 )
-from core.prereg_commitments import parse_questions
+from core.prereg_commitments import declared_question_ids
 from core.state import State
 from core.task_contract import PreregAssignmentUnresolved, resolve_exact_prereg
 from core.tool_registry import ToolDefinition, register_tool
@@ -71,7 +71,7 @@ async def publish_planned_task_proposal(
             state, research_plan_artifact_id, workflow_version, workflow_content_hash
         )
         plan_record = workflow.read(state, artifact_type="research_plan", frozen=False)
-        questions = parse_questions(prereg_record["content"])
+        questions = declared_question_ids(prereg_record)
         stats = {}
         rows = parse_task_rows_for_science(plan_record["content"], stats=stats)
         steps = {row.step_id for row in rows}
@@ -87,6 +87,18 @@ async def publish_planned_task_proposal(
         for raw in planned_tasks or []:
             if not isinstance(raw, dict):
                 raise ProposalPending("proposal_invalid", "Each planned task must be a JSON object")
+            if not questions or not raw.get("question_ids"):
+                raise ProposalPending(
+                    "question_mapping_invalid",
+                    (
+                        "Choose at least one ID from available_questions."
+                        if questions else
+                        "Select a frozen protocol with declared questions or freeze a revision. "
+                        "Use ### Q1 under ## Research Questions or question_ids in metadata."
+                    ),
+                    available_questions=sorted(questions),
+                    prereg=prereg.as_dict(),
+                )
             if "declaration" in raw:
                 raise ProposalPending("proposal_invalid", "Select a test_id. Core supplies the declaration.")
             if "test_id" in raw:

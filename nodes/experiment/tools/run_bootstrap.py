@@ -629,8 +629,8 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
     env = (established.get("envelope") or {}).get("limits") or {}
     if env:
         lines.append("- 资源上限：" + "、".join(f"{k}≤{v}" for k, v in sorted(env.items())))
-    lines.append("- 外部提交由 Core 核对授权。SSH 预告 unattended_would_deny 时，说明资源名称和 ID，请在交互模式批准单次或本会话同范围提交。"
-                 "已有匹配授权走 submit_job，不要换工具绕过拒绝。连接改绑后须恢复原连接查询旧作业，不要重投。")
+    lines.append("- SSH 新作业沿用 Core 的项目授权。project_bound 或已有匹配授权时直接用 submit_job。预告 unattended_would_deny 时说明资源名称和 ID，请在交互模式批准单次或本会话同范围提交。"
+                 "不要换工具绕过拒绝。连接改绑后须恢复原连接查询旧作业，不要重投。")
     try:
         try:
             from .remote_admission import isolation_disclosure

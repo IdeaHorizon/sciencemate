@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from core import issue_review, research_claims
+from core import issue_review, research_claims, research_target
 from core.artifact_provenance import true_producer
 from core.closure import session_evidence
 from core.continuous_research import current_replan, enabled, next_step
@@ -44,6 +44,8 @@ def review_assignment(state, inputs):
     task = str(inputs.get("task") or inputs.get("research_question") or "")
     question = _REVIEW_QUESTION + "\n本会话最近的取证记录仅供查证。\n" + json.dumps(attempts, ensure_ascii=False)
     if enabled(state):
+        if objective := research_target.brief(state):
+            question += "\n" + objective
         if guidance := research_claims.check(state)[1]:
             question += "\n" + guidance
         if state.hook_state.get("_scoped_evidence_reviews"):
@@ -137,6 +139,15 @@ def record_review(state, launch, result, goal):
         if hold or meta.get("article_hold") or binding != meta.get("question_binding"):
             state.append_transcript("manuscript_waiting_for_questions", detail=hold or "委托中的研究判断已改变")
             return
+        proof, problem = research_target.coverage(state, meta)
+        if not problem and launch.get("research_target_binding") != research_target.binding(state):
+            problem = "委托的核心检验已改变，不能沿用原成文复核。"
+        if problem:
+            report["article_hold"] = problem
+            state.append_transcript("manuscript_waiting_for_target", detail=problem)
+            return
+        if proof:
+            review["research_target"] = proof
         review["questions"] = binding
         pins, pending = issue_review.coverage(state, pin)
         if pending:
@@ -159,6 +170,9 @@ def _current_review(state, attempts):
         if enabled(state):
             binding, hold = research_claims.check(state, record["metadata"])
             if hold or binding != review.get("questions") or binding != record["metadata"].get("question_binding"):
+                return
+            proof, problem = research_target.coverage(state, record["metadata"])
+            if problem or proof != review.get("research_target"):
                 return
             pins, pending = issue_review.coverage(state, review["report"])
             if pending or pins != review.get("issues", {}):
@@ -221,7 +235,17 @@ def before_manuscript(state, inputs, *, resume_run_id=None, read_only=False):
             from core.scoped_review import apply_to_article
             if hold := apply_to_article(state, pin, inputs):
                 return hold
+        if state.hook_state[_REVIEW].get("research_target"):
+            # The author must put the actual primary sources before independent review.
+            task = str(inputs.get("task") or "")
+            guidance = ("核对当前委托及其核心问题。整稿要说明这些问题的检验条件、结果和反例，"
+                        "独审需把主张核对到对应的原始确认材料。" + research_target.brief(state))
+            if guidance not in task:
+                inputs["task"] = task + "\n" + guidance
         refs = inputs.get("scientific_assessment_refs") or []
+        if not isinstance(refs, list) and research_target.required(state):
+            return dict(status="error", error_code="invalid_assessment_references", child_started=False,
+                        error="scientific_assessment_refs 必须是复核原件引用列表。")
         if isinstance(refs, list):
             selected = list(refs)
             for item in (pin, *state.hook_state[_REVIEW].get("issues", {}).values()):
@@ -231,7 +255,9 @@ def before_manuscript(state, inputs, *, resume_run_id=None, read_only=False):
         return
     gaps = _gaps(attempts)
     pending = issue_review.coverage(state)[1] if enabled(state) else []
-    question_advice = research_claims.check(state)[1] if enabled(state) else ""
+    question_advice = ""
+    if enabled(state):
+        question_advice = research_target.coverage(state)[1] or research_claims.check(state)[1]
     state.append_transcript("manuscript_waiting_for_evidence", gaps=gaps)
     return dict(
         status="error", error_code="unresolved_research_evidence", child_started=False,
@@ -239,6 +265,6 @@ def before_manuscript(state, inputs, *, resume_run_id=None, read_only=False):
         error="暂缓整稿。缺少针对当前证据的成文复核。" + question_advice
               + ("先处理 issue_gaps 中影响主张的具体问题，保留原件并用 issue_reviews 对应复核。" if pending else "")
               + (next_step(state) or RESEARCH_FIRST)
-              + "有实质结果后，携主张、相关工作与原始材料派 analysis，传 reconsider_direction=true，"
-                "由它判断是否值得成文并记录 manuscript_case。沿用实际结论，不能要求它放行。",
+              + "先采取能改变判断的行动。仅在核心贡献已有实质证据时，携主张、相关工作与原始材料"
+                "另派 analysis，传 manuscript_review=true，由它独立判断成文价值。相同依据勿重复申请。",
     )

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
+import { refreshRemoteConnection } from "@/lib/query/remote-connection";
 import { canReuseRemoteLogin, retryRemoteOperation, type RemoteServer, type RemoteServerInput } from "@/lib/remote-runtime";
 import { Button } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
@@ -23,6 +24,9 @@ export function RemoteServerForm({ server, onDone, onCancel }: {
   const cache = useQueryClient();
   const [form, setForm] = useState<RemoteServerInput>(() => server
     ? { ...EMPTY, ...server, server_id: server.id } : EMPTY);
+  // A temporary edit of the method/key must not silently change the original
+  // identity's opt-in, nor should that choice transfer to a different login.
+  const [savedPreference, setSavedPreference] = useState(!!server?.remember_secret);
   const [operationId, setOperationId] = useState<string | null>(null);
   const options = useQuery({ queryKey: qk.remoteSSHOptions(), queryFn: () => api.remoteSSHOptions() });
   const start = useMutation({
@@ -43,22 +47,19 @@ export function RemoteServerForm({ server, onDone, onCancel }: {
 
   useEffect(() => {
     if (outcome?.phase === "ready" && outcome.server) {
-      void cache.invalidateQueries({ queryKey: qk.remoteServers(), exact: true });
-      void cache.invalidateQueries({ queryKey: qk.remoteVersion(outcome.server.id) });
-      void cache.invalidateQueries({ queryKey: qk.runtimeModels(outcome.server.id) });
-      void cache.invalidateQueries({ queryKey: qk.runtimeModelRoles(outcome.server.id) });
-      void cache.invalidateQueries({ queryKey: qk.projects() });
+      void refreshRemoteConnection(cache, outcome.server.id);
       onDone(outcome.server);
     }
   }, [outcome, cache, onDone]);
 
   const saved = canReuseRemoteLogin(server, form);
+  const remember = saved ? savedPreference : form.remember_secret;
   const savedHint = saved ? t({
     zh: "留空沿用已保存的凭据", en: "Leave blank to use the saved credential",
   }) : undefined;
   const connect = (fingerprint?: string) => {
     setOperationId(null);
-    start.mutate({ ...form, use_saved_secret: saved, ...(fingerprint ? { fingerprint } : {}) });
+    start.mutate({ ...form, remember_secret: remember, use_saved_secret: saved, ...(fingerprint ? { fingerprint } : {}) });
   };
 
   return <form className="runtime-connection-form" onSubmit={(event) => { event.preventDefault(); connect(); }}>
@@ -100,10 +101,12 @@ export function RemoteServerForm({ server, onDone, onCancel }: {
         <input type="password" required={!saved} placeholder={savedHint} autoComplete="off" value={form.password}
           onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>}
       {form.auth_method !== "config" && <label className="runtime-check">
-        <input type="checkbox" checked={form.remember_secret} onChange={(event) => setForm({ ...form, remember_secret: event.target.checked })} />
+        <input type="checkbox" checked={remember} onChange={(event) => saved
+          ? setSavedPreference(event.target.checked)
+          : setForm({ ...form, remember_secret: event.target.checked })} />
         {t({ zh: "在本机加密记住密码或密钥口令，便于下次自动连接", en: "Remember the password or passphrase encrypted on this computer for automatic reconnection" })}
       </label>}
-      {form.auth_method !== "config" && !form.remember_secret && <small>{saved
+      {form.auth_method !== "config" && !remember && <small>{saved
         ? t({ zh: "连接成功后将删除已保存的凭据。", en: "A successful connection will remove the saved credential." })
         : t({ zh: "仅本次使用。重启后可能需要重新输入。", en: "For this session only. You may need to sign in after restarting." })
       }</small>}

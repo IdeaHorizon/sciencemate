@@ -517,6 +517,66 @@ async def _long_running_watch(state, tool_name: str, kwargs: dict) -> None:
             pass
 
 
+def _dispatch_refusal(state, tool_name: str, kwargs: dict, *, hosts=None) -> dict | None:
+    """Check live control state before preflight and again at the actual dispatch."""
+    from core import cancellation, research_isolation
+    from core.session_inbox import awaiting_direction
+
+    cancellation.check(f"tool:{tool_name}")
+    science = getattr(state, "science_goal", None)
+    if science and science.halted:
+        return {"status": "blocked", "error_code": "science_goal_paused",
+                "error": "Research was paused before dispatch.", "executed": False}
+    if science and science.needs_refresh:
+        return {"status": "blocked", "error_code": "science_goal_amended",
+                "error": "New user input arrived. Refresh the context before acting.",
+                "executed": False}
+    if conflicts := research_isolation.blocking_calls(state, tool_name, kwargs, hosts=hosts):
+        # The event preview preserves only the error envelope. Keep a concrete
+        # lookup key there even if the full list of operations gets truncated.
+        operations = [item.describe() for item in conflicts]
+        first = operations[0]
+        return {
+            "status": "error",
+            "error_code": "unconfirmed_tool_outcome",
+            "executed": False,
+            "error": research_isolation.NOTICE if research_isolation.active(state) else (
+                "An earlier action has an unconfirmed outcome. Only observation is allowed "
+                "until it is reconciled."
+            ),
+            "recovery": (
+                f"共 {len(operations)} 项结果待确认。请先查看运行 {first['run_id']} 中 "
+                f"{first['tool_name']} 调用 {first['tool_call_id']} 的执行记录和输出，"
+                "核对前不要重复提交。"
+            ),
+            "unconfirmed_calls": {item.call_id: item.tool for item in conflicts},
+            "blocking_operations": operations,
+        }
+    if awaiting_direction(state) and not is_read_only(tool_name, kwargs):
+        return dict(status="deferred", executed=False, reason="direction_refresh_required",
+                    note="用户已补充要求。核对最新指令后再决定下一步。")
+    definition = get_tool(tool_name)
+    if not definition or not definition.required_runtime_capability:
+        return None
+    from core.runtime_capabilities import capability_absence_reason, has_runtime_capability
+
+    capability = definition.required_runtime_capability
+    if has_runtime_capability(state, capability):
+        return None
+    try:
+        state.append_transcript("runtime_capability_denied", tool_name=tool_name,
+                                required_capability=capability)
+    except Exception:
+        log.debug("could not record capability denial for %s", tool_name, exc_info=True)
+    return {
+        "status": "error",
+        "executed": False,
+        "error_code": _errs.CAPABILITY_DENIED,
+        "error": f"工具 {tool_name!r} 在本次运行里不可用：" + capability_absence_reason(capability),
+        "required_runtime_capability": capability,
+    }
+
+
 async def _await_owned(tool_name: str, executor, state, kwargs: dict):
     """One call owns its result and cancellation until it actually returns.
 
@@ -529,17 +589,27 @@ async def _await_owned(tool_name: str, executor, state, kwargs: dict):
     try:
         from core.job_wait import cancellable
 
+        async def dispatch():
+            # Recheck after every wait, including the workspace mutation lock.
+            # This also covers a call resumed from an earlier approval card.
+            from core import research_isolation
+
+            hosts = await research_isolation.remote_hosts(state, tool_name, kwargs)
+            if refusal := _dispatch_refusal(state, tool_name, kwargs, hosts=hosts):
+                return refusal
+            return await executor(state=state, **kwargs)
+
         async def invoke():
             definition = get_tool(tool_name)
             if definition and (definition.replayable_read or definition.workspace_access == "none"):
-                return await executor(state=state, **kwargs)
+                return await dispatch()
             from core.workspace_runtime import mutation
             async with mutation(state):
                 if _shared_file_write(state, tool_name):
                     from core.project_workspace import observe_shared_file_write
                     with observe_shared_file_write(state, tool_name):
-                        return await executor(state=state, **kwargs)
-                return await executor(state=state, **kwargs)
+                        return await dispatch()
+                return await dispatch()
         return await cancellable(state, invoke())
     except (RunCancelled, asyncio.CancelledError):
         from core import job_wait
@@ -652,23 +722,8 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     from core import secrets as _secrets
 
     tool_name = canonical_tool_name(tool_name)
-    _cancel.check(f"tool:{tool_name}")
-    science = getattr(state, "science_goal", None)
-    if science and science.halted:
-        return {"status": "blocked", "error_code": "science_goal_paused",
-                "error": "Research was paused before dispatch.", "executed": False}
-    if science and science.needs_refresh:
-        return {"status": "blocked", "error_code": "science_goal_amended",
-                "error": "New user input arrived. Refresh the context before acting.",
-                "executed": False}
-    from core import research_isolation
-    if (research_isolation.blocked(state, tool_name, kwargs)
-            or await research_isolation.remote_alias_conflict(state, tool_name, kwargs)):
-        pending = getattr(state, "hook_state", {}).get("_unconfirmed_tool_calls")
-        return {"status": "error", "error_code": "unconfirmed_tool_outcome",
-                "error": (research_isolation.NOTICE if research_isolation.active(state) else
-                          "An earlier action has an unconfirmed outcome. Only observation is allowed until it is reconciled."),
-                "unconfirmed_calls": pending, "executed": False}
+    if refusal := _dispatch_refusal(state, tool_name, kwargs):
+        return refusal
     # 写边界的墙在 spawn 那一刻（core/sandbox.py）；这里只是事后见证的「调用前
     # 拍照」。拍照崩了（gitdir 指针坏、git 超时……）不构成拒绝派发的理由 ——
     # 从前这里 fail-closed，见证器一故障整条 run 的每次工具调用都 GUARD_FAILED。
@@ -749,29 +804,30 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     # 每工具每 run 只附一次：教训念第二遍不产生价值，只挤占上下文。
     try:
         from core import memory as _memory
-        addressed = [e for e in _memory.manual_entries(state) if tool_name in e.tools]
+        addressed = _memory.manual_entries(state, tool=tool_name)
         if addressed and isinstance(result, dict):
             recovered = _memory.record_tool_recovery(state, tool_name, result, addressed)
-            if recovered:
+            if recovered and "memory_correction" not in result:
                 result = {**result, "memory_correction": {
                     "withdrawn_entries": recovered, "reason": "tool_succeeded",
                     "note": "本次调用成功，原先关于这个工具总会失败的断言不再适用。",
                 }}
+            if recovered:
                 addressed = [e for e in addressed if e.entry_id not in recovered]
-        signature = [(e.entry_id, e.revision) for e in addressed]
+        from core.memory_delivery import TOOL_BRIEF_FIELD, tool_briefing
+
+        signature = [[e.entry_id, e.revision] for e in addressed]
         _seen = state.hook_state.get("_tool_brief_sent")
         if not isinstance(_seen, dict):
             _seen = {}
             state.hook_state["_tool_brief_sent"] = _seen
         # JSON-native watermark survives executor restart and detects revisions.
-        signature = [list(item) for item in signature]
-        if _seen.get(tool_name) != signature and isinstance(result, dict):
-            from core.memory_delivery import tool_briefing
-
-            brief = tool_briefing(state, tool_name)
+        if (getattr(state, "_manual_hints", True) and isinstance(result, dict)
+                and TOOL_BRIEF_FIELD not in result and _seen.get(tool_name) != signature):
+            brief = tool_briefing(state, tool_name, entries=addressed)
             _seen[tool_name] = signature
             if brief:
-                result = {**result, "memory_note_on_this_tool": brief}
+                result = {**result, TOOL_BRIEF_FIELD: brief}
     except Exception as exc:                     # 送达失败不该拖垮工具调用
         log.debug("tool briefing failed for %s: %s", tool_name, exc)
 
@@ -1065,31 +1121,6 @@ async def _execute_dispatch(tool_name: str, state, /, **kwargs: Any) -> dict[str
         return {"status": "error", "error_code": _errs.NOT_REGISTERED,
                 "error": f"工具 {tool_name!r} 未注册。"}
     definition = _REGISTRY.tools.get(tool_name)
-    if definition and definition.required_runtime_capability:
-        from core.runtime_capabilities import has_runtime_capability
-
-        if not has_runtime_capability(state, definition.required_runtime_capability):
-            from core.runtime_capabilities import capability_absence_reason
-
-            try:
-                state.append_transcript(
-                    "runtime_capability_denied",
-                    tool_name=tool_name,
-                    required_capability=definition.required_runtime_capability,
-                )
-            except Exception:
-                pass
-            return {
-                "status": "error",
-                "error_code": _errs.CAPABILITY_DENIED,
-                # 原因由能力自己说 —— 从前这里写死"当前生产 run 未授权"，
-                # 对模型角色那类能力是句错话（它跟"生产/测试"无关）。
-                "error": (
-                    f"工具 {tool_name!r} 在本次运行里不可用："
-                    + capability_absence_reason(definition.required_runtime_capability)
-                ),
-                "required_runtime_capability": definition.required_runtime_capability,
-            }
     # ── 缺必填参数：当场说清楚，别让裸 TypeError 冒到模型面前 ──────────────
     # `_request_human_input() missing 1 required positional argument: 'question'`
     # 对模型是三重无用：它不认识内部函数名、不知道工具叫什么、更不知道这个工具

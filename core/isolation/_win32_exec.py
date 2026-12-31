@@ -261,6 +261,17 @@ def _label(raw: bytes) -> tuple[int, int]:
     raise OSError("unsupported mandatory integrity descriptor")
 
 
+class _IntegrityFailure(OSError):
+    """Keep the failing API and object when a native call has no filename."""
+
+    def __init__(self, operation, path):
+        code = ctypes.get_last_error()
+        error = ctypes.WinError(code)
+        self.details = {"operation": operation, "path": os.fspath(path), "winerror": code}
+        hint = (" Check this object's permissions before retrying." if code == 5 else "")
+        super().__init__(f"{operation}: {error}{hint} Object: {path!r}")
+
+
 class _Integrity:
     """One descriptor at a time. Inheritance applies to future children.
 
@@ -286,8 +297,7 @@ class _Integrity:
         buf = ctypes.create_string_buffer(512)
         size = wintypes.DWORD()
         if not self.a.GetFileSecurityW(path, _LABEL, buf, len(buf), size):
-            error = ctypes.WinError(ctypes.get_last_error())
-            raise OSError(f"Cannot read mandatory label for {path!r}: {error}") from error
+            raise _IntegrityFailure("GetFileSecurityW", path)
         return _label(buf[:size.value])
 
     def read_batch(self, batch):
@@ -320,7 +330,7 @@ class _Integrity:
         # relabeling an alias of another file, or changing an ancestor's ACL.
         handle = self.k.CreateFileW(path, 0x80, 3, None, 3, 0x02200000, None)
         if handle in (None, V(-1).value):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _IntegrityFailure("CreateFileW", path)
         after = None
         error = None
         try:
@@ -331,7 +341,7 @@ class _Integrity:
             if observed is not None and self.read(path) != observed:
                 raise OSError(f"Integrity changed during inspection: {path!r}")
             if not self.a.SetFileSecurityW(path, _LABEL, self.descriptor(target, directory)):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _IntegrityFailure("SetFileSecurityW", path)
             after = self.read(path)
             if after != (target, 3 if directory else 0):
                 raise OSError(f"Integrity readback failed for {path!r}: {after}")
@@ -587,13 +597,16 @@ def run(spec: dict, argv: list[str]) -> int:
             _hold_input(k, inputs, path)
         access = _Integrity(k, a)
         access.journal = inputs.enter_context(_journal_stream())
+        receipt = {"op": "integrity_preflight", "wait_seconds": acquired - start}
         try:
             _apply_layers(access, rules, files)
         except OSError as exc:
+            receipt["failure"] = (exc.details if isinstance(exc, _IntegrityFailure) else {
+                "operation": "inspect", "path": exc.filename, "winerror": getattr(exc, "winerror", None),
+            })
             raise OSError(f"integrity preflight failed before payload start: {exc}") from exc
         finally:
-            _journal({"op": "integrity_preflight",
-                      "wait_seconds": acquired - start, "check_seconds": time.monotonic() - acquired,
+            _journal({**receipt, "check_seconds": time.monotonic() - acquired,
                       "checked": access.seen, "changed": access.changed}, access.journal)
         job = _make_job(k, memory_bytes=int(spec.get("memory_bytes") or 0),
                         pids=int(spec.get("pids") or 0))

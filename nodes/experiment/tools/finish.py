@@ -39,7 +39,7 @@ try:
     from . import comparison_attribution as _comparison_attribution
     from . import delivery_transaction as _delivery_transaction
     from . import ledger as _ledger
-    from . import finish_findings
+    from . import finish_findings, mpi_runtime
     from .network_observations import network_note
     from . import obligations as _obligations
     from . import run_bootstrap as _run_bootstrap
@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import comparison_attribution as _comparison_attribution  # type: ignore
     from tools import delivery_transaction as _delivery_transaction  # type: ignore
     from tools import ledger as _ledger  # type: ignore
-    from tools import finish_findings  # type: ignore
+    from tools import finish_findings, mpi_runtime  # type: ignore
     from tools.network_observations import network_note  # type: ignore
     from tools import obligations as _obligations  # type: ignore
     from tools import run_bootstrap as _run_bootstrap  # type: ignore
@@ -472,8 +472,10 @@ def direct_content_observations(state):
     """No report or checker execution. Read bounded, already designated outputs only."""
     methods = [m for m in _obligations.frozen(state) if m["required"] and m["kind"] == "file"
                and {"json_equals", "json_value", "content_error"}.intersection(m)]
-    assignment = task_criteria.assignment(_obligations.task_source(state))
-    if not methods and not assignment:
+    source = _obligations.task_source(state)
+    assignment = task_criteria.assignment(source)
+    condition = task_criteria.mpi_condition(source)
+    if not methods and not assignment and not condition:
         return None
     records = _ledger.open_ledger(state, write=False).records()
     view = _OutputView(records)
@@ -491,7 +493,10 @@ def direct_content_observations(state):
                          "path": info.get("path"), "sha256": (info.get("identity_now") or {}).get("sha256"),
                          "status": content_verification.comparison_status(content),
                          "fields": content.get("failed_pointers", []), "reason": content.get("reason")})
-    return {"observed": findings, "not_read": len(methods) + len(literals) - len(selected)}
+    result = {"observed": findings, "not_read": len(methods) + len(literals) - len(selected)}
+    if condition:
+        result["execution_condition"] = mpi_runtime.assess_world(condition, records, observed, methods)
+    return result
 
 
 def _record_identity_discontinuities(led: _ledger.Ledger, checks: list[dict[str, Any]]) -> None:
@@ -1964,6 +1969,8 @@ def _adapt_settled_result(
         result["report_copy"] = sealed["report_copy"]
     delivery = result.get("delivery")
     if isinstance(delivery, dict):
+        if delivery.get("outcome") == "partial":
+            result["verification_followup"] = finish_findings.verification_followup(sealed)
         result.update({
             "outcome": delivery.get("outcome"),
             "declared_outcome": delivery.get("outcome"),
@@ -2208,11 +2215,16 @@ def _record_core_delivery(state: Any, result: dict[str, Any]) -> None:
         field = "/evaluation" if has_details else "/delivery"
         # Pure field-check failures are explained by the scope itself. Other
         # evidence, such as a disputed claim, also needs the sibling records.
-        if concerns and not result.get("report_copy") and counts.keys() <= {"failed_checks", "unverified"}:
+        followup = result.get("verification_followup")
+        if (concerns and not result.get("report_copy") and not followup
+                and counts.keys() <= {"failed_checks", "unverified"}):
             field = "/evaluation/evidence_scope"
+        example = finish_findings.evidence_notice(counts)
+        if followup:
+            example = "。".join(filter(None, (example, followup)))
         findings = {
             "counts": finish_findings.handoff_counts(delivery, counts, concerns),
-            "example": finish_findings.evidence_notice(counts) or delivery.get("summary"),
+            "example": example or delivery.get("summary"),
             "pending": delivery.get("next_step"),
             "artifact_id": (result.get("artifact_ids") or {}).get("clean_results"),
             "field": field,
@@ -2364,10 +2376,20 @@ async def _seal_finish(
             evaluation.get("task_verification") or {"requirements": []}, evaluation.get("checks", []),
             evaluation.get("claim_evidence"), previous)
         records = led.records()
+        condition = task_criteria.mpi_condition(evaluation["task_verification"].get("source_task"))
+        if finding := mpi_runtime.assess_world(condition, records, evaluation["checks"], evaluation["obligations"]):
+            scope = evaluation["evidence_scope"]
+            scope["execution_condition"] = finding
+            if finding["status"] != "matched":
+                scope["concerns"].insert(0, {"reason": "mpi_world_" + finding["status"],
+                                             "limits_claim": True, "detail": finding["detail"]})
+                scope["claims_unconfirmed"] += 1
         comparison_audit = _comparison_attribution.audit_comparisons(comparisons, records)
         evaluation["comparison_attribution"] = comparison_audit
         authority = _project_authority(records)
         merged_limitations = list(limitations or [])
+        if outcome != "success" and finding and finding["status"] != "matched":
+            merged_limitations.append(finding["detail"] + "。保留已有结果，核对原作业的进程编号、通信组大小与集合通信。")
         for disclosure in comparison_audit.get("disclosures") or []:
             if disclosure not in merged_limitations:
                 merged_limitations.append(disclosure)
@@ -2436,11 +2458,13 @@ async def _seal_finish(
                 label = "有执行未成功，其他动作的结果不能确认原任务已经完成"
             else:
                 label = "仅记录到未成功的执行，未确认任务所需结果"
+            detail = issue.get("detail")
             delivery.update(
                 outcome="partial",
                 result_status=_result_status("partial", delivery["execution_status"], evaluation),
-                summary=f"已保存本轮结果，仍有 {coverage['claims_unconfirmed']} 项主张未证实。"
-                        f"请复核 {label[:180]}（{issue['reason']}）。",
+                summary=(f"{detail}。已保留本轮结果。请核对原作业日志与实际进程组，勿将资源申请量当成实测值。"
+                         if detail else f"已保存本轮结果，仍有 {coverage['claims_unconfirmed']} 项主张未证实。"
+                         f"请复核 {label[:180]}（{issue['reason']}）。"),
                 limitations=[*delivery["limitations"],
                              "核对 clean_results 中的 evidence_scope 和对应检查，区分方法错误与实际不符。"
                              "先复用原件，不自动重跑。"],
@@ -2590,6 +2614,7 @@ def _model_finish_receipt(result: dict[str, Any], *, state: Any | None = None) -
     if result.get("has_evidence_refs"):
         receipt["artifact_identities"] = result["artifact_identities"]
         receipt["next_action"] += "复核时按 artifact_identities 指定的版本和哈希读取。"
+    receipt["next_action"] += result.get("verification_followup", "")
     clean_id = (result.get('artifact_ids') or {}).get('clean_results')
     if state is not None and clean_id:
         try:

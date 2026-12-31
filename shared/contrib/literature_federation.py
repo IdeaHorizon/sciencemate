@@ -3,13 +3,16 @@
 Preserve source order; private catalogues do not acquire invented public scores.
 """
 from __future__ import annotations
+from itertools import chain
+
 from .literature_provenance import selected_metadata_provenance
 from .literature_identity import PublicationIdentityIndex
 
 
 def merge_channels(*channels: list[dict], limit: int | None = 200) -> list[dict]:
     """Match the search UI's DOI-or-title/year dedup and round-robin order."""
-    papers, identities = [], PublicationIdentityIndex()
+    papers = []
+    identities = PublicationIdentityIndex(candidates=chain.from_iterable(channels))
     for row in range(max((len(c) for c in channels), default=0)):
         for channel in channels:
             if row >= len(channel):
@@ -18,7 +21,8 @@ def merge_channels(*channels: list[dict], limit: int | None = 200) -> list[dict]
             existing = identities.find(item)
             if existing is not None:
                 previous = dict(existing)
-                for field in ("doi", "abstract", "abstract_zh", "title_zh", "venue", "url", "school_fulltext_url"):
+                for field in ("doi", "arxiv_id", "arxiv_url", "abstract", "abstract_zh",
+                              "title_zh", "venue", "url", "school_fulltext_url"):
                     if not existing.get(field) and item.get(field):
                         existing[field] = item[field]
                 existing["metadata_provenance"] = selected_metadata_provenance(previous, item, existing)
@@ -35,7 +39,7 @@ def merge_school_papers(result: dict, school_papers: list[dict], *, limit: int |
     """Interleave school-only hits without inventing a comparable quality score."""
     merged = dict(result)
     public_papers = [dict(paper) for paper in result.get("papers") or []]
-    identities = PublicationIdentityIndex()
+    identities = PublicationIdentityIndex(candidates=chain(public_papers, school_papers))
     for paper in public_papers:
         identities.remember(paper)
     school_only = []
@@ -54,7 +58,8 @@ def merge_school_papers(result: dict, school_papers: list[dict], *, limit: int |
         )
         if incoming["school_fulltext_url"]:
             current["school_fulltext_url"] = incoming["school_fulltext_url"]
-        for field in ("doi", "abstract", "authors", "venue", "year", "pub_date", "url"):
+        for field in ("doi", "arxiv_id", "arxiv_url", "abstract", "authors",
+                      "venue", "year", "pub_date", "url"):
             if not current.get(field) and incoming.get(field):
                 current[field] = incoming[field]
         current["metadata_provenance"] = selected_metadata_provenance(previous, incoming, current)

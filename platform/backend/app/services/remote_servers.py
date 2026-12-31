@@ -143,12 +143,16 @@ def saved_login(record: dict) -> dict[str, str]:
     key = {"password": "password", "key": "passphrase"}.get(record.get("auth_method"))
     if not key or not record.get("fingerprint"):
         return {}
-    try:
-        value = _saved_credentials(record["id"]).get(key)
-    except ThereIsNoSuchHomeError:
-        # A damaged key must not prevent listing or repairing other connections.
-        return {}
+    value = _saved_credentials(record["id"]).get(key)
     return {key: value} if value else {}
+
+
+def login_status(record: dict) -> dict:
+    """A damaged credential store is distinct from a session-only login."""
+    try:
+        return {"remember_secret": bool(saved_login(record))}
+    except ThereIsNoSuchHomeError:
+        return {"credential_error": True}
 
 
 def credentials_for(server_id: str) -> dict:
@@ -204,12 +208,15 @@ def authentication_required() -> ThereIsNoSuchHomeError:
 
 
 async def ask_connected(record: dict, credentials: dict, method: str, path: str, **kwargs):
-    import httpx
-
     from app.services.remote_transport import tunnels
 
     base = await tunnels.endpoint(record, credentials)
-    token = credentials["api_token"]
+    return await ask_at(base, credentials["api_token"], method, path, **kwargs)
+
+
+async def ask_at(base: str, token: str, method: str, path: str, **kwargs):
+    import httpx
+
     headers = {**kwargs.pop("headers", {}), "Authorization": f"Bearer {token}"}
     try:
         async with httpx.AsyncClient(timeout=30, trust_env=False) as client:

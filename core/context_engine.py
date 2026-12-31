@@ -36,7 +36,8 @@ def build_messages(
       ]
     """
     system = _build_system_prompt(harness, state)
-    user = _build_user_prompt(harness, state, node_inputs or {})
+    knowledge = []
+    user = _build_user_prompt(harness, state, node_inputs or {}, knowledge=knowledge)
     # ── 启动注入清单（issue #737，抄 CC SubAgent 的"拿到/拿不到什么是清单"）──
     # 跨节点交接失败史（experiment 读不到 prereg、#621 豁免命名空间错位）的
     # 共同根因：子侧启动上下文没有契约，缺了不报错。清单由**真实 append 位点**
@@ -61,11 +62,20 @@ def build_messages(
     return [
         opening_system_prompt(system),
         node_input_message(state, user),
+        *knowledge,
     ]
 
 
 #: 首轮 node_inputs 收据的契约名（#1084）。节点按这个名字找它。
 TYPED_FIRST_TURN_NODE_INPUTS_RECEIPT = "typed_first_turn_node_inputs_receipt"
+
+
+def node_inputs_digest(value) -> str:
+    """Canonical digest shared by the first-turn receipt writer and its readers."""
+    import hashlib
+    import json
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _write_first_turn_node_inputs_receipt(state, node_inputs: dict | None) -> None:
@@ -95,15 +105,10 @@ def _write_first_turn_node_inputs_receipt(state, node_inputs: dict | None) -> No
       抛异常，不返回空 —— 空值会被当成"这个 run 没有输入"，而那是另一件事。
     """
     try:
-        import hashlib
         import json as _json
 
         path = state.root / "first_turn_node_inputs.json"
         values = dict(node_inputs or {})
-
-        def _sha(value) -> str:
-            raw = _json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
         receipt = {
             "contract": TYPED_FIRST_TURN_NODE_INPUTS_RECEIPT,
@@ -112,8 +117,8 @@ def _write_first_turn_node_inputs_receipt(state, node_inputs: dict | None) -> No
             "input_source": {"kind": "node_delegation" if state.parent_run_id else "direct_node_input",
                              "parent_run_id": state.parent_run_id},
             "values": values,
-            "value_sha256": {k: _sha(v) for k, v in values.items()},
-            "digest": _sha(values),
+            "value_sha256": {k: node_inputs_digest(v) for k, v in values.items()},
+            "digest": node_inputs_digest(values),
         }
         if path.exists():
             if not values:
@@ -555,22 +560,22 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
         # 现在只有一条路径。没绑 worktree = 没有项目记忆（匿名 run 本来就
         # 不该有），不再退回任何"兼容位置"—— 那正是上一代分叉出两份互不
         # 相干记忆的起点。
-        from core.memory_delivery import constitution_block, situation_block
+        from core.memory_delivery import bind_constitution, constitution_block, situation_block
 
         # 宪法：用户所立，权威最高，排在被模型改写过的任何状态之前。
         constitution = constitution_block(state) or ""
-        state.hook_state["_memory_constitution_text"] = constitution
         if harness.node_type == "_orchestrator" and state.project_worktree and state.hook_state.get("human_intake_ref"):
             sections.append(
                 "本轮个人设置、项目设置及有效规则已随系统输入提供。若没有列出适用约定，按本次请求完成，"
                 "不要补造默认值。仅为确认现行约定无需重复查找。")
             _mark("memory_scope")
+        policy_start = sum(len(s) + 2 for s in sections)
         if constitution:
             sections.append(constitution)
             _mark("memory_constitution")
 
         # 局面：**每轮现算**，所以进 volatile 段（写下来的现状必然漂移）。
-        situation = situation_block(state, harness.node_type)
+        situation = situation_block(state, harness.node_type, include_handoff=False)
         if situation:
             volatile.append(situation)
             _mark("research_situation")
@@ -611,35 +616,30 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
         sections.append(_KB_HEURISTIC_RULE)
         _mark("kb_heuristic")
 
-    if not volatile:
-        return "\n\n".join(sections)
-    if not stable_prefix_enabled():
-        # kill switch：退回"按出现顺序拼"，可变段仍在原来的位置附近。
-        return "\n\n".join(sections + volatile)
-    return "\n\n".join(sections + [PREFIX_BOUNDARY] + volatile)
+    if volatile:
+        if stable_prefix_enabled():
+            sections.append(PREFIX_BOUNDARY)
+        sections.extend(volatile)
+    opening = "\n\n".join(sections)
+    if state is not None:
+        bind_constitution(state, opening, constitution, policy_start if constitution else len(opening))
+    return opening
 
 
 # Phase E: 启发式用 KB rule —— 所有 producing 节点 + curator 自动注入
 _KB_HEURISTIC_RULE = """\
 ## 💡 KB 使用启发式（framework 自动注入）
 
-KB 注入的 claim / concept 是**历史记录参考**，不是 ground truth。**使用原则**：
+KB 提供历史记录参考。使用前核对当前任务的对象、条件、指标定义、样本量、
+原始材料版本与计算过程。即使 scope 一致，也应先查更正和反证。
+未核验的记录只用于提出检查。历史失败不自动排除条件不同的方向。
 
-1. **scope 比 conclusion 重要** —— 看每条 claim 的 `scope_dimensions`（dataset /
-   regime / metric / sample_size 等）。你当前任务跟它**同 scope** 吗？
-   - 同 scope → 可作 evidence 用
-   - 不同 scope → 你的当前判断**优先**，不必受 KB 约束（dead_end 也一样：仅在其
-     scope 成立，scope 外不必避开）
-2. **不要静默 ignore 也不要默认 trust** —— 看到 KB 里 claim 你认为错 / 过时 / 不
-   适用当前任务，在你产出的 artifact 中**显式写**：
-   - `I disagree with claim_<id> because <具体理由 + 你的 scope>`
-   - 或 `claim_<id> may not apply to <你的 scope> because <理由>`
-   - curator 会扫到 → propose status review。少数派意见**有通道**。
-3. **看标签**：`⚠️ disputed` = 历史多次 flip，active controversy，不是定论；
-   `superseded_by` = 跳到指的新版；`replications=N` = 跨项目独立复现 N 次（高
-   replication + 多 indep_sources = 稳）。
-4. **写 claim 前先 search_kb 找已有** —— 即使你确信是新发现也先查（你可能错过近似）。
-   找到的 concept_id 必须复用 —— create_claim 的 concept_ids 不能填新的。
+有不同意见时，在成果中说明依据和适用范围。例如
+`I disagree with claim_<id> because <具体理由 + 你的 scope>` 或
+`claim_<id> may not apply to <你的 scope> because <理由>`。
+Curator 收录的分歧线索尚需复核。disputed 提示曾有争议，superseded_by 指向后继记录。
+引用与复现计数须核对来源独立性。写入前用可用的检索工具检查重复和已存在的概念，
+零命中也要结合检索覆盖范围判断。
 """
 
 
@@ -873,7 +873,7 @@ def render_node_inputs(node_inputs: dict, *, state=None) -> str:
     return "\n".join(["## 节点输入", *[f"- **{k}**：{v}" for k, v in node_inputs.items()], *assigned_materials])
 
 
-def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) -> str:
+def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict, *, knowledge=None) -> str:
     sections: list[str] = []
     _manifest: list[str] = []
     if state is not None:
@@ -914,87 +914,18 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
             sections.append(f"- `{a['id']}`（type={a['type']}）：{a['name']}")
         _mark("upstream_artifacts")
 
-    # 段 3.5：相关 KB 内容（**总是注入** —— 除非显式 kb_query='_disable'）
-    # KB 不是 opt-in：项目级知识是所有节点的共享前提。
-    if not scoped_document and harness.kb_query != "_disable":
-        # Prefer the concrete decision over a node's generic default query.
-        task = next((v.strip() for k in ("research_question", "task", "query")
-                     if isinstance(v := (node_inputs or {}).get(k), str) and v.strip()), "")
-        effective_query = task[:300] or (harness.kb_query or "").strip() or _derive_kb_query(harness, node_inputs)
-        from core.knowledge_retrieval import read_scope
-        corrections = []
-        kb_read = read_scope(state)
-        kb_hits = _search_kb_for_context(kb_read, effective_query, corrections=corrections)
-        kb_totals = _kb_totals(kb_read)
-        any_kb_data = any(kb_totals.values()) or bool(corrections)
-        any_hit = any(kb_hits.values())
-
-        if any_kb_data:
+    # Keep mutable KB observations out of the immutable caller message. The
+    # standalone prompt preview shares the resolver but advances no cursor.
+    from core import knowledge_delivery
+    if knowledge_delivery.applicable(harness, node_inputs):
+        if knowledge is not None:
+            offer = knowledge_delivery.prepare(harness, state, node_inputs)
+            if offer:
+                _mark("kb_context")
+                knowledge.append(offer)
+        elif text := knowledge_delivery.preview(harness, state, node_inputs):
             _mark("kb_context")
-            # ── Phase D（v0.3.2+）启发式注入头：让 LLM 知道 KB 是参考不是 ground truth ──
-            sections.append("## 项目 KB 状态（💡 历史记录参考，**不是 ground truth**）")
-            for entity, health in (state.hook_state.get("_knowledge_retrieval") or {}).items():
-                if health.get("semantic") == "partial":
-                    sections.append(f"{entity} 部分范围缺少可靠语义索引，已保留词项检索。")
-                if health.get("semantic") == "unavailable":
-                    sections.append(f"{entity} 当前使用词项检索，语义检索不可用；零命中不代表没有相关知识。")
-            # v3：4 个 entity；claim_type 内含 hypothesis/synthesis/question/etc 子类
-            claim_type_breakdown = kb_totals.get("by_claim_type", {})
-            ct_str = (
-                "; ".join(f"{k}:{v}" for k, v in claim_type_breakdown.items())
-                if claim_type_breakdown
-                else "(no breakdown)"
-            )
-            sections.append(
-                f"KB 内已有（已过滤 invalid status）："
-                f"{kb_totals.get('concepts', 0)} concept / "
-                f"{kb_totals.get('claims', 0)} claim ({ct_str}) / "
-                f"{kb_totals.get('experiments', 0)} experiment / "
-                f"{kb_totals.get('chunks', 0)} chunk。"
-            )
-            # 启发式使用原则（用户决策：不要 challenge_kb_claim 硬工具，启发式引导）
-            sections.append(
-                "**使用原则**（用 KB 但不被 KB 锁死）：\n"
-                "- 写新 claim/concept 前先 `search_kb` 找已有；仅条件和含义相同才复用，相似条目不能吞掉新观察\n"
-                "- 看每条 claim 的 **scope_dimensions** —— 你当前任务跟它同 scope 吗？\n"
-                "  - scope 不同 → 你的判断**优先**于 KB，不必受约束"
-                "（dead_end 也一样：仅在其 scope 内成立）\n"
-                "  - scope 同但你认为 claim 过时 / 错 → 在你的 artifact 里**显式写**：\n"
-                "    `I disagree with claim_<id> because <reason>` —— "
-                "curator 会扫到并 propose review\n"
-                "  - **不要**默认 trust KB；**也不要**静默 ignore\n"
-                "- 看到 ⚠️ disputed 标的 claim → 这是 active controversy，不是定论\n"
-                "- 看到 superseded 标的 claim → 跳到 `superseded_by` 指的新版"
-            )
-            if corrections:
-                from shared.lib.external_content import record_view, render_frame
-                from core.knowledge_retrieval import judgment_label
-                sections.append("### 已反驳或撤回的研究判断，仅用于纠错，禁止作为正向依据")
-                sections.append(render_frame(
-                    "\n".join(f"- {r.get('id')} {judgment_label(r)}" for r in corrections), via="kb",
-                    witnesses=[(r.get("id"), record_view(r)) for r in corrections]))
-            if any_hit:
-                # 条目正文可能来自外部（文献转述、晋升上来的 org 卡）—— 进 prompt 只许
-                # 走数据框，入库见证一并呈现（#730）。
-                from shared.lib.external_content import record_view, render_frame
-
-                sections.append(f"### 跟你任务相关的 KB 条目（query={effective_query!r}）：")
-                hit_lines: list[str] = []
-                for entity, records in kb_hits.items():
-                    if not records:
-                        continue
-                    hit_lines.append(f"**{entity}**（命中 {len(records)} 条）：")
-                    for r in records:
-                        hit_lines.append(_format_kb_entry_rich(entity, r))
-                sections.append(render_frame(
-                    "\n\n".join(hit_lines), via="kb",
-                    witnesses=[(r.get("id"), record_view(r))
-                               for records in kb_hits.values() for r in records]))
-            elif not corrections:
-                sections.append(
-                    f"（用 query={effective_query!r} 没命中，但 KB 里有上面提到的"
-                    f"那些条目。你可以用别的 query 再查。）"
-                )
+            sections.append(text)
 
     required_outputs = harness.required_outputs_for(node_inputs)
     if required_outputs:
@@ -1036,61 +967,12 @@ def _derive_kb_query(harness: NodeHarness, node_inputs: dict) -> str:
     return harness.node_type
 
 
-# 强制注入的 entity 类型 + per-entity cap。
-# v3 schema：4 entity (concepts/claims/experiments/chunks)。
-# experiments + chunks 不强制注入（量大 / 相关性弱 / 按需 search_kb 即可）。
-# 旧 syntheses/hypotheses/questions/opportunities/decisions/failures 全合 claim_type
-# 不再独立 entity。
-_FORCED_INJECT_ENTITIES: dict[str, int] = {
-    "concepts": 5,
-    "claims": 8,  # 多一点，因为它现在涵盖所有 claim_type
-}
-
-# 每个 entity 默认过滤掉的 invalid status
-_INVALID_STATUSES_INJECT: dict[str, set[str]] = {
-    "claims": {"refuted", "superseded", "abandoned"},
-    "concepts": {"deprecated", "merged_into"},
-}
-
-# claim_type 分层 —— 注入 ranking 用。高分 = 即使 cosine 一般也该浮上来。
-#
-# 键必须是**现行 5 类**（2026-08-21 收敛 10→5 时这里曾漏改：theoretical/causal/
-# assumption 归一成 empirical 后从 90/80/75 静默掉到 55 —— 表没报错，只是那批
-# claim 从此沉底。查找表的键挂在一套会演化的词表上，词表改了表就得跟着改）。
-#
-# 原表还承担"跨项目复用的类型优先"—— 那个问题现在由架构本身回答：
-# 跨项目复用 = 晋升进 org，由开题注入（org_orientation）机械送达，不走这里的
-# cosine 排序。这张表只管**项目内**的浮沉：
-#   dead_end   最高 —— 本项目已知不通的路，撞上的代价最大
-#   methodological / synthesis —— 决策与高阶结论，改变后续怎么做
-#   hypothesis —— 承诺在案，相关时要看得见
-#   empirical  —— 具体观察按 cosine 选，量大，不该挤掉上面几类
-_CLAIM_TYPE_PRIORITY: dict[str, int] = {
-    "dead_end": 92,
-    "methodological": 88,
-    "synthesis": 85,
-    "hypothesis": 70,
-    "empirical": 55,
-}
-
-
 def _search_kb_for_context(state: State, query: str, *, corrections=None) -> dict[str, list[dict]]:
-    """Use the same retrieval/health contract as tools and experience recall."""
-    from core.knowledge_retrieval import retrieve
+    from core.knowledge_delivery import resolve_knowledge
 
-    hits = {}
-    # Bound the actual text, without dropping restrictions from a partial row.
-    remaining = 4000
-    for entity, cap in _FORCED_INJECT_ENTITIES.items():
-        result = retrieve(state, entity, query, limit=cap)
-        if corrections is not None:
-            corrections.extend(result["corrections"])
-        hits[entity] = []
-        for row in result["records"]:
-            cost = len(_format_kb_entry_rich(entity, row).encode())
-            if cost <= remaining:
-                hits[entity].append(row)
-                remaining -= cost
+    hits, restricted, _, _ = resolve_knowledge(state, query)
+    if corrections is not None:
+        corrections.extend(restricted)
     return hits
 
 
@@ -1110,7 +992,7 @@ def _kb_totals(state: State) -> dict[str, int | dict]:
     return totals
 
 
-def _format_kb_entry_rich(entity: str, r: dict) -> str:
+def _format_kb_entry_rich(entity: str, r: dict, *, show_reader=True) -> str:
     """Phase D 富注入：显示 scope_dimensions + reason + provenance + caveat。
 
     v3：只有 concepts / claims 两个 entity 走这里（experiments/chunks 不强制注入）。
@@ -1168,7 +1050,8 @@ def _format_kb_entry_rich(entity: str, r: dict) -> str:
             lines.append("  scope: unknown; do not assume universal applicability")
         if (r.get("evidence") or {}).get("needs_review"):
             lines.append("  ⚠ evidence changed or unavailable; re-read cited revisions before relying on this conclusion")
-        lines.append(f"  read: get_kb_record(entity='claims', kb_id='{rid}')")
+        if show_reader:
+            lines.append(f"  read: get_kb_record(entity='claims', kb_id='{rid}')")
 
         # claim_type 特殊提示
         if ct == "dead_end" and r.get("dont_repeat_reason"):

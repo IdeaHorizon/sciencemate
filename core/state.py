@@ -740,6 +740,7 @@ class State:
                 # Freeze both ends of a scientific comparison. A late Writing
                 # return must never pick up a newer manuscript at the same id.
                 pin = (self.node_type == "experiment"
+                       or (self.node_type == "data" and head.artifact_type == "dataset")
                        or (self.node_type == "writing" and head.artifact_type == "manuscript"
                            and not head.metadata.get("snapshot_for_run_id"))
                        or (self.node_type in {"observation", "derivation"}

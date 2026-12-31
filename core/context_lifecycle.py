@@ -33,12 +33,14 @@ class RequestContext:
     budget_window: int
     provider_window: int | None
     output_tokens: int
+    message_breakdown: tuple[tuple[str, int], ...]
 
     @classmethod
-    def measure(cls, harness, state, messages, *, output_tokens):
+    def measure(cls, harness, state, messages, *, output_tokens, usage=None):
         from . import summarizer as sm
 
-        estimate = sm.estimate_tokens(messages)
+        usage = usage or sm.MessageUsage().include(messages)
+        estimate = usage.total
         schemas = sm._state_int(state, sm._TOOL_SCHEMA_TOKENS_KEY)
         samples = (state.hook_state.get("_ctx_prompt_samples") or []) if state else []
         point = sorted(samples)[len(samples) // 2] if samples else 1.0
@@ -52,6 +54,7 @@ class RequestContext:
             sm.effective_context_window(harness, state),
             sm._state_int(state, sm.PROVIDER_HARD_CAP_KEY) or None,
             int(output_tokens),
+            tuple(usage.buckets.items()),
         )
 
     @property
@@ -210,7 +213,7 @@ def _project_duplicate_work_receipts(messages, *, before=None):
     return candidate if changed else None
 
 
-def project_long_request(harness, state, messages, *, output_tokens):
+def project_long_request(harness, state, messages, *, output_tokens, usage=None):
     """Remove exact echoes early only in a disposable, replayable request.
 
     Keep the configured recent exchanges (at least three) unchanged. No
@@ -225,7 +228,7 @@ def project_long_request(harness, state, messages, *, output_tokens):
                for m in messages):
         return messages
     threshold = min(65536, target_tokens(harness, state, output_tokens) // 2)
-    if estimate_tokens(messages) < threshold:
+    if (usage.total if usage is not None else estimate_tokens(messages)) < threshold:
         return messages
     keep = max(3, config.keep_last_n_turns)
     for i in range(len(messages) - 1, -1, -1):
@@ -243,6 +246,7 @@ def _working_projection(messages, reference):
     Unconfirmed calls and all caller inputs remain exact in their original order.
     """
     from .context_view import RESULT_SLOT, _compactor_for
+    from .manual_receipts import excerpt_source
 
     latest = {}
     for i, m in enumerate(messages):
@@ -270,6 +274,7 @@ def _working_projection(messages, reference):
         # text slice would corrupt its rows, decision objects and continuation.
         if (message.context_slot or "").startswith(RESULT_SLOT):
             continue
+        raw = excerpt_source(message.name, raw)
         compactor = _compactor_for((message.name or "") + "|{}")
         try:
             brief = compactor(raw) if compactor else None
@@ -291,7 +296,7 @@ def _current_snapshots(messages):
         if not is_framework_notice(message):
             continue
         slot = _slot(message)
-        if slot and slot != "context_history":
+        if slot and slot not in {"context_history", "memory_manual"}:
             snapshots[slot] = message
         elif (sm._is_compression_notice(message)
               and sm._COMPRESSION_SUMMARY_HEADER in (message.content or "")):
@@ -716,7 +721,80 @@ def refocus_history(harness, state, messages, *, turn, reason, output_tokens=Non
     return True
 
 
-async def prepare_request_client(harness, state, messages, source, *, turn, output_tokens):
+class RequestPreparation:
+    """One tool projection shared by eviction, compaction and admission.
+
+    A preparation lasts only until dispatch. History updates explicitly discard
+    it. A live model binding can yield to other work, so compare actual input
+    values on both sides of that await, including nested argument edits.
+    """
+
+    def __init__(self, harness, state, messages):
+        self.harness = harness
+        self.state = state
+        self.messages = messages
+        self.invalidate()
+
+    def invalidate(self):
+        self.rendered = self.usage = None
+
+    def project(self, output_tokens):
+        from .summarizer import MessageUsage
+        from .tool_result_view import project_tool_results
+
+        # A replacement page depends on an external receipt. Archival may
+        # have failed transiently or the backing record may have changed.
+        # Only an unchanged pass-through result is stable between stages.
+        if self.rendered is not self.messages or self.output_tokens != output_tokens:
+            self.output_tokens = output_tokens
+            self.usage = MessageUsage()
+            self.rendered = project_tool_results(
+                self.harness, self.state, self.messages, output_tokens=output_tokens, usage=self.usage)
+        return self.rendered
+
+    def binding_inputs(self, live):
+        """Freeze only inputs that can change while acquiring the binding."""
+        from .checkpoint_history import message_blocks
+        from .context_view import get
+        from .conversation_store import msg_to_jsonable
+        from .summarizer import _get_encoder
+        from .tool_result_view import page_byte_limit
+
+        if self.rendered is not self.messages:
+            return None
+        return (
+            get(self.state), _get_encoder(), deepcopy(self.state.hook_state.get("_ctx_binding")),
+            target_tokens(self.harness, self.state, self.output_tokens),
+            page_byte_limit(self.harness, self.state),
+            message_blocks([msg_to_jsonable(m) for m in self.messages]) if live else (),
+        )
+
+    def evict(self, *, turn, output_tokens, report=False):
+        from .context_view import get
+        from .conversation_store import render_context_change
+        from .summarizer import derived_tool_budget_bytes
+
+        view = get(self.state)
+        if view is None:
+            return
+        # Eviction acts on the exact candidate that just exceeded the budget.
+        rendered = self.rendered if self.rendered is not None else self.project(output_tokens)
+        budget = derived_tool_budget_bytes(
+            self.harness, self.state, rendered, output_tokens=output_tokens, usage=self.usage)
+        dropped = view.enforce_budget(
+            self.messages, max_bytes=budget, protect_turn_ge=turn - 1,
+            rendered=rendered, already_adopted=True)
+        if dropped:
+            render_context_change(self.state, self.messages, view.apply(self.messages),
+                                  turn=turn, source="working_set_eviction")
+            self.invalidate()
+            if report:
+                self.state.append_transcript("working_set_evicted", turn=turn, count=dropped,
+                                             budget_bytes=budget, **view.stats())
+
+
+async def prepare_request_client(harness, state, messages, source, *, turn, output_tokens,
+                                 preparation=None):
     """Prepare context against a coherent binding, including switches during compaction.
 
     Compaction is another model request and may take minutes. Re-resolve after
@@ -726,20 +804,35 @@ async def prepare_request_client(harness, state, messages, source, *, turn, outp
     from . import summarizer as sm
     from .conversation_store import render_context_change
     from .llm import bind_model_request, normalize_request_messages
-    from .tool_result_view import project_tool_results
 
+    preparation = preparation or RequestPreparation(harness, state, messages)
     live = callable(getattr(type(source), "for_request", None))
+    before = preparation.binding_inputs(live)
     request = await bind_model_request(source)
     compacted = False
     while True:
         sm.bind_context_model(state, request)
-        render_context_change(state, messages, normalize_request_messages(messages),
+        normalized = normalize_request_messages(messages)
+        if normalized is not messages or before is None or before != preparation.binding_inputs(live):
+            preparation.invalidate()
+        elif live:
+            # The unchanged pass-through projection has no receipt dependencies.
+            # Reconcile the mutable result index if the binding yielded.
+            from .context_view import get
+            from .tool_call_cache import is_cacheable
+
+            if (view := get(state)) is not None:
+                view.adopt(messages, replayable_of=is_cacheable)
+        before = None
+        render_context_change(state, messages, normalized,
                               turn=turn, source="provider_message_normalization")
-        candidate = project_tool_results(harness, state, messages, output_tokens=output_tokens)
+        candidate = preparation.project(output_tokens)
         needed, estimate = sm.should_compress(
-            harness, candidate, turn, state=state, output_tokens=output_tokens)
+            harness, candidate, turn, state=state, output_tokens=output_tokens,
+            estimate=preparation.usage.total)
         if not needed:
             return request, compacted
+        preparation.invalidate()
         updated = await sm.run_summarizer(
             harness, state, candidate, request, turn, estimate, output_tokens=output_tokens)
         render_context_change(state, messages, updated, turn=turn, source="context_compaction")

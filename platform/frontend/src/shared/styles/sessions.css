@@ -480,7 +480,7 @@
   list-style: none;
 }
 .composer-attachments li { min-width: 0; max-width: 100%; }
-.composer-attachments button {
+.composer-attachments button, .composer-upload {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -491,8 +491,9 @@
   background: var(--color-surface-pill);
   color: var(--color-fg-muted);
   font-size: var(--font-size-meta);
-  cursor: pointer;
 }
+.composer-upload { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-attachments button { cursor: pointer; }
 .composer-attachments button:hover { color: var(--color-fg); }
 .composer-attachments button svg { flex: none; }
 .composer-attachments button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

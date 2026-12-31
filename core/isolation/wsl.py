@@ -270,6 +270,13 @@ class WslBackend:
         return str(self._report.get("restricted_read_mechanism") or "none")
 
     @property
+    def restricted_read_reason(self) -> str | None:
+        if self.restricted_read_mechanism == "bwrap":
+            return None
+        return (f"wsl:{self.distro} did not report restricted read support. "
+                "Check the target's bubblewrap and runtime installation.")
+
+    @property
     def write_boundary_scope(self) -> str:
         self._probe()
         return str(self._report.get("write_boundary_scope") or "none")
@@ -301,10 +308,8 @@ class WslBackend:
             raise IsolationContractError(
                 f"the wsl:{self.distro} target cannot enforce the write boundary (I1): "
                 f"{self._reason or 'probe gave no answer'}")
-        if spec.restrict_reads and self.restricted_read_mechanism != "bwrap":
-            raise IsolationContractError(
-                f"wsl:{self.distro} did not report restricted read support. "
-                "Check the target's bubblewrap and runtime installation.")
+        if spec.restrict_reads and (reason := self.restricted_read_reason):
+            raise IsolationContractError(reason)
         assert self._entry_linux is not None
         limits = spec.limits
         ident = uuid.uuid4().hex[:16]

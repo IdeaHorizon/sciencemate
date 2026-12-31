@@ -59,3 +59,63 @@ def resolve(state, inputs, *, task=None, inputs_file=None):
             return None, None, conflict
         values["task"] = task
     return values or None, observation, None
+
+
+def first_dispatch(directory):
+    """Read the original launch and its selection, never a later attempted resume."""
+    from core.context_engine import TYPED_FIRST_TURN_NODE_INPUTS_RECEIPT
+
+    start, selected = None, []
+    path = directory / "transcript.jsonl"
+    if path.is_file():
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("event")
+                if kind == "run_start":
+                    if start is not None:
+                        break
+                    start = event
+                elif start is not None and kind == "forwarded_inputs_recorded":
+                    selected = event.get("artifact_ids")
+                elif kind in (TYPED_FIRST_TURN_NODE_INPUTS_RECEIPT, "loop_start", "run_end"):
+                    break
+    return start, selected
+
+
+def experiment_resume_inputs(directory, delta, selected):
+    """Reconstruct an uncontracted assignment and check the node's existing authority."""
+    from core.context_engine import read_first_turn_node_inputs_receipt
+    from core.state import State
+    from nodes.experiment.tools.run_bootstrap import load_run_authority
+    from nodes.experiment.tools.task_input_view import (
+        resolve_task_inputs,
+        selected_task_binding_status,
+    )
+
+    child = State(run_id=directory.name, node_type="experiment", root=directory)
+    receipt = read_first_turn_node_inputs_receipt(child)
+    values = receipt.get("values")
+    if (
+        receipt.get("run_id") != child.run_id
+        or receipt.get("node_type") != child.node_type
+        or not isinstance(values, dict)
+        or not isinstance(selected, list)
+    ):
+        raise ValueError("Original experiment assignment unavailable")
+    inputs = {**values, **delta}
+    child.hook_state.update(node_inputs=inputs, forwarded_input_ids=selected)
+    authority = load_run_authority(child)
+    if authority is None:
+        raise ValueError("缺少可核验的原实验记录")
+    if (
+        selected_task_binding_status(authority, resolve_task_inputs(child))
+        != "selected_task_unchanged"
+    ):
+        raise ValueError("实验任务或所选输入与原始记录不一致")
+    return inputs

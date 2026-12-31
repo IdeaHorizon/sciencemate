@@ -98,14 +98,15 @@ def _manifest(state, index_id):
 
 
 def _pdf_path(paper):
-    from .archive_papers import _article_dir_name
-    from .scihub_fetcher import paper_cache_dir
     from shared.contrib.literature_identity import arxiv_reference, publication_id
+
+    from .archive_papers import _article_dir_name, _article_directory
+    from .scihub_fetcher import paper_cache_dir
 
     if paper.get("fulltext_status") != "downloaded" or not paper.get("pdf_path"):
         raise ValueError("full text unavailable")
     root = Path(paper_cache_dir()).resolve()
-    folder = root / _article_dir_name(paper) / "paper"
+    folder = _article_directory(root, paper) / "paper"
     path = Path(paper["pdf_path"]).resolve()
     ref = arxiv_reference(paper)
     if ref.error:

@@ -5,10 +5,10 @@ Ambiguous notation, symbolic expressions and image-only text remain unchecked.
 """
 from __future__ import annotations
 
-import ast
 import re
 from decimal import Decimal, DecimalException, localcontext
 
+from shared.lib.arithmetic import decimal_value
 
 # Each replacement preserves character offsets into the original PDF text.
 _PRODUCT_SIGNS = str.maketrans({"·": "*", "⋅": "*", "×": "*", "÷": "/"})
@@ -93,36 +93,6 @@ def printed_outcome_count_questions(pages: list[str]) -> list[dict]:
                           "scope": "Check whether these passages describe the same criterion and population. "
                                    "Verify against the original results or clarify differing conditions."})
     return questions
-
-
-def _number(expression: str) -> Decimal:
-    tree = ast.parse(expression, mode="eval")
-    if len(list(ast.walk(tree))) > 40:
-        raise ValueError("Expression too large")
-
-    def value(node):
-        if isinstance(node, ast.Expression):
-            return value(node.body)
-        if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
-            return Decimal(ast.get_source_segment(expression, node))
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            return value(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
-        if isinstance(node, ast.BinOp):
-            left, right = value(node.left), value(node.right)
-            if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                return left * right
-            if isinstance(node.op, ast.Div):
-                return left / right
-        raise ValueError("Not a plain numerical expression")
-
-    result = value(tree)
-    if not result.is_finite():
-        raise ValueError("Not finite")
-    return result
 
 
 _ORDER_NUMBER = r"[+\-−]?(?:\d{1,30}(?:\.\d{1,30})?|\.\d{1,30})(?:[eE][+\-]?\d{1,4})?"
@@ -213,7 +183,7 @@ def printed_arithmetic_observations(pages: list[str]) -> dict:
                 if not any(op in expression for op in ("/", "*", "+", "-")):
                     continue
                 try:
-                    left = _number(expression)
+                    left = decimal_value(expression)
                     right = Decimal(match["right"])
                     # A printed decimal may be rounded. Integer equalities
                     # retain their exact interpretation; no '%' denominator is guessed.

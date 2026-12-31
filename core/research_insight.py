@@ -13,7 +13,7 @@ class Lead:
     question: str
 
 
-def question_lead(rows, previous):
+def question_lead(rows, previous, *, required=()):
     """Repeated words, plan revisions and renaming a source don't create prompts."""
     changed = []
     for key, row in rows.items():
@@ -30,13 +30,13 @@ def question_lead(rows, previous):
             x.get("relation") == "challenges" for x in row.get("observations", ())
         )
 
-    key = next((k for k in changed if contrary(k)), changed[0])
+    key = min(changed, key=lambda k: (k not in required, not contrary(k)))
     row = rows[key]
     signature = digest([key, signal(row)])
     if contrary(key):
         angle = (
             "哪条预测落空最令人意外？把它当作现象来解释，什么条件下它会消失？"
-            "也可能是观测方式产生了假象。让原始记录决定是否值得换一个问题。"
+            "排除测量假象后，有没有能改变结果的干预？怎样用对照区分它和最简单的解释？"
         )
     elif row["status"] == "supported":
         angle = (
@@ -75,6 +75,7 @@ def choose(view, seen):
                 f"对 {key[:80]} 的反证可能动摇哪些更早的判断？也可以先尝试推翻这条反证。",
             )
         )
+    leads.extend(view[k] for k in ("change", "lead", "line") if view.get(k))
     if paper := view.get("paper"):
         leads.append(
             Lead(
@@ -83,6 +84,10 @@ def choose(view, seen):
                 "原始记录里也许有被论文叙事遮住的意外。无需为延长项目而重写同一稿。",
             )
         )
-    leads.extend(view[k] for k in ("change", "lead", "line") if view.get(k))
-    fresh = [lead for lead in leads if lead.key not in seen]
-    return (fresh[0] if fresh else None), [lead.key for lead in fresh]
+    selected = next((lead for lead in leads if lead.key not in seen), None)
+    return selected, [selected.key] if selected else []
+
+
+def event_key(view):
+    """A changed evidence set can make an earlier, unoffered lead worth surfacing."""
+    return digest({k: v.key if isinstance(v, Lead) else v for k, v in view.items()})

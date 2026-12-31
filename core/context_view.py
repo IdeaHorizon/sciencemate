@@ -14,6 +14,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from shared.lib.filesystem import resolved_path
+
 from .conversation_store import conversation_path, conversation_workspace
 from .tool_call_recovery import parse_tool_arguments
 
@@ -215,7 +217,7 @@ class ContextView:
 
     def _scope(self, version: str) -> str:
         if version == "v1":
-            identity = str(self._log().resolve())
+            identity = resolved_path(self._log())
         elif version == "v2" and getattr(self.state, "run_id", None):
             keys = {key: str(getattr(self.state, key, None) or "")
                     for key in ("tenant_id", "project_id", "session_id", "run_id")}
@@ -572,7 +574,9 @@ class ContextView:
             compactor = _compactor_for(e["key"])
             if compactor is not None and e.get("original") is not None:
                 try:
-                    rendered = compactor(e["original"])
+                    from .manual_receipts import excerpt_source
+
+                    rendered = compactor(excerpt_source(m.name, e["original"]))
                 except Exception:
                     rendered = None
             if rendered and e.get("result_ref"):
@@ -727,7 +731,8 @@ class ContextView:
         return n
 
     def enforce_budget(self, messages: list, *, max_bytes: int,
-                       protect_turn_ge: int | None = None, rendered=None) -> int:
+                       protect_turn_ge: int | None = None, rendered=None,
+                       already_adopted: bool = False) -> int:
         """**只做驱逐决策**，不渲染 —— 渲染交给 `apply()`（决策与渲染分离）。
 
         活副本总量超预算 → 按 LRU（最久没用的先走）驱逐，直到回到预算内。
@@ -740,9 +745,11 @@ class ContextView:
         模型还没读过**的结果 —— 驱逐它是活锁（模型看不到任何结果，只能重调，
         重调的又被驱逐）。最近一轮的结果是本轮的输入，不是可回收的历史。
         """
-        # 先与现场对齐：认领账上没有的，销掉已不在场的。别拿一份过期的账算预算。
-        from core.tool_call_cache import is_cacheable
-        self.adopt(messages, replayable_of=is_cacheable)
+        # Request preparation has just adopted the canonical input when
+        # rendering tool pages. Standalone callers still need that step.
+        if not already_adopted:
+            from core.tool_call_cache import is_cacheable
+            self.adopt(messages, replayable_of=is_cacheable)
         self.sync(messages)
         if max_bytes <= 0:
             # 配置写错时的保护，**不是**"全部驱逐"的开关：预算算成 0 或负数

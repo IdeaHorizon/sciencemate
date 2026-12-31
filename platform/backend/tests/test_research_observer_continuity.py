@@ -379,3 +379,108 @@ async def test_explicit_worker_error_during_repair_settles_as_error_not_observer
         run = await db.get(Run, item.run_id)
         assert run.status == "failed"
         assert run.summary["observerFailures"]["count"] == 1
+
+
+@pytest.mark.parametrize("unattended", [False, True])
+async def test_new_message_repairs_its_observer_before_the_only_write(adopted_pause, unattended):
+    case = adopted_pause
+    await native._answer(case)
+    session = case.session
+    old = session.channel
+    old.close()
+    session.autonomy_mode = "continuous_research" if unattended else "assisted"
+    run_id = "run_after_disconnect"
+    request = ("unattended-" if unattended else "turn-") + run_id
+    async with asyncio.timeout(10), session.claim():
+        result = await session.turn(
+            binding=hs.AppRunBinding(case.owner, case.conversation, run_id, case.conversation),
+            message="Continue the existing study.",
+            on_progress=native._noop,
+            on_protocol_event=native._noop,
+            unattended=unattended,
+            max_turns=1,
+            system_continuation=unattended,
+        )
+    if unattended:
+        assert result["stop_reason"] == "turn_limit"
+    else:
+        assert result["status"] == "completed"
+    assert session.worker.pid == case.process.pid
+    assert session.channel is not old and session.channel.observer_id == old.observer_id
+    journal = (case.run_root / "events.jsonl").read_text().splitlines()
+    replies = [e for e in map(json.loads, journal) if e.get("request_id") == request
+               and e["type"] == "result"]
+    assert len(replies) == 1
+
+
+async def test_new_message_cannot_take_over_a_newer_observer(adopted_pause):
+    case = adopted_pause
+    await native._answer(case)
+    session = case.session
+    current = await hs.reattach_session(case.project, case.conversation, owner_user_id=case.owner)
+    try:
+        assert current and current.channel.usable
+        session.channel.close()
+        binding = hs.AppRunBinding(case.owner, case.conversation, "unsent", case.conversation)
+        async with session.claim():
+            with pytest.raises(hs.HarnessSessionError) as caught:
+                await session.turn(
+                    binding=binding,
+                    message="Continue the existing study.",
+                    on_progress=native._noop,
+                    on_protocol_event=native._noop,
+                )
+        assert caught.value.code == "harness_message_not_sent"
+        assert caught.value.details["observer_replaced"] is True
+        assert caught.value.details["request_dispatched"] is False
+        assert current.channel.usable and await hs._probe_worker_status(current)
+        assert "turn-unsent" not in (case.run_root / "events.jsonl").read_text()
+    finally:
+        await current.detach()
+
+
+async def test_failed_start_does_not_hide_the_worker_that_owns_the_session(
+    adoption_wired, seeded,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.execution import SessionProjection
+    from app.models.project import Project
+    from app.models.user import User
+    from app.services import restart_resume, sessions
+
+    item, factory = seeded
+    request = f"unattended-{item.run_id}"
+    declare_activity(
+        item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="working",
+        turn_id=request, app_binding=item.binding(),
+    )
+    async with factory() as db:
+        owner = await db.get(Run, item.run_id)
+        owner.started_at = datetime.now(UTC) - timedelta(minutes=10)
+        db.add(Run(
+            id="failed-start", session_id=owner.session_id, project_id=owner.project_id,
+            tenant_id=owner.tenant_id, workspace_id=owner.workspace_id, status="failed",
+            started_at=datetime.now(UTC), created_at=datetime.now(UTC) + timedelta(seconds=1),
+            summary={"failure": {"code": "project_busy"}},
+        ))
+        await db.commit()
+    assert not await restart_resume.resume_interrupted_continuous_runs(factory)
+    live = manager.live_binding(item.project_id, item.session_id)
+    assert live and live.run_id == item.run_id
+    await _rejoin_is_waiting(item, request)
+    async with factory() as db:
+        root, status, _ = await sessions.session_execution_view(
+            db, user=await db.get(User, item.user_id),
+            project=await db.get(Project, item.project_id),
+            session=await db.get(SessionProjection, item.session_id),
+        )
+        assert root.id == item.run_id and status == "running"
+        assert (await db.get(Run, "failed-start")).status == "failed"
+    declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="idle")
+    cue(item.cue_dir, type="result", request_id=request,
+        data=_completed_result(item, request, "original complete"))
+    await _wait_until(lambda: detached_execution_count(REJOIN_KIND) == 0, timeout=15, what="settle")
+    async with factory() as db:
+        assert (await db.get(Run, item.run_id)).status == "completed"
+        assert await db.scalar(select(func.count()).select_from(Command)) == 1

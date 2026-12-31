@@ -46,12 +46,22 @@ def _windows_fd_path(fd: int) -> str:
         size = length + 1
 
 
-def _windows_path_key(path: str) -> str:
+def _without_extended_prefix(path: str) -> str:
     if path.startswith("\\\\?\\UNC\\"):
         path = "\\\\" + path[8:]
     elif path.startswith("\\\\?\\"):
         path = path[4:]
-    return ntpath.normcase(ntpath.normpath(path))
+    return path
+
+
+def resolved_path(path: Path) -> str:
+    """Resolve with native I/O, retaining the ordinary spelling for stable references."""
+    resolved = str(path.resolve())
+    return _without_extended_prefix(resolved) if _WINDOWS else resolved
+
+
+def _windows_path_key(path: str) -> str:
+    return ntpath.normcase(ntpath.normpath(_without_extended_prefix(path)))
 
 
 def open_regular_input(path: Path) -> int:

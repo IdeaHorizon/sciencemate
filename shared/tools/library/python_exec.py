@@ -226,6 +226,10 @@ async def _install_requirements(requirements: list[str], state: State, target: P
     denial = _installation_denial(state, requirements)
     if denial:
         return denial
+    from core.execution_context_facts import restricted_read_refusal
+    if refusal := restricted_read_refusal():
+        return {**refusal, "missing": requirements, "installation_attempted": False,
+                "code_executed": False}
     target.mkdir(parents=True, exist_ok=True)
     directory = _directory_identity(target)
     interpreter, _ = _python_binding(target, interpreter)
@@ -493,9 +497,14 @@ async def prepare_python_environment(
         {k: v for k, v in environment.items() if k != "status"},
         sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if check_only:
+        from core.execution_context_facts import restricted_read_refusal
+
         pip = probe.get("pip_discoverable")
+        block = restricted_read_refusal() if missing and not denial else None
         if denial:
             guidance = denial["error"]
+        elif block:
+            guidance = "当前执行位置不支持安装所需的受限读取。"
         elif pip is False:
             guidance = "策略允许准备依赖，但此解释器未发现安装器 pip。"
         else:
@@ -505,6 +514,7 @@ async def prepare_python_environment(
             "read_only_shell": bool(denial and denial["read_only_shell"]),
             **({"write_boundary": denial["write_boundary"]} if denial and "write_boundary" in denial else {}),
             "install_allowed_by_policy": denial is None, "pip_discoverable": pip,
+            **({"installation_block": block} if block else {}),
             "missing": missing, "checks": probe["checks"],
             "environment": {**environment, "status": "missing" if missing else "satisfied"},
             "note": "仅检查当前解释器的发行包版本，未验证导入或安装可行性。" + guidance,
@@ -626,7 +636,13 @@ async def _execute_python(
     from core import tool_errors as _errs
     from shared.lib import dangerous_commands as _dc
 
+    from core.execution_context_facts import restricted_read_refusal
     from core.project_workspace import prepare_execution_directory, validate_tool_cwd
+    from core.sandbox import research_read_grants
+
+    # Refresh the actual grants below: preparing packages may add a private root.
+    if research_read_grants(state) and (refusal := restricted_read_refusal()):
+        return {**refusal, "installation_attempted": False, "code_executed": False}
 
     try:
         workspace = validate_tool_cwd(state, cwd)
@@ -662,8 +678,6 @@ async def _execute_python(
         if scope is not None and scope["run_id"] == state.run_id and not wall.ephemeral
         else (wall.writable_roots, wall.readonly_roots)
     )
-    from core.sandbox import research_read_grants
-
     grants = research_read_grants(state)
     status, rc, out_b, err_b = await spawn_and_wait(
         prepared["interpreter"], "-c", code_to_run, state=state, timeout=timeout,

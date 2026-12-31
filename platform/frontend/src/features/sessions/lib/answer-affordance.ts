@@ -67,6 +67,15 @@ export function continueTarget(view: Pick<SessionExecutionView,
   }
 }
 
+/** Reviewing a blocker starts a new turn. Only a fresh operation may ask for consent. */
+export function networkReviewTarget(view: SessionExecutionView, eventId: string): InputTarget | undefined {
+  if (!view.runId || view.phase === "interrupted" || view.outcome === "cancelled" || view.stopping ||
+      view.waitingOn || view.answer.via !== "composer" || view.pauseRecovery ||
+      view.completions?.some(item => item.runId === view.runId) ||
+      !view.networkReviews?.some(item => item.ready && item.eventId === eventId)) return;
+  return { mode: "continue", run_id: view.runId, review_event_id: eventId };
+}
+
 /** A just-started run can be visible before its worker can be interrupted.
  * Rechecking must never redirect a stop to the next run in this session. */
 export function canInterruptRun(runId: string, view?: Pick<RunExecutionView, "phase" | "runId" | "canStop" | "stopping">) {

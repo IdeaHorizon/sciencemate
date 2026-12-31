@@ -19,6 +19,7 @@ import json
 import os
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import subprocess
@@ -64,6 +65,45 @@ def stop_group(pid):
         return
 
 
+def login_command(directory, command):
+    # A native subshell inherits the login profile's unexported module functions.
+    # Its explicit exit cannot run the login shell's .bash_logout under errexit.
+    # Source a private file so arbitrary heredocs and shell syntax stay intact.
+    script = directory / "command.bash"
+    script.write_text(command, encoding="utf-8")
+    status = directory / "command.status"
+    receipt = shlex.quote(str(status))
+    run = "builtin source " + shlex.quote(str(script))
+    # Record the child's actual wait status before any login-shell EXIT trap.
+    # Keep errexit in the child when enabled by the profile, but always let
+    # the parent collect the result. Running the child in an if would mask -e.
+    launch = (
+        f"builtin printf started > {receipt} || exit 125\n"
+        "case $- in\n"
+        f"  *e*) set +e; ( set -e; {run} ) ;;\n"
+        f"  *) ( {run} ) ;;\n"
+        "esac\n"
+        f'builtin printf "%d" "$?" >| {receipt}'
+    )
+    return ["/bin/bash", "-lc", launch], status
+
+
+def command_result(status, shell_rc):
+    if not status.exists():
+        return dict(
+            state="failed", exit_code=None, shell_exit_code=shell_rc,
+            error="Shell initialization ended before the job command started",
+        )
+    value = status.read_bytes()
+    if value.isdigit() and len(value) <= 3 and int(value) <= 255:
+        rc = int(value)
+        return dict(state="succeeded" if rc == 0 else "failed", exit_code=rc)
+    return dict(
+        state="lost", exit_code=None, shell_exit_code=shell_rc,
+        error="Shell ended without a command exit status. Execution outcome is unknown",
+    )
+
+
 def supervise(directory):
     os.umask(0o077)
     request = json.loads((directory / "request.json").read_text())
@@ -75,8 +115,9 @@ def supervise(directory):
     try:
         env = os.environ.copy()
         env.update(request.get("environment") or {})
+        argv, status = login_command(directory, request["command"])
         payload = subprocess.Popen(
-            ["/bin/bash", "-lc", request["command"]],
+            argv,
             cwd=request["cwd"],
             env=env,
             stdin=subprocess.DEVNULL,
@@ -128,12 +169,10 @@ def supervise(directory):
                     log.write_bytes(retained)
                     record["logs_truncated"] = True
         rc = payload.wait()
-        record.update(
-            state=reason
-            if reason in ("cancelled", "timed_out")
-            else ("succeeded" if rc == 0 else "failed"),
-            exit_code=rc,
-        )
+        if reason in ("cancelled", "timed_out"):
+            record.update(state=reason, exit_code=rc)
+        else:
+            record.update(command_result(status, rc))
     except BaseException as exc:
         if payload is not None:
             stop_group(payload.pid)
@@ -337,7 +376,10 @@ def main(request):
     if action not in ("exec", "submit", "lookup"):
         raise ValueError("Unknown remote action")
     command = request["command"]
-    if not isinstance(command, str) or not command.strip() or len(command) > 100000:
+    if (
+        not isinstance(command, str) or not command.strip() or "\x00" in command
+        or len(command) > 100000
+    ):
         raise ValueError("A nonempty command of at most 100000 characters is required")
     timeout = request.get("timeout", 60 if action == "exec" else 86400)
     if not isinstance(timeout, (int, float)) or not 0 < timeout <= 604800:

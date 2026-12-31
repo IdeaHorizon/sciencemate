@@ -481,6 +481,26 @@ def parse_questions(content: str) -> dict[str, ResearchQuestion]:
     return merged
 
 
+def declared_question_ids(record: dict) -> set[str]:
+    """Use one exact protocol version. An ID list does not supply closure criteria."""
+    questions = parse_questions(record.get("content") or "")
+    if questions:
+        return set(questions)
+    # Native protocols may carry an explicit inventory in the versioned metadata.
+    # Never infer a declaration from incidental mentions in prose.
+    metadata = record.get("metadata") or {}
+    ids = set()
+    for name in ("question_ids", "hypothesis_ids"):
+        declared = metadata.get(name, [])
+        if not isinstance(declared, list) or any(
+            not isinstance(key, str) or not key.strip() or key != key.strip() or len(key) > 128
+            for key in declared
+        ):
+            return set()
+        ids.update(declared)
+    return ids
+
+
 def declares_questions(content: str) -> bool:
     """文档有没有用研究问题这套约定（任一拼写）。"""
     return bool(parse_questions(content))

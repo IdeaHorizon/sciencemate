@@ -127,12 +127,12 @@ def frozen_prereg_hypothesis_ids(state: State) -> set[str]:
 
 
 def protocol_question_ids(record: dict) -> set[str]:
-    from core.prereg_commitments import parse_questions
+    from core.prereg_commitments import declared_question_ids
 
-    meta = _meta(record)
-    declared = meta.get("hypothesis_ids") or []
-    content = record.get("content") or ""
-    return set(declared or parse_questions(content) or _HYPOTHESIS_ID_RE.findall(content))
+    # Historical reports can still surface legacy mentions outside a declaration.
+    return declared_question_ids(record) or set(
+        _HYPOTHESIS_ID_RE.findall(record.get("content") or "")
+    )
 
 
 # ── 校验 ──────────────────────────────────────────────────────────────
@@ -444,6 +444,9 @@ async def _update_research_state(
                     carried[key] = scoped
             if carried:
                 metadata["question_pins"] = carried
+    from core.learning_review import pin_question_review
+    pin_question_review(state, metadata, parent_meta)
+
     # Pin opinions actually cited by the hypotheses, including their version at this save.
     from shared.lib.scientific_assessments import pinned_assessment
     pins = []

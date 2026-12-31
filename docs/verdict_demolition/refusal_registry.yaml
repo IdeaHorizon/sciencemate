@@ -360,6 +360,9 @@ entries:
     why: 合同指定目标与实际承办节点不符时在派发副作用之前返回身份冲突；可使用合同目标或追加有原摘要 lineage 的纠正版本，保留已有运行与证据。
   - file: core/approvals.py
     class: A
+    why: 补批只针对原任务中仍缺的步骤。核对新的执行身份和在途作业后才能落实人工授权，已完成、身份变化或已有作业时不发放权限。
+  - file: core/approvals.py
+    class: A
     why: >-
       人批准能力后仍须确认实际取得该能力；网络授权未生效或 GPU lease 不可得时，
       原调用不执行并返回 capability_not_enforceable。批准不是资源已分配的证据，
@@ -406,6 +409,12 @@ entries:
   - file: nodes/literature/tools/search_papers.py
     class: C
     why: only_sources 与显式 include_* 开关互相矛盾时无法确定允许的检索范围，需先消除参数冲突再发出请求。
+  - file: nodes/literature/tools/search_papers.py
+    class: A
+    why: 检索调用不能超出本次委派明确限定的来源集合，补查也不能向未授权的来源发出查询。
+  - file: nodes/writing/tools/w_brief.py
+    class: C
+    why: required_questions 须为问题列表，不能将委派中的单条字符串按字符拆成若干独立问题。
   # 文献候选补筛和原文核对（#1586、#1588）
   - file: nodes/literature/tools/academic_tool.py
     class: B
@@ -2412,6 +2421,17 @@ entries:
       action census 漏账。调用 reconcile_data_dispatch(spec_id) 补记后可安全重试，
       不重跑旧 child。
 
+  # #1690 沿用同一调度器转交的 Data 正式交付
+  - file: nodes/experiment/tools/contract_audit.py
+    class: B
+    why: 已有直属回执但损坏或已因终态阻塞时，不能改用同级交付覆盖本次直属派发。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: B
+    why: 验收后的上游来源、实际派发、产物版本或内容摘要改变时必须重新核对原件，不能换包。
+  - file: nodes/experiment/tools/contract_audit.py
+    class: B
+    why: 上游交付和直属交付都须对应本轮绑定的冻结预注册，不能通过转交绕过原验收条件。
+
   # PR #1268: explicit workdir argument contract.
   - file: nodes/experiment/tools/safe_bash.py
     class: C
@@ -3545,3 +3565,96 @@ entries:
   - file: nodes/data/tools/web_search.py
     class: B
     why: 已保存的隔离文件与目录记录的内容摘要不一致时，保留原件并报告冲突，避免覆盖或复用被改动的文件。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 手册分页核对修订号时必须同时指定条目 ID，不接受与按节读取混用。
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: 指定的手册条目已经修订、失效或无法唯一匹配时，不将其他版本的正文接到旧节选上。
+  - file: core/research_target.py
+    class: B
+    why: 目标绑定须对应当前委托、研究状态原件及登记的问题编号，重绑时核对前版，防止错接或覆盖已有选择。
+  - file: shared/tools/run_node.py
+    class: C
+    why: 研究方向讨论和整稿复核开关只接受 node_inputs 内的布尔值，防止字符串或顶层同名参数被误作复核请求。
+  - file: shared/tools/run_node.py
+    class: B
+    why: 整稿复核需由编排器本次显式发起独立委托，避免从文件、续跑、改稿或方向讨论继承整稿审查身份。
+  - file: shared/tools/run_node.py
+    class: C
+    why: 无待复核事项时无法建立整稿复核回执与原委托的关联，仍可通过普通委托咨询。
+  # 手册按版本更正、撤回及文件依据复核（2026-12-31）
+  - file: core/memory.py
+    class: B
+    why: 已更正或撤回的旧正文不能通过追加、合并或改写其他条目重新生效。改回原结论须核对同一条目的当前修订与重新绑定的文件。
+  - file: core/memory.py
+    class: B
+    why: 更正或合并后的正文若已属于另一条独立记录，保留各自的适用范围与来源，避免生成两个相同结论的有效标识。
+  - file: core/memory.py
+    class: B
+    why: 追加相同正文时须保留相同的文件依据，不能借重复计数改绑来源、绕过损坏的记录或恢复撤回标记。
+  - file: core/memory.py
+    class: B
+    why: 更正或撤回在写锁内比对唯一条目 ID 和预期修订号，目标已撤回、记录损坏或并发改动时保留原记录。
+  - file: core/memory.py
+    class: B
+    why: 更正时若旧文件已变化或无法读取，不能沿用旧指纹为新正文作证，须明确重新绑定已核对的原件。
+  - file: core/memory.py
+    class: A
+    why: 已承诺只读的任务无权写入项目手册，所有入册和维护操作在同一事务入口核验此权限。
+  - file: core/memory_forget.py
+    class: B
+    why: 合并后的正文必须能安全存为单条手册记录，防止把正文中的节标记或元数据当作其他条目的属性。
+  - file: core/memory_forget.py
+    class: B
+    why: 合并后的文件依据并集超过单条记录上限时保留原条目，防止截去部分依赖后仍声称原条件有效。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 普通追加不接受更正或撤回所用的目标 ID、修订号及理由，防止误将修订请求派发成新记录。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 原位更正和撤回沿用旧条目的类别与适用面，不能同时指定新类别、节点或工具。
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: 按唯一 ID 查询已停用或不存在的条目时明确返回不可用，防止将关键词命中的其他经验当作该条目的当前正文。
+  - file: core/memory.py
+    class: B
+    why: 读取提案依据和修改手册共用唯一条目与显式版本核验。合并或退休还须在写锁内防止过期操作覆盖后续更正。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 合并或退休要求目标为字符串列表，防止把整串 ID 拆成单字前缀或把非字符串值解释为其他目标。
+  # 知识检索、原文分段回读和方向评议
+  - file: shared/tools/library/kb.py
+    class: C
+    why: search_kb 无法执行未知检索参数，须指出传错的字段，避免将受限查询当作无条件查询。
+  - file: shared/tools/library/kb.py
+    class: C
+    why: 实体类型必须属于检索器已登记的集合，未知类型没有对应的检索入口。
+  - file: shared/tools/library/kb.py
+    class: C
+    why: 不同实体专属的筛选条件无法同时应用于同一类记录，须让调用方纠正互斥的参数。
+  - file: shared/tools/library/kb.py
+    class: C
+    why: 原文分段引用须包含修订、文本摘要和段落偏移，不能同时指定序列化记录的分页偏移。
+  - file: shared/tools/library/kb.py
+    class: B
+    why: 回读原文时须确认来源仍可用且修订与检索回执相同，防止把新版内容作为旧版的引文。
+  - file: shared/tools/library/kb.py
+    class: B
+    why: 段落的文本摘要和偏移须匹配相同的原文，失效的分段引用不能产生阅读回执。
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: 方向复核须绑定已落盘的最终意见与对应方向，临时意见和无法匹配的来源不能形成已完成的复核记录。
+  # 经验复核与精确复算
+  - file: core/memory.py
+    class: B
+    why: 复核已停用的条目不能出具仍然有效的保留回执，须先核对当前来源和版本。
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: 既有条目的复核与新建分开派发，复核入口保留对当前修订和来源的完整性校验。
+  - file: shared/tools/library/calculation.py
+    class: A
+    why: 限于已配置计算器的分析、实验、写作和审稿节点，绕过工具列表直接调用时仍需核对节点。
+  - file: shared/tools/library/calculation.py
+    class: C
+    why: 只接受有界十进制常量及四则算式，拒绝零除、无效精度和非算术表达式。

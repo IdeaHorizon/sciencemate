@@ -109,6 +109,81 @@ def evidence_notice(counts):
     return "。".join(filter(None, (coverage, other)))
 
 
+def verification_followup(evaluation):
+    """Point both recipients at the same sealed evidence, without reclassifying failures."""
+    concerns = [item for item in (evaluation.get("evidence_scope") or {}).get("concerns", [])
+                if item.get("limits_claim")]
+    failed_only = any(item.get("reason") == "only_failed_executions" for item in concerns)
+    execution = failed_only or any(item.get("reason") == "execution_result_unconfirmed" for item in concerns)
+    groups = {item["requirement_index"]: item.get("reason") for item in concerns
+              if type(item.get("requirement_index")) is int}
+    if not execution and not groups:
+        return ""
+
+    plan = evaluation.get("task_verification") or {}
+    # Concern indices refer to admitted groups. Show the original submission
+    # position, including any invalid groups preceding the failed check.
+    skipped = {item["index"] for item in plan.get("skipped_groups", []) if type(item.get("index")) is int}
+    names = {}
+    position = 0
+    for index, group in enumerate(plan.get("requirements", [])):
+        while position in skipped:
+            position += 1
+        # A field mismatch can take precedence over a second failure in
+        # the same group. Only support commands should prompt recovery.
+        if index in groups and (groups[index] == "check_not_verified" or group.get("purpose") == "support"):
+            for name in group.get("check_names", []):
+                names[name] = position + 1
+        position += 1
+    checks = []
+    scratch = False
+    for row in evaluation.get("checks", []):
+        if (row.get("name") not in names or row.get("passed") is not False
+                or not row.get("applicable", True) or row.get("gap") != "check_failed"):
+            continue
+        evidence = row.get("evidence") or {}
+        # Only expose generated identifiers and typed status. Command text,
+        # output and diagnostics are untrusted data in the referenced record.
+        name = row["name"]
+        if (not isinstance(name, str) or len(name) > 32 or not name.startswith("task_verification_")
+                or not name.removeprefix("task_verification_").rstrip("_").isdecimal()):
+            continue
+        code = evidence.get("exit_code")
+        if evidence.get("executed") is False:
+            status = "未启动"
+        elif evidence.get("executed") is not True:
+            status = "启动状态未知"
+        elif type(code) is int:
+            status = f"退出码 {code}"
+            if evidence.get("marker_found") is False:
+                status += "，未匹配输出标记"
+        else:
+            status = "已启动，未确认退出码"
+        checks.append(f"第 {names[name]} 组 {name}（{status}）")
+        profile = evidence.get("execution_profile") or {}
+        if isinstance(profile, dict) and profile.get("writable_roots") and profile.get("read_only_roots"):
+            scratch = True
+
+    if not execution and not checks:
+        return ""
+    notes = ["仅见失败记录，先查失败原因，不重跑主程序。" if failed_only else "先按本版原件补验，不重跑主程序。"]
+    if "field_mismatch" in groups.values():
+        notes.append("已有字段与预期不符，须单独核实。")
+    if execution:
+        notes.append("对照 raw_results.ledger_records、日志和产物来源，核实主程序启动次数和实际退出码。")
+    if checks:
+        more = f"等 {len(checks)} 项" if len(checks) > 3 else ""
+        notes.append(f"未通过的核验有{'、'.join(checks[:3])}{more}。"
+                     "按名称查看 clean_results.evaluation.checks 的 evidence，区分核验方法故障和结果不符。")
+        if scratch:
+            notes.append("只读核验的临时输出请写到标准输出或 $TMPDIR。")
+    if failed_only:
+        notes.append("文件存在或数值吻合不能证明程序正常退出，保留执行缺口。")
+    else:
+        notes.append("若另派既有结果验收，使用 existing_results_only，无法确认的项保留缺口。")
+    return "".join(notes)
+
+
 def _short(value, limit=180):
     text = str(value)
     if len(text) <= limit:

@@ -662,3 +662,20 @@ def test_bad_standard_copy_does_not_hide_a_verified_alternative(tmp_path, monkey
     assert result["source"] == "public_copy" and Path(result["pdf_path"]) != bad
     assert result["failure_reasons"]["unpaywall"] == "title_mismatch"
     assert target in result["text"] and "Different title" not in result["text"]
+
+
+def test_same_results_quote_is_locatable_for_incompatible_interpretations(tmp_path, monkeypatch):
+    import fitz
+    from nodes.literature.tools import reading
+
+    pdf = tmp_path / "S1.pdf"
+    text = "Mean time per job (ms). A: baseline 100, method 90. B: baseline 100, method 70."
+    with fitz.open() as doc:
+        doc.new_page().insert_text((36, 72), text)
+        doc.save(pdf)
+    monkeypatch.setattr(reading, "_pdf_path", lambda paper: pdf)
+    for question in ("A and B saved 10% and 30%?", "A saved 30%?", "Peak memory fell 10%?"):
+        observation = reading._check({}, dict(question=question, quote=text, page=1,
+                                               scope="passage", location="Results"))
+        assert observation["status"] == "quote_located"
+        assert observation["question"] == question

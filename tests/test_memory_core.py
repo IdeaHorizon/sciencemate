@@ -195,15 +195,16 @@ def test_genuinely_different_lessons_are_not_merged(st):
     assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 2
 
 
-def test_recurrence_escalates_to_defect_and_says_stop_recording(st):
-    """复发不是知识，是待修的系统性缺陷 —— 到阈值要劝停止记录。"""
+def test_repeat_writes_in_one_run_do_not_prove_a_defect(st):
+    """A single observer cannot produce independent confirmation by retrying."""
     base = "experiment_log 的 verdict 章节又一次缺失导致质量门失败"
     res = None
     for i in range(M.DEFECT_RECURRENCE):
         res = _note(st, base)
-    assert res["defect"] is True
-    assert "修根因" in res["note"]
-    assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 1
+    assert res["defect"] is False
+    assert res["seen"] == M.DEFECT_RECURRENCE
+    [entry] = M.manual_entries(st, section=M.SECTION_PITFALL)
+    assert not entry.repeated_report and entry.evidence_runs == ("r_test",)
 
 
 # ── 往返 ────────────────────────────────────────────────────────────────────

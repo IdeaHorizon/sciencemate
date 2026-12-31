@@ -202,7 +202,8 @@ def test_replanning_follows_real_returns_and_ignores_stale_work(tmp_path):
     assert "_manuscript_evidence_review" not in state.hook_state
     looking = {"replan_stage": research.dispatch_stage(state)}
     lit = dict(child_status="completed", child_run_id="lit", child_node_type="literature")
-    assessment = dict(artifact_id="analysis_report__new", direction_choice={"action": "investigate"})
+    source = dict(artifact_id="analysis_report__new", version=2, content_hash="phase two")
+    assessment = dict(source, direction_choice={"action": "investigate"})
     analysis = dict(lit, child_run_id="assessment", child_node_type="analysis", returned_assessment=assessment)
     test = dict(lit, child_run_id="test", child_node_type="derivation")
     assert not research.note_child(state, {}, lit)
@@ -212,10 +213,20 @@ def test_replanning_follows_real_returns_and_ignores_stale_work(tmp_path):
     assert "重新设计研究" in research.report_blocker(state, "样本缺失", [], "")["research_followup"]
     designing = {"replan_stage": research.dispatch_stage(state)}
     assert not research.note_child(state, looking, analysis)
+    assert not research.note_child(state, designing, analysis)
+    assert research.dispatch_stage(state)["step"] == "analysis"
+    assessment["direction_choice"]["distinguishing_evidence"] = "Measure the boundary shift."
     assert "最小推导" in research.note_child(state, designing, analysis)
     testing = {"replan_stage": research.dispatch_stage(state)}
     assert not research.note_child(state, testing, dict(lit, child_node_type="writing"))
     assert not research.note_child(state, designing, test)
+    # An incidental result from the same stage cannot stand in for the new design.
+    assert not research.note_child(state, testing, test)
+    comparison = dict(source=dict(source, version=1), decision_rule="Boundary shift")
+    test["study_comparison_result"] = dict(child_run_id="test", comparison=comparison,
+        returned_artifacts=[{"artifact_id": "boundary"}], conformance="not_applicable")
+    assert not research.note_child(state, testing, test)
+    comparison.update(source=source)
     assert "核对原始结果" in research.note_child(state, testing, test)
     assert not research.next_step(state)
     stop = dict(analysis, returned_assessment=dict(assessment, direction_choice={"action": "stop"}))

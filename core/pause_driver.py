@@ -102,7 +102,10 @@ async def _review_or_defer(event: PauseEvent, manual_ask: AskFn) -> AnswerValue:
             reason = "审核期间审批模式已变更"
         elif offer and verdict.choice_id in event.choice_ids():
             candidate = ReviewedChoice(offer_id=offer, choice_id=verdict.choice_id)
-    no_person = unattended()
+    # The driver explicitly requested a fresh question. The only exception
+    # here is who answers it. Never manufacture an approval for this turn.
+    handoff = kind == "capability_grant" and (event.metadata or {}).get("network_review_event_id")
+    no_person = unattended() and not handoff
     if ctx is not None:
         outcome = "selected" if candidate else "deferred"
         if no_person and not candidate:

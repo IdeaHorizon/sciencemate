@@ -234,7 +234,7 @@ def certify(
     return dict(out, changed=changed)
 
 
-def _rows(g, db, comparison=None):
+def _rows(g, db, comparison=None, *, domain=None):
     if db is None or not _opened(db):
         return
     args = [g.owner, g.owner]
@@ -242,6 +242,9 @@ def _rows(g, db, comparison=None):
     if comparison:
         args.append(comparison)
         clause = " AND json_extract(h.body,'$.comparison')=?"
+    if domain:
+        args.append(domain)
+        clause += " AND json_extract(h.body,'$.contract.domain')=?"
     for row in db.execute(
         """SELECT h.id,json_extract(h.body,'$._private.project') AS project,h.anchor
         FROM science_heads h
@@ -257,15 +260,26 @@ def _rows(g, db, comparison=None):
 
 
 def _survey(g, db, c):
+    return assess_cases(c, _rows(g, db, digest(c)))
+
+
+def assess_cases(c, rows, *, forecast=False):
+    """Same evidence rules for a single comparison and the domain view."""
     grouped = {}
+    predictions = defaultdict(set)
     evidence = defaultdict(set)
     refs = []
-    for n, owner, _ in _rows(g, db, digest(c)):
+    for n, owner, _ in rows:
+        if n["contract"] != c:
+            raise ValueError("incompatible contract")
         source = n["source"]
+        if forecast and n.get("forecast") is not None:
+            predictions[source].add(n["forecast"])
         grouped[(owner, n["lineage"], source)] = source
         evidence[source].add(n["verdict"])
         refs.append([n["id"], n["digest"], n.get("grant"), n["verdict"]])
     counts = Counter()
+    errors = []
     for group in _clusters(grouped):
         signs = set.union(*(evidence[s] for s in group))
         signs.discard("unresolved")
@@ -278,6 +292,11 @@ def _survey(g, db, c):
         else:
             status = "unresolved"
         counts[status] += 1
+        if forecast and status in ("support", "refute"):
+            ps = set().union(*(predictions[s] for s in group))
+            if len(ps) == 1:
+                # One prediction and one outcome per independent component.
+                errors.append(ps.pop() - int(status == "support"))
     if counts["disputed"]:
         status = "disputed"
     elif c["mode"] == "finite" and (counts["refute"] or counts["mixed"]):
@@ -291,7 +310,7 @@ def _survey(g, db, c):
     else:
         status = "unresolved"
     refs.sort(key=lambda v: (v[3] != "refute", v[0]))
-    return dict(
+    result = dict(
         status=status,
         independent=sum(counts.values()),
         **{k: counts[k] for k in ("support", "refute", "disputed", "mixed", "unresolved")},
@@ -300,6 +319,16 @@ def _survey(g, db, c):
         omitted=max(0, len(refs) - 5),
         limit=LIMITS[c["mode"]],
     )
+    if forecast:
+        from statistics import fmean
+
+        result["forecast"] = dict(
+            scored=len(errors),
+            unscored=result["independent"] - len(errors),
+            brier=fmean(e * e for e in errors) if errors else None,
+            bias=fmean(errors) if errors else None,
+        )
+    return result
 
 
 def survey(g, *, domain, mode, protocol, scope, spec, save=False):

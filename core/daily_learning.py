@@ -177,23 +177,26 @@ def _capture(state, book, claim):
 
 
 def capture_projection(state, outcomes):
-    """Restartable on an 'existing' projection. Never auto-grant or call a model."""
+    """Mark incomplete stages on each outcome. An existing claim can safely retry them."""
     from .knowledge_retrieval import read_scope
     from .side_effect_contract import promised_read_only
 
     refs = {
-        c["claim_id"]
+        c["claim_id"]: c
         for c in outcomes
         if c.get("claim_id") and c.get("action") not in ("skipped", "failed", "flip_failed")
     }
     if not refs or not state.project_id or promised_read_only(state) is not None:
         return []
     saved = []
+    pending = set(refs)
     try:
         for claim in read_scope(state).views("claims", "project"):
             judgment = claim.get("research_judgment") or {}
             if claim.get("id") not in refs or not judgment:
                 continue
+            outcome = refs[claim["id"]]
+            outcome.pop("projection_deferred", None)
             result = None
             try:
                 if judgment.get("observations"):
@@ -206,6 +209,7 @@ def capture_projection(state, outcomes):
                     result=result or {"status": "review_only"},
                 )
             except Exception as exc:
+                outcome.setdefault("projection_deferred", []).append("observation")
                 state.append_transcript(
                     "observation_deferred", claim=claim["id"], reason=type(exc).__name__
                 )
@@ -215,12 +219,16 @@ def capture_projection(state, outcomes):
 
                 project(state, claim, result)
             except Exception as exc:
+                outcome.setdefault("projection_deferred", []).append("science")
                 state.append_transcript(
                     "science_projection_deferred", claim=claim["id"], reason=type(exc).__name__
                 )
                 log.debug("Science projection deferred", exc_info=True)
+            pending.discard(claim["id"])
     except Exception:
         log.warning("Observation index unavailable", exc_info=True)
+    for key in pending:
+        refs[key].setdefault("projection_deferred", []).append("source")
     return saved
 
 
@@ -257,8 +265,9 @@ def orientation(state):
         recent = graph.search(kind="evidence", limit=1)
         if recent and recent[0]["origin"] == "finding":
             return (
-                "Checked research cases are available. Use research_learning lessons to discover "
-                "prior tests and unverified critiques. Use pending to check beliefs against new "
+                "Form a local baseline before a direction choice. Use research_learning landscape "
+                "for checked comparisons and contrary findings. Use lessons to discover prior "
+                "tests and unverified critiques. Use pending to check beliefs against new "
                 "evidence and reflect to revise their scope. Re-test analogies locally."
             )
         if recent and recent[0]["origin"] == "host":
@@ -289,10 +298,19 @@ def orientation(state):
             ).fetchone():
                 if not graph.search(limit=1):
                     return ""
+        method_hint = ""
+        if recent and recent[0]["origin"] == "observation" and recent[0]["local"]:
+            method_hint = (
+                "Explore kind=method for locally recomputed arithmetic. Inspect the scope and "
+                "original claim direction. Recheck the design before reuse. "
+            )
         return (
-            "Use research_learning explore for relevant models, frontier for unresolved tests, "
+            "For direction changes, form a local baseline, then use research_learning landscape "
+            "to challenge it with scoped evidence and competing tests. Use explore for relevant "
+            "models, frontier for unresolved tests, "
             "inspect for live dependencies and counterexamples. "
-            "Inspect research_learning topics and recall within the requested conditions. "
+            + method_hint
+            + "Inspect research_learning topics and recall within the requested conditions. "
             "Check eligibility again before citing a measurement. Unverified notes are leads."
         )
     except Exception:

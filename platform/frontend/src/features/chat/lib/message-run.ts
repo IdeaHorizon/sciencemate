@@ -1,24 +1,38 @@
 import type { ChatMessage } from "../types";
+import { cleanAssistantDisplayText } from "./chat-message-hygiene.ts";
 
 /** Bind the optimistic bubble to the same durable identity used by replies. */
-export function reconcileInterjection(
+export function reconcileInputReceipt(
   messages: readonly ChatMessage[],
   optimisticId: string,
   assistantId: string,
   receipt: Record<string, unknown>,
 ): ChatMessage[] {
-  return messages.filter((message) => message.id !== assistantId).map((message) => {
-    if (message.id !== optimisticId) return message;
-    return {
-      ...message,
-      interjection: receipt.routed === "interject" || receipt.routed === undefined,
-      ...(typeof receipt.commandId === "string" && { commandId: receipt.commandId }),
-      ...(typeof receipt.status === "string" && { inputStatus: receipt.status }),
-      id: typeof receipt.messageId === "string" && receipt.messageId ? receipt.messageId : message.id,
-      runId: typeof receipt.runId === "string" && receipt.runId ? receipt.runId : message.runId,
-      sequence: typeof receipt.messageSequence === "number" ? receipt.messageSequence : message.sequence,
-    };
+  const input = messages.find(m => m.id === optimisticId);
+  const result = messages.filter(m => m.id !== assistantId && m.id !== optimisticId);
+  // A poll can see the committed exchange before the POST receipt arrives.
+  // Insert by the database sequence, even if a later question completed first.
+  function insert(row: ChatMessage) {
+    if (result.some(m => m.id === row.id)) return;
+    const before = result.findIndex(m => m.sequence != null && row.sequence != null && m.sequence > row.sequence);
+    result.splice(before < 0 ? result.length : before, 0, row);
+  }
+  const command = typeof receipt.commandId === "string" ? { commandId: receipt.commandId } : {};
+  if (input) insert({
+    ...input,
+    ...command,
+    interjection: receipt.routed === "interject" || receipt.routed === undefined,
+    ...(typeof receipt.status === "string" && { inputStatus: receipt.status }),
+    id: typeof receipt.messageId === "string" && receipt.messageId ? receipt.messageId : input.id,
+    runId: typeof receipt.runId === "string" && receipt.runId ? receipt.runId : input.runId,
+    sequence: typeof receipt.messageSequence === "number" ? receipt.messageSequence : input.sequence,
   });
+  if (typeof receipt.replyMessageId === "string" && typeof receipt.replySequence === "number"
+      && typeof receipt.reply === "string") {
+    insert({ id: receipt.replyMessageId, sequence: receipt.replySequence, role: "assistant",
+      ...command, text: cleanAssistantDisplayText(receipt.reply) });
+  }
+  return result;
 }
 
 export type MessageRunOwner = {

@@ -460,7 +460,8 @@ CHECK_SCHEMA = {
                       "description": "仅 kind=file：默认 false，只核对存在、身份与来源，不要求内容非空；false 不证明零字节。任务要求确实为空时，用只读 check 检查实际大小；要求非空时显式 true。"},
         "min_count": {"type": "integer", "default": 1,
                       "description": "仅 kind=glob：至少匹配的文件数，正整数，默认 1；配合 pattern，不是每个文件的字节数。"},
-        "command": {"type": "string", "description": "仅 kind=check：实际执行的只读核验命令；命令内相对路径基于 cwd。先用执行工具完成写入和作业操作，这里不重做副作用。"},
+        "command": {"type": "string", "description": "仅 kind=check：实际执行的只读核验命令，命令内相对路径基于 cwd。"
+                    "直接读取已有结果，不重跑原任务或回写原件。核验脚本如需临时输出，请使用标准输出或 $TMPDIR。"},
         "expect_exit": {"type": "integer"},
         "expect_stdout_contains": {"type": "string",
                                    "description": "仅 kind=check：按字面子串匹配标准输出，不作数值等价判断。数值先在检查脚本内断言（浮点比较使用适合任务及精度的容差），全部通过后输出稳定文本标记，避免依赖浮点打印格式。"},

@@ -1364,7 +1364,25 @@ class TranscriptAdapter:
                 if isinstance(paths, list):
                     payload["files"] = [{"path": str(p)} for p in paths[:50] if p]
             return EventDraft("workspace.changed", EventVisibility.SUMMARY, payload, at)
+        if (raw_event == "capability_grant_answered" and raw.get("capability") == "network_egress"
+                and (raw.get("answered_by") == "person" or raw.get("granted"))):
+            return EventDraft("network.decided", EventVisibility.STANDARD, {
+                "host": raw.get("host"), "node": raw.get("reporting_node"),
+                "scope": raw.get("scope"), "target": raw.get("execution_target"),
+                "granted": raw.get("granted") is True, "operationId": raw.get("operation_id"),
+            }, at)
+        if raw_event in ("resource_acquisition_completed", "resource_acquisition_failed"):
+            done = raw_event == "resource_acquisition_completed"
+            outcome = "resource.acquired" if done else "resource.failed"
+            return EventDraft(outcome, EventVisibility.STANDARD, {
+                "url": str(raw.get("url") or "")[:4096],
+                "destination": str(raw.get("destination") or "")[:4096],
+                "httpAttempts": raw.get("http_attempts"), "httpCode": raw.get("http_code"),
+                "errorCode": raw.get("error_code"), "error": str(raw.get("error") or "")[:1000],
+            }, at)
         if raw_event == "blocker_reported":
+            from app.services.network_reviews import unanswered
+
             # v2.1：节点报阻塞是新架构的一等机制（节点只报事实+证据+需求，
             # 由调度器 ReAct 决定怎么解）。此前平台完全不投影它 —— 节点报了
             # 阻塞，用户在 UI 上什么都看不到，只能看到 run 莫名 incomplete。
@@ -1373,6 +1391,7 @@ class TranscriptAdapter:
                 "run.blocked",
                 EventVisibility.SUMMARY,
                 {
+                    **unanswered(raw),
                     "blockerId": str(raw.get("blocker_id") or ""),
                     "reportingNode": str(raw.get("reporting_node") or ""),
                     "category": str(raw.get("category") or "other"),

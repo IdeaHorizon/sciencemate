@@ -193,3 +193,59 @@ def test_progress_counts_only_current_study_runs_and_ledger(focus, children):
     ledger.parent.mkdir(parents=True)
     ledger.write_text("{}")
     assert progress() != own
+
+
+def test_deep_study_snapshots_and_receipts_share_the_native_io_root(tmp_path, monkeypatch):
+    """Exercise the Windows default layout even on hosts without MAX_PATH."""
+    from hashlib import sha256
+    from uuid import uuid4
+
+    from core.agent_loop import load_messages_checkpoint
+    from core.conversation_store import checkpoint_path, load_conversation, save_conversation
+    from core.state import State
+    from shared.lib import filesystem
+
+    project, session = str(uuid4()), str(uuid4())
+    run_id = f"orchestrator__{project}__session__{session}"
+    root = (tmp_path / "AppData/Local/afs/project-worktrees" / project[:12]
+            / "runtime" / session[:12] / "runs" / run_id)
+    scope = "research-1"
+    relative = "contexts/" + sha256(scope.encode()).hexdigest()
+    assert len(str(root / relative / "messages_checkpoint.json")) > 260
+
+    # Emulate native path conversion with an alternate root on non-Windows.
+    # Windows uses the real extended path, even when long paths are disabled.
+    native = filesystem.io_path(root)
+    if native == root:
+        native = tmp_path / "native"
+        monkeypatch.setattr(filesystem, "io_path", lambda path: native / path.relative_to(root))
+    else:
+        assert str(native).startswith("\\\\?\\")
+
+    def reopen():
+        state = State(run_id=run_id, node_type="_orchestrator", root=root, project_id=project)
+        state.hook_state["_conversation_workspace"] = scope
+        return state
+
+    state = reopen()
+    messages = [LLMMessage(role="user", origin="caller", content="study")]
+    save_conversation(state, messages)
+    assert conversation_path(state).parent == native / relative
+    assert load_conversation(reopen())[0].content == "study"
+    _persist_messages_checkpoint(state, messages, turn=3)
+    assert checkpoint_path(state).parent == native / relative
+    assert load_messages_checkpoint(reopen())[1] == 3
+    archive(state, "result")
+    assert context_view.get(reopen()).recover("read_file", {"path": "data.csv"}) == "result"
+    assert (native / relative / "tool_results.jsonl").exists()
+
+
+@pytest.mark.parametrize(("native", "identity"), [
+    (r"\\?\C:\研究\tool_results.jsonl", r"C:\研究\tool_results.jsonl"),
+    (r"\\?\UNC\host\share\tool_results.jsonl", r"\\host\share\tool_results.jsonl"),
+])
+def test_windows_io_prefix_does_not_change_existing_receipt_identity(monkeypatch, native, identity):
+    from shared.lib import filesystem
+
+    monkeypatch.setattr(filesystem, "_WINDOWS", True)
+    assert filesystem.resolved_path(SimpleNamespace(resolve=lambda: native)) == identity

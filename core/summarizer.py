@@ -130,15 +130,47 @@ def estimate_text_tokens(text: str) -> int:
     return len(text.encode("utf-8", errors="backslashreplace"))
 
 
+def _message_tokens(message: LLMMessage) -> int:
+    total = 4  # role and framing
+    total += estimate_text_tokens(message_text(message))
+    total += estimate_text_tokens(getattr(message, "reasoning_content", None) or "")
+    for call in message.tool_calls or ():
+        total += estimate_text_tokens(str(call))
+    return total
+
+
 def estimate_tokens(messages: list[LLMMessage]) -> int:
     """Text budget for messages, including replayed reasoning and tool calls."""
-    total = 4 * len(messages)  # role and framing
-    for message in messages:
-        total += estimate_text_tokens(message_text(message))
-        total += estimate_text_tokens(getattr(message, "reasoning_content", None) or "")
-        for call in message.tool_calls or ():
-            total += estimate_text_tokens(str(call))
-    return total
+    return sum(_message_tokens(message) for message in messages)
+
+
+class MessageUsage:
+    """Raw counts for one rendered request, before model-specific calibration."""
+
+    def __init__(self):
+        self.total = self.tool_tokens = self.tool_chars = self.tool_count = 0
+        self.buckets = {"system": 0, "summary": 0, "framework": 0,
+                        "toolResults": 0, "conversation": 0}
+
+    def include(self, messages):
+        for message in messages:
+            tokens = _message_tokens(message)
+            self.total += tokens
+            if message.role == "system":
+                category = "system"
+            elif _is_compression_notice(message):
+                category = "summary"
+            elif is_framework_notice(message):
+                category = "framework"
+            elif message.role == "tool":
+                category = "toolResults"
+                self.tool_tokens += tokens
+                self.tool_chars += len(message.content or "")
+                self.tool_count += 1
+            else:
+                category = "conversation"
+            self.buckets[category] += tokens
+        return self
 
 
 # ── SummarizerContext ────────────────────────────────────────────────────────
@@ -388,7 +420,7 @@ def presend_margin(window: int) -> int:
 
 
 def derived_tool_budget_bytes(harness: NodeHarness, state, messages: list[LLMMessage],
-                              *, output_tokens: int | None = None) -> int:
+                              *, output_tokens: int | None = None, usage: MessageUsage | None = None) -> int:
     """工具结果活副本在 context 里的字节预算。**预算的唯一 owner。**
 
     real 空间恒等式（real = 服务端 token；est = 本地估算；calib = est→real 系数）：
@@ -413,10 +445,9 @@ def derived_tool_budget_bytes(harness: NodeHarness, state, messages: list[LLMMes
             schema_est = int(state.hook_state.get(_TOOL_SCHEMA_TOKENS_KEY) or 0)
         except (TypeError, ValueError):
             schema_est = 0
-    non_tool = [m for m in messages if getattr(m, "role", None) != "tool"]
-    tool_msgs = [m for m in messages if getattr(m, "role", None) == "tool"]
-    fixed_est = (estimate_tokens(non_tool) + schema_est
-                 + len(tool_msgs) * _TOMBSTONE_EST_TOKENS)
+    usage = usage or MessageUsage().include(messages)
+    fixed_est = (usage.total - usage.tool_tokens + schema_est
+                 + usage.tool_count * _TOMBSTONE_EST_TOKENS)
     avail_real = window - output - presend_margin(window) - int(fixed_est * calib)
     # token 预算 → 字符预算（enforce_budget 的 size = len(content)）。
     #
@@ -427,8 +458,8 @@ def derived_tool_budget_bytes(harness: NodeHarness, state, messages: list[LLMMes
     # tokenizer 下复活（同一函数两把尺，见 test_context_fits_by_construction）。
     # 换算比必须由**当班的那个估算器**对**正被预算的这堆内容**现算：
     # 离线 fallback 按 UTF-8 字节计数，中文内容的换算因此更保守。
-    pile_chars = sum(len(m.content or "") for m in tool_msgs)
-    pile_est = estimate_tokens(tool_msgs) if tool_msgs else 0
+    pile_chars = usage.tool_chars
+    pile_est = usage.tool_tokens
     if pile_chars > 0 and pile_est > 0:
         # 上限 4.0：换算比只许比旧假设更紧，不许更松（老行为是上界）。
         chars_per_token = min(4.0, pile_chars / pile_est)
@@ -441,7 +472,7 @@ def derived_tool_budget_bytes(harness: NodeHarness, state, messages: list[LLMMes
 
 
 def presend_overflow(harness: NodeHarness, state, messages: list[LLMMessage],
-                     *, output_tokens: int) -> tuple[int, int, int, bool]:
+                     *, output_tokens: int, estimate: int | None = None) -> tuple[int, int, int, bool]:
     """发送前不变量的量尺：返回 (有效 prompt real, 窗口, 超出量 real, 权威否)。
 
     超出量 ≤ 0 表示装得下。与 should_compress / escalate 同一把尺
@@ -453,7 +484,7 @@ def presend_overflow(harness: NodeHarness, state, messages: list[LLMMessage],
     正文）才有资格让框架拒绝发送 —— 配置先验驱动尽力而为的驱逐与收缩，
     权威观测才驱动拒发。没有权威时放行，让 400 处理器去学真值（有界、可恢复）。
     """
-    eff = effective_prompt_tokens(estimate_tokens(messages), state)
+    eff = effective_prompt_tokens(estimate if estimate is not None else estimate_tokens(messages), state)
     cap = _state_int(state, PROVIDER_HARD_CAP_KEY)
     window = cap if cap > 0 else hard_cap_window(harness, state)
     over = eff + int(output_tokens) + presend_margin(window) - window
@@ -466,7 +497,7 @@ def compression_ratio(config: SummarizerConfig) -> float:
 
 
 def should_compress(harness: NodeHarness, messages: list[LLMMessage],
-                    turn: int, state=None, *, output_tokens=None) -> tuple[bool, int]:
+                    turn: int, state=None, *, output_tokens=None, estimate=None) -> tuple[bool, int]:
     """Schedule from the rendered request and its last verified projection.
 
     No turn cooldown and no arbitrary minimum token growth. An identical
@@ -478,13 +509,14 @@ def should_compress(harness: NodeHarness, messages: list[LLMMessage],
     cfg = harness.summarizer
     if not cfg.enabled or cfg.trigger_type == "never":
         return False, 0
-    est = estimate_tokens(messages)
+    est = estimate if estimate is not None else estimate_tokens(messages)
     target = target_tokens(harness, state, output_tokens)
-    if state and state.hook_state.get("_context_projection_signature") == projection_signature(messages, target):
+    saved = state and state.hook_state.get("_context_projection_signature")
+    if saved and saved == projection_signature(messages, target):
         return False, est
     output = output_tokens if output_tokens is not None else getattr(harness, "max_output_tokens", 0)
     if _state_int(state, PROVIDER_HARD_CAP_KEY):
-        if presend_overflow(harness, state, messages, output_tokens=output)[2] > 0:
+        if presend_overflow(harness, state, messages, output_tokens=output, estimate=est)[2] > 0:
             return True, est
     if cfg.trigger_type == "token_threshold":
         return est > target, est
@@ -528,9 +560,7 @@ def context_window_report(harness: NodeHarness, state,
       framework     其余框架中途发声（hook 注入等）
       conversation  用户与模型的对话正文
 
-    这里逐条再量一遍 messages（一整个 context 再过一次 encoder）。每轮已经
-    有三四次全量估算，多这一次换来的是分段；嫌贵就先把这条事件关掉，
-    别改分类去省。
+    使用发送时冻结的分项统计，即使响应更新了模型校准系数也保持同一口径。
     """
     from .context_lifecycle import RequestContext
     request = request or RequestContext.measure(harness, state, messages,
@@ -544,21 +574,7 @@ def context_window_report(harness: NodeHarness, state,
     compress_at = compression_ratio(cfg) if thresholded else None
     emergency_at = _CONTEXT_EMERGENCY_RATIO if thresholded else None
 
-    buckets = {"system": 0, "summary": 0, "framework": 0,
-               "toolResults": 0, "conversation": 0}
-    for m in messages:
-        n = estimate_tokens([m])
-        if m.role == "system":
-            buckets["system"] += n
-        elif _is_compression_notice(m):
-            buckets["summary"] += n
-        elif is_framework_notice(m):
-            buckets["framework"] += n
-        elif m.role == "tool":
-            buckets["toolResults"] += n
-        else:
-            buckets["conversation"] += n
-    breakdown = {k: int(v * calib) for k, v in buckets.items()}
+    breakdown = {k: int(v * calib) for k, v in request.message_breakdown}
     breakdown["tools"] = int(_state_int(state, _TOOL_SCHEMA_TOKENS_KEY) * calib)
 
     last = state.hook_state.get(_LAST_COMPRESS_RESULT_KEY) if state is not None else None
@@ -747,12 +763,15 @@ async def _strategy_drop_tool_results(ctx: SummarizerContext) -> list[LLMMessage
     for m in middle:
         if m.role == "tool" and not _is_keep_tool_call(m, cfg.keep_tool_calls):
             if m.content and len(m.content) > 200:
+                from .manual_receipts import excerpt_source
+
                 truncated_count += 1
+                source = excerpt_source(m.name, m.content) if m.origin == "tool" else m.content
                 new_middle.append(LLMMessage(
                     role="tool",
                     tool_call_id=m.tool_call_id,
                     name=m.name,
-                    content=(m.content[:180] + "…[truncated by summarizer]"),
+                    content=(source[:180] + "…[truncated by summarizer]"),
                 ))
                 continue
         new_middle.append(m)
@@ -1377,8 +1396,10 @@ register_strategy("escalate", _strategy_escalate)
 
 def _render_messages_for_compression(messages: list[LLMMessage]) -> str:
     """把 messages 列表渲染成可读的纯文本块。"""
+    from .manual_receipts import project_manual
+
     lines: list[str] = []
-    for m in messages:
+    for m in project_manual(None, messages):
         role = m.role
         if role == "assistant":
             text = (m.content or "").strip()

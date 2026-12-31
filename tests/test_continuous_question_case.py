@@ -103,7 +103,7 @@ async def review(owner, monkeypatch, case, path=None, *, artifact_id=None):
                     "run_node",
                     {
                         "node_type": "analysis",
-                        "node_inputs": {"reconsider_direction": True},
+                        "node_inputs": {"manuscript_review": True},
                     },
                     call_id="reassess",
                 )

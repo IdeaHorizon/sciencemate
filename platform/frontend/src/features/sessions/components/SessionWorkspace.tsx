@@ -40,7 +40,7 @@ import { invalidateSessionAfterTerminal } from "../lib/session-terminal-invalida
 import { showcaseRunBundle } from "../fixtures/showcase-runs";
 import { isImeHandledKey } from "@/shared/keyboard";
 import { qk } from "@/lib/query/keys";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   modelBackendDisplayName,
   modelBackendModelLabel,
@@ -85,9 +85,9 @@ import {
   sessionAboutFacts,
 } from "../lib/session-presentation";
 import type { ResearchSession, SessionMessage } from "../types";
-import { canInterruptRun, canUseComposer, composerTargets, continueTarget, requestsNextTurn, sessionInputPlan, stopRequest, taskMinutes } from "../lib/answer-affordance";
+import { canInterruptRun, canUseComposer, composerTargets, continueTarget, networkReviewTarget, requestsNextTurn, sessionInputPlan, stopRequest, taskMinutes } from "../lib/answer-affordance";
 import { projectSessionLiveBanner } from "../lib/session-live-banner";
-import { isProgressQuestion, progressAnswer } from "../lib/progress-question";
+import { progressAnswer, progressTarget } from "../lib/progress-question";
 import { pendingReview, reviewPresentation } from "../lib/pending-review";
 import { latestContextWindow } from "../lib/context-window";
 import { runFreshSessionPublish } from "../lib/publish-error-policy";
@@ -715,7 +715,11 @@ export function SessionWorkspace({
     },
   });
   const restoreInput = (text: string) => draftSource.setDraft(current => restoreDraft(current, text));
-  const addingFiles = useIsMutating({ mutationKey: uploadKey }) > 0;
+  const pendingUploads = useMutationState({
+    filters: { mutationKey: uploadKey, status: "pending" },
+    select: ({ mutationId, state }) => ({ mutationId, file: state.variables as File, queued: state.isPaused }),
+  });
+  const addingFiles = pendingUploads.length > 0;
   // 右栏的开合与「显示哪个 Tab」归 store —— 打开一个文件这件事发起自另一条
   // 路由（Project files），会话页的 useState 那边够不着。见 stores/workspace-panel。
   // 宽度/拖拽/持久化随之搬进 WorkspacePanelHost。
@@ -1192,13 +1196,6 @@ export function SessionWorkspace({
         });
         return;
       }
-      if (target?.mode === "steer" && target.run_id === liveRunId && !activeQuestion
-          && !stopping && !waitingForInput && !draftPasteAttachments && !pendingFile
-          && !uploadingFiles && isProgressQuestion(draft)) {
-        setDraft(current => current === draft ? "" : current);
-        await checkProgress(draft);
-        return;
-      }
       await withPreparedDraft(async text => {
         const composed = composeReply(text, activeQuestion);
         if (composed === null) {
@@ -1218,7 +1215,11 @@ export function SessionWorkspace({
           pushError(t({ zh: "请先回答当前问题，再发送附件。", en: "Answer the current question before sending attachments." }));
           return false;
         }
-        const outcome = await dispatch(composed, target, minutes, selected);
+        const destination = progressTarget(target, text, {
+          liveRunId, stopping, answering: Boolean(activeQuestion || waitingForInput),
+          hasFiles: Boolean(draftPasteAttachments || pendingFile || uploadingFiles || selected.length),
+        });
+        const outcome = await dispatch(composed, destination, minutes, selected);
         if (outcome.kind === "sent") {
           uploadDraft.setState(state => ({ picked: state.picked.filter(row => !selected.includes(row)) }));
         }
@@ -1290,10 +1291,21 @@ export function SessionWorkspace({
           // 自己被 sending 锁着。接上。
           canInterject={mode === "api" && canCompose}
           onQueue={canCompose && targets.queue && sendTarget?.mode === "steer" ? () => void send(targets.queue) : undefined}
+          onPasteFiles={canCompose ? addFiles : undefined}
           onLongPaste={mode === "api" && canCompose ? pasteAsFile : undefined}
           uploadingFiles={uploadingFiles}
-          attachments={(draftPasteAttachments || materials.length + picked.length + parked.length > 0) && <>
+          attachments={(draftPasteAttachments || addingFiles || materials.length + picked.length + parked.length > 0) && <>
             {draftPasteAttachments}
+            {addingFiles && <ul aria-live="polite">
+              {pendingUploads.map(({ mutationId, file, queued }) => (
+                <li key={mutationId}>
+                  <span className="composer-upload">
+                    {queued ? t({ zh: "等待上传", en: "Queued" }) : t({ zh: "正在上传", en: "Uploading" })}
+                    {" · "}{file.name} · {formatBytes(file.size)}
+                  </span>
+                </li>
+              ))}
+            </ul>}
             {picked.length > 0 && <ul aria-label={t({ zh: "本次发送的附件", en: "Attachments for this message" })}>
               {picked.map(group => (
                 <li key={group.key}>
@@ -1323,7 +1335,7 @@ export function SessionWorkspace({
                   <li key={file.path}>
                     <button type="button" title={file.path} onClick={() => openWorkspaceFile(file.path)}>
                       <Paperclip size={13} aria-hidden="true" />
-                      <span>{file.name}</span>
+                      <span>{file.name}{typeof file.sizeBytes === "number" && ` · ${formatBytes(file.sizeBytes)}`}</span>
                     </button>
                   </li>
                 ))}
@@ -1802,6 +1814,36 @@ export function SessionWorkspace({
             }), receipt, pausePrompt];
           }}
         >
+          {view.networkReviews?.map(item => {
+            const target = networkReviewTarget(view, item.eventId);
+            return (
+              <div key={item.eventId} className="chat-inline-error" role="status">
+                <strong>{t({ zh: "未获联网授权", en: "Network access not approved" })} · {item.host}</strong>
+                <span>{item.node} · {item.blockerId} · {item.target} · {item.scope === "descendants"
+                  ? t({ zh: "本次运行和子运行", en: "This run and descendants" })
+                  : t({ zh: "仅本次运行", en: "This run only" })}</span>
+                <span>{[item.reason, item.whatFor].filter(Boolean).join(" · ")}</span>
+                {target ? (
+                  <>
+                    <small>{t({
+                      zh: "请先核对已有材料和在途作业。申请复核不会授权，仍需在新的授权卡上确认。",
+                      en: "Check existing materials and jobs first. Review grants no access. Decide on the new permission card.",
+                    })}</small>
+                    {canCompose && (!chat.sending || view.phase === "alive") && queue.length === 0 && (
+                      <button type="button" className="btn-secondary" onClick={() => {
+                        const answer = composeText(item.prompt);
+                        if (answer) void dispatch(answer, target);
+                      }}>{view.phase === "alive"
+                        ? t({ zh: "已核对，仍缺材料，本轮结束后复核", en: "Still missing · Review after this turn" })
+                        : t({ zh: "已核对，仍缺材料，申请复核", en: "Still missing after checking · Request review" })}</button>
+                    )}
+                  </>
+                ) : (
+                  <small>{t({ zh: "本轮结束后可核对是否仍需取件。", en: "Check whether retrieval is still needed when this turn ends." })}</small>
+                )}
+              </div>
+            );
+          })}
           {canCompose && continuation && !chat.sending && !science?.busy && queue.length === 0 && (
             <button type="button" className="btn-secondary" onClick={() => {
               const answer = composeText(t({ zh: "继续上次任务，先核对已有成果和已提交作业。", en: "Continue the previous task. Check existing results and submitted jobs first." }));

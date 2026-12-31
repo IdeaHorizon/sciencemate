@@ -47,6 +47,162 @@ _ACTIVE = set()
 _QUEUE_LIMIT = 20
 
 
+def _projection_actor(state, *, review=True):
+    """Bind permission at the host boundary. A later opt-in cannot authorize old data."""
+    from .autonomous_learning import _actor
+
+    if (
+        not state.project_id
+        or not state.project_worktree
+        or state.node_type == "_curator"
+        or (review and os.getenv("HARNESS_LEARNING_REVIEW") != "1")
+        or promised_read_only(state) is not None
+    ):
+        return None
+    book = Notebook(state, read_only=True)
+    return book, _actor(book)
+
+
+def pin_question_review(state, metadata, parent):
+    """Record eligibility per scientific change, not per plan-only ledger save."""
+    from .scientific_questions import substance
+
+    try:
+        auth = _projection_actor(state, review=False)
+        if not auth:
+            return
+        book, actor = auth
+        owner = digest([book.scope, actor])
+        metadata["projection_owner"] = owner
+        if os.getenv("HARNESS_LEARNING_REVIEW") != "1":
+            return
+        parent = parent or {}
+        same_study = all(
+            metadata.get(k) == parent.get(k) for k in ("working_study_scope", "protocol_version")
+        )
+        previous = {
+            str(r["id"]).strip().upper(): substance(r)
+            for r in parent.get("hypotheses", ())
+            if same_study
+        }
+        grants = {}
+        for row in metadata["hypotheses"]:
+            qid = str(row["id"]).strip().upper()
+            if previous.get(qid) != substance(row):
+                grants[qid] = owner
+            elif prior := parent.get("question_review", {}).get(qid):
+                grants[qid] = prior
+        if grants:
+            metadata["question_review"] = grants
+    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+        state.append_transcript("question_review_unavailable", reason=type(exc).__name__)
+
+
+def _projection_identity(state, metadata):
+    auth = _projection_actor(state, review=False)
+    if auth:
+        book, actor = auth
+        if metadata.get("projection_owner") == digest([book.scope, actor]):
+            return book, digest(["projection-v1", book.scope, actor, metadata])
+
+
+def record_projection(state, metadata, outcomes):
+    """A receipt acknowledges the deterministic projection only, never a review."""
+    if not metadata.get("projection_owner") or any(
+        item.get("projection_deferred")
+        or item.get("action") in ("failed", "flip_failed")
+        or item.get("reason") == "selected_version_not_chunked"
+        for item in outcomes
+    ):
+        return
+    try:
+        identity = _projection_identity(state, metadata)
+        if identity:
+            _, key = identity
+            book = Notebook(state)
+            with book.transaction(write=True) as db:
+                book._append(db, "science_projected", key, {"version": metadata["version"]})
+    except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
+        state.append_transcript("projection_receipt_unavailable", reason=type(exc).__name__)
+
+
+def interrupted_projection(state):
+    """Only a later Analysis owner of this study may project its current deposited head."""
+    from .ledger import sha256_text
+    from .research_state_reader import HEAD_STEM
+    from .study_history import working_study_scope
+
+    if state.node_type != "analysis" or not state.project_worktree:
+        return
+    store = state._worktree_store()
+    head = store.head(HEAD_STEM, include_saves=False) if store else None
+    if (
+        not head
+        or head.retired
+        or head.produced_by_node_type != "analysis"
+        or head.metadata.get("working_study_scope") != working_study_scope(state)
+        or not head.metadata.get("hypotheses")
+    ):
+        return
+    identity = _projection_identity(state, head.metadata)
+    if not identity:
+        return
+    book, key = identity
+    if book.path.exists():
+        with book.transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM events WHERE scope=? AND kind='science_projected' AND id=?",
+                (book.scope, key),
+            ).fetchone():
+                return
+    record = state.read_deposited_artifact(HEAD_STEM)
+    if (
+        record
+        and record["version"] == head.version
+        and record["metadata"] == head.metadata
+        and sha256_text(record["content"]) == head.sha256
+    ):
+        return record
+
+
+def prepare_question(state, metadata, claim, judgment):
+    """Write a versioned intent before the KB commit. It alone cannot start work."""
+    from .scientific_questions import substance
+
+    qid = str(judgment.get("question")).strip().upper()
+    grant = (metadata.get("question_review") or {}).get(qid)
+    if not grant:
+        return
+    try:
+        auth = _projection_actor(state)
+        if not auth:
+            return
+        view, actor = auth
+        if grant != digest([view.scope, actor]):
+            return
+        ticket = dict(
+            kind="question",
+            ref=claim,
+            version=judgment["version"],
+            source=digest(substance(judgment)),
+            actor=actor,
+        )
+        key = digest([view.scope, "question-v1", ticket])
+        book = Notebook(state)
+        with book.transaction(write=True) as db:
+            # Staged jobs are invisible to leases and budgets. The work index
+            # bounds reconciliation independently of terminal job history.
+            db.execute(
+                """INSERT OR IGNORE INTO jobs(scope,id,mode,payload,status,attempts,until,stamp)
+                   VALUES (?,?,'review',?,'projecting',0,0,?)""",
+                (book.scope, key, encode([ticket]), time.time()),
+            )
+    except (ValueError, TypeError, OSError, AttributeError, sqlite3.Error) as exc:
+        state.append_transcript(
+            "question_review_unavailable", claim=claim, reason=type(exc).__name__
+        )
+
+
 def queue(book, refs, *, mode="review"):
     if mode not in ("review", "synthesize", "procedure", "science") or not 1 <= len(refs) <= 3:
         raise ValueError("invalid batch")
@@ -58,18 +214,33 @@ def queue(book, refs, *, mode="review"):
     raw = encode(payload)
     if len(raw) > 4096:
         raise ValueError("oversized references")
-    key = digest([book.scope, mode, payload, "v1"])
+    ref = payload[0]
+    ticket = ref.get("ticket") if ref.get("kind") == "question" else None
+    key = ticket or digest([book.scope, mode, payload, "v1"])
     with book.transaction(write=True) as db:
         row = db.execute(
-            "SELECT status FROM jobs WHERE scope=? AND id=?", (book.scope, key)
+            "SELECT status,payload FROM jobs WHERE scope=? AND id=?", (book.scope, key)
         ).fetchone()
-        if row:
+        if row and row[0] != "projecting":
             return {"id": key, "status": row[0], "new": False}
         _expire(db, book.scope, time.time())
+        if ticket:
+            identity = {k: ref[k] for k in ("kind", "ref", "version", "source", "actor")}
+            if mode != "review" or len(payload) != 1 or not row or row[1] != encode([identity]):
+                raise ValueError("unregistered question")
+            # Old finalizers cannot retire a newer version or another actor's work.
+            db.execute(
+                """UPDATE jobs SET status='archived',stamp=? WHERE scope=?
+                       AND status IN ('projecting','ready','deferred','proposed')
+                       AND json_extract(payload,'$[0].kind')='question'
+                       AND json_extract(payload,'$[0].actor')=?
+                       AND json_extract(payload,'$[0].ref')=?
+                       AND json_extract(payload,'$[0].version')<?""",
+                (time.time(), book.scope, ref["actor"], ref["ref"], ref["version"]),
+            )
         if mode == "science":
             from .science_curator import queueable
 
-            ref = payload[0]
             if not queueable(book, db, ref):
                 return {"status": "skipped", "reason": "stale_source", "new": False}
             db.execute(
@@ -110,7 +281,10 @@ def queue(book, refs, *, mode="review"):
         status = "deferred" if count >= _QUEUE_LIMIT else "ready"
         db.execute(
             """INSERT INTO jobs(scope,id,mode,payload,status,attempts,until,stamp)
-                      VALUES (?,?,?,?,?,0,0,?)""",
+                      VALUES (?,?,?,?,?,0,0,?)
+                      ON CONFLICT(scope,id) DO UPDATE SET status=excluded.status,
+                      payload=excluded.payload,until=0,stamp=excluded.stamp
+                      WHERE jobs.status='projecting'""",
             (book.scope, key, mode, raw, status, time.time()),
         )
         if status == "deferred":
@@ -140,9 +314,9 @@ def artifact(state, identity):
     }
 
 
-def _questions(state, ids=None):
+def _questions(state, ids=None, *, tickets=None):
     from .knowledge_retrieval import read_scope
-    from .scientific_questions import assess_effective, question_digest, question_view
+    from .scientific_questions import assess_effective, question_digest, question_view, substance
 
     source = read_scope(state)
     rows = source.views("claims", "project")
@@ -151,6 +325,20 @@ def _questions(state, ids=None):
             continue
         if ids is not None and row["id"] not in ids:
             continue
+        ticket = {}
+        if tickets is not None:
+            # Only a successful KB write whose judgment still matches this
+            # workspace's ledger may consume a ticket. Plan-only edits keep
+            # _judgment_version. File/ledger substitutions do not.
+            ticket = tickets.get((row["id"], row.get("_judgment_version")))
+            if (
+                not ticket
+                or not row.get("_judgment_current")
+                or ticket["source"] != digest(substance(row["research_judgment"]))
+                or row.get("restriction")
+                in {"file_changed_or_unavailable", "artifact_changed_or_unavailable"}
+            ):
+                continue
         view = question_view(row, project_id=state.project_id)
         # Recheck the current source head in its recorded conditions. A curator
         # has no target experiment, so this is never a grant to reuse the result.
@@ -167,29 +355,68 @@ def _questions(state, ids=None):
             next_test=view["next_test"],
             fingerprint=assessed["fingerprint"],
         )
-        yield dict(kind="question", ref=row["id"], hash=digest(payload)), payload
+        yield dict(ticket, kind="question", ref=row["id"], hash=digest(payload)), payload
 
 
-def queue_questions(state, book, changes):
+def queue_questions(state, book, changes=None):
+    """Reconcile staged jobs. Legacy summary changes are advisory, never authority."""
     from .science_curator import projected_pin
 
-    changed = {item["claim_id"] for item in changes if item.get("changed") and item.get("claim_id")}
-    if not changed:
+    try:
+        auth = _projection_actor(state)
+    except ValueError as exc:
+        # A tenant without a verified actor cannot reconcile question tickets.
+        # Keep independently verified frozen ledger records eligible in kick().
+        state.append_transcript("question_review_unavailable", reason=type(exc).__name__)
         return 0
-    refs = [(p["status"] == "supported", r) for r, p in _questions(state, changed)]
+    if not auth or auth[0].scope != book.scope:
+        return 0
+    actor = auth[1]
+    with book.transaction() as db:
+        pending = db.execute(
+            """SELECT id,payload,stamp FROM jobs WHERE scope=? AND status='projecting'
+                AND until<=? AND json_extract(payload,'$[0].actor')=?
+                ORDER BY until LIMIT ?""",
+            (book.scope, time.time(), actor, _QUEUE_LIMIT),
+        ).fetchall()
+    if not pending:
+        return 0
+    tickets = {}
+    for key, raw, _ in pending:
+        [item] = json.loads(raw)
+        tickets[item["ref"], item["version"]] = dict(item, ticket=key)
+    refs = [(p["status"] == "supported", r) for r, p in _questions(state, tickets=tickets)]
+    pins = {r["ref"]: projected_pin(state, r["ref"]) for _, r in refs}
+    missing = [{"claim_id": key} for key, pin in pins.items() if not pin]
+    if missing:
+        # A process may die between the KB commit and local observations/graph.
+        # Batch their recovery and reuse the original live checks.
+        from .daily_learning import capture_projection
+
+        capture_projection(state, missing)
+    incomplete = {item["claim_id"] for item in missing if item.get("projection_deferred")}
+    matched = {ref["ticket"] for _, ref in refs if ref["ref"] not in incomplete}
+    if len(matched) != len(pending):
+        # A concurrent writer can still be committing its KB head. Rotate
+        # unresolved pins behind new work without using a lease or a token.
+        # Never resurrect abandoned projections after the recovery window.
+        now = time.time()
+        with book.transaction(write=True) as db:
+            db.executemany(
+                """UPDATE jobs SET until=?,status=CASE WHEN stamp<? THEN 'archived'
+                       ELSE 'projecting' END WHERE scope=? AND id=? AND status='projecting'""",
+                [
+                    (now, now - 86400, book.scope, key)
+                    for key, _, _ in pending
+                    if key not in matched
+                ],
+            )
     count = 0
     for _, ref in sorted(refs, key=lambda pair: pair[0]):
-        if pin := projected_pin(state, ref["ref"]):
+        if ref["ref"] in incomplete:
+            continue
+        if pin := pins[ref["ref"]] or projected_pin(state, ref["ref"]):
             ref["science"] = pin
-        with book.transaction(write=True) as db:
-            db.execute(
-                """UPDATE jobs SET status='archived',stamp=? WHERE scope=?
-                       AND status IN ('ready','deferred','proposed')
-                       AND json_extract(payload,'$[0].kind')='question'
-                       AND json_extract(payload,'$[0].ref')=?
-                       AND json_extract(payload,'$[0].hash')<>?""",
-                (time.time(), book.scope, ref["ref"], ref["hash"]),
-            )
         entry = queue(book, [ref])
         count += int(entry["new"])
         state.append_transcript("learning_question_queue", claim=ref["ref"], **entry)
@@ -207,7 +434,16 @@ def _read(book, state, refs):
                 if projected_pin(state, key) != item["science"]:
                     raise ValueError("stale graph projection")
             original = {k: v for k, v in item.items() if k != "science"}
-            found = next((p for r, p in _questions(state, {key}) if r == original), None)
+            tickets = None
+            if "ticket" in original:
+                from .autonomous_learning import _actor
+
+                if _actor(book) != original["actor"]:
+                    raise ValueError("review owner changed")
+                tickets = {(key, original["version"]): original}
+            found = next(
+                (p for r, p in _questions(state, {key}, tickets=tickets) if r == original), None
+            )
             if found is None:
                 raise ValueError("stale question")
             sources.append(encode(found))
@@ -295,6 +531,8 @@ def lease(book, *, daily_tokens, now, job_id=None, science_only=False):
                           AND until<=? AND attempts<3 AND (? IS NULL OR id=?)
                    AND (? OR mode!='science') AND (NOT ? OR mode='science')
                    AND (mode IN ('procedure','science') OR ?)
+                   AND (json_extract(payload,'$[0].ticket') IS NULL
+                        OR json_extract(payload,'$[0].actor')=?)
                    AND (json_extract(payload, '$[0].kind') NOT IN ('comparison','science')
                         OR json_extract(payload, '$[0].actor')=?)
                    AND (json_extract(payload,'$[0].science') IS NULL
@@ -311,6 +549,7 @@ def lease(book, *, daily_tokens, now, job_id=None, science_only=False):
                 remaining >= _SCIENCE_RESERVE,
                 science_only,
                 pending < _QUEUE_LIMIT,
+                actor if os.getenv("HARNESS_LEARNING_REVIEW") == "1" else None,
                 actor,
                 actor,
                 actor,
@@ -728,16 +967,14 @@ def kick(state, llm, summary=None):
             summary = None
         budget = int(os.getenv("HARNESS_LEARNING_TOKENS_PER_DAY", "0"))
         book = Notebook(state)
+        count = queue_questions(state, book) if state.project_worktree else 0
         if summary:
-            count = queue_questions(state, book, summary.get("kb_claim_projection") or [])
             for item in summary.get("artifacts", []):
                 if count >= 3:
                     break
-                if item.get("type") not in (
-                    "analysis_report",
-                    "experiment_log",
-                    "research_state",
-                ):
+                # Raw research_state markdown mixes questions from different
+                # revisions and grants. Only its pinned question jobs may run.
+                if item.get("type") not in ("analysis_report", "experiment_log"):
                     continue
                 try:
                     ref = artifact(state, item["id"])

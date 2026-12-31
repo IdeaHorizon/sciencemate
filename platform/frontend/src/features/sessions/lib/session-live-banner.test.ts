@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { projectSessionLiveBanner } from "./session-live-banner.ts";
-import { isProgressQuestion, progressAnswer } from "./progress-question.ts";
+import { isProgressQuestion, progressAnswer, progressTarget } from "./progress-question.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
 
 function ev(seq: number, kind: string, extra: Partial<ExecutionEvent> = {}): ExecutionEvent {
@@ -158,4 +158,19 @@ test("progress respects child termination and notes from legacy steps sharing th
   ];
   assert.match(progressAnswer(current, "s", "root", "zh"), /正在计算/);
   assert.doesNotMatch(progressAnswer([...current, ev(5, "run.failed", child)], "s", "root", "zh"), /正在计算/);
+});
+
+test("typed progress uses a durable dialogue target without retargeting other submissions", () => {
+  const steer = { mode: "steer", run_id: "active" } as const;
+  const live = { liveRunId: "active", answering: false, stopping: false, hasFiles: false };
+  assert.deepEqual(progressTarget(steer, "进度如何？", live), { mode: "progress", run_id: "active" });
+  assert.equal(progressTarget(steer, "进度如何？把文件发给我", live), steer);
+  for (const key of ["answering", "stopping", "hasFiles"] as const) {
+    assert.equal(progressTarget(steer, "/progress", { ...live, [key]: true }), steer);
+  }
+  assert.equal(progressTarget(steer, "Status?", { ...live, liveRunId: "new" }), steer);
+  for (const mode of ["next", "after_stop", "continue"] as const) {
+    const target = { mode, run_id: "active" };
+    assert.equal(progressTarget(target, "Status?", live), target);
+  }
 });

@@ -18,7 +18,11 @@ from shared.lib import process_control
 
 
 class SSHError(RuntimeError):
-    pass
+    """Keep the observed stage separate from untrusted server diagnostics."""
+
+    def __init__(self, message: str, *, stage: str = "remote"):
+        super().__init__(message)
+        self.stage = stage
 
 
 def _windows_askpass(directory: Path) -> Path:
@@ -31,7 +35,7 @@ def _windows_askpass(directory: Path) -> Path:
                      if (path := windows / "Microsoft.NET" / architecture
                          / "v4.0.30319" / "csc.exe").is_file()), None)
     if compiler is None:
-        raise SSHError("Windows SSH password helper is unavailable: .NET compiler not found")
+        raise SSHError("Windows SSH password helper is unavailable: .NET compiler not found", stage="helper")
     helper = directory / "_ssh_askpass.exe"
     source = Path(__file__).with_name("_ssh_askpass.cs")
     # Only fixed, shipped source is compiled. Credentials are added to the SSH
@@ -44,9 +48,9 @@ def _windows_askpass(directory: Path) -> Path:
             **process_control.group_spawn_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SSHError("Could not build Windows SSH password helper") from exc
+        raise SSHError("Could not build Windows SSH password helper", stage="helper") from exc
     if compiled.returncode or not helper.is_file():
-        raise SSHError("Could not build Windows SSH password helper")
+        raise SSHError("Could not build Windows SSH password helper", stage="helper")
     return helper
 
 
@@ -134,14 +138,17 @@ class SSHTransport:
             else:
                 argv[1:1] = ["-o", "BatchMode=yes"]
             with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-                process = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.PIPE,
-                    stdout=out,
-                    stderr=err,
-                    env=env,
-                    **process_control.group_spawn_kwargs(),
-                )
+                try:
+                    process = subprocess.Popen(
+                        argv,
+                        stdin=subprocess.PIPE,
+                        stdout=out,
+                        stderr=err,
+                        env=env,
+                        **process_control.group_spawn_kwargs(),
+                    )
+                except OSError as exc:
+                    raise SSHError("Could not start the local OpenSSH client", stage="client") from exc
                 group = process_control.Group.of(process.pid)
                 try:
                     process.communicate(json.dumps(payload).encode(), timeout=timeout)
@@ -149,7 +156,8 @@ class SSHTransport:
                     group.kill()
                     process.wait()
                     raise SSHError(
-                        "SSH response timed out; query the same job ID before retrying submission"
+                        "SSH response timed out; query the same job ID before retrying submission",
+                        stage="timeout",
                     ) from exc
                 out.seek(0)
                 raw = out.read(12 * 1024 * 1024 + 1)
@@ -160,7 +168,10 @@ class SSHTransport:
 
                     diagnostic = redact_values(diagnostic, secret_values([self.password]))
                 if process.returncode:
-                    raise SSHError(f"SSH failed ({process.returncode}): {diagnostic.strip()}")
+                    # OpenSSH reports 255 on connection errors. It cannot
+                    # distinguish a rejected login from an unreachable host.
+                    stage = "transport" if process.returncode == 255 else "remote"
+                    raise SSHError(f"SSH failed ({process.returncode}): {diagnostic.strip()}", stage=stage)
                 if len(raw) > 12 * 1024 * 1024:
                     raise SSHError("SSH response exceeded the transfer limit")
                 try:

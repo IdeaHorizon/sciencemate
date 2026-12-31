@@ -462,7 +462,7 @@ export function getSessionMaterials(projectId: string, sessionId: string, signal
   // Older servers ignore view but still return the same receipt fields from sources.
   const query = new URLSearchParams({ sessionId, path: "sources", view: "materials" });
   return requestJson<{ entries: {
-    name: string; path: string; sha256?: string; missing?: boolean;
+    name: string; path: string; sha256?: string; missing?: boolean; sizeBytes?: number;
     staged?: boolean; uploadId?: string; retryOf?: string;
   }[] }>(
     `/projects/${encodeURIComponent(projectId)}/repository/tree?${query}`, { signal },

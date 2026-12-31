@@ -426,6 +426,18 @@ export class ApiClient {
       `/remote-servers/${encodeURIComponent(id)}/check`, { method: "POST" });
   }
 
+  loginRemoteServer(id: string, login: {
+    auth_method: "password" | "key"; secret: string; remember_secret: boolean;
+  }) {
+    return this.onThisMachine<{ connected: true }>(
+      `/remote-servers/${encodeURIComponent(id)}/login`, { method: "POST", body: JSON.stringify(login) });
+  }
+
+  invalidateRemoteAvailability(id: string) {
+    this.recentAvailability.delete(id);
+    this.inflightAvailability.delete(id);
+  }
+
   async remoteServerAvailability(id: string) {
     const cached = this.recentAvailability.get(id);
     if (cached && Date.now() - cached.at < 3_000) {
@@ -433,23 +445,24 @@ export class ApiClient {
     }
     const existing = this.inflightAvailability.get(id);
     if (existing) return existing;
-    const request = (async () => {
-      const controller = new AbortController();
-      const deadline = setTimeout(() => controller.abort(), 8_000);
-      try {
-        const result = await this.onThisMachine<RemoteAvailability>(
-          `/remote-servers/${encodeURIComponent(id)}/availability`, { signal: controller.signal });
-        const now = Date.now();
-        this.recentAvailability.set(id, { value: result, at: now });
-        try {
-          this.availabilityChannel?.postMessage({ id, value: result, at: now });
-        } catch { /* noop */ }
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 8_000);
+    const request = this.onThisMachine<RemoteAvailability>(
+      `/remote-servers/${encodeURIComponent(id)}/availability`, { signal: controller.signal })
+      .then(result => {
+        // An in-flight read from before sign-in cannot replace the new status.
+        if (this.inflightAvailability.get(id) === request) {
+          const now = Date.now();
+          this.recentAvailability.set(id, { value: result, at: now });
+          try {
+            this.availabilityChannel?.postMessage({ id, value: result, at: now });
+          } catch { /* noop */ }
+        }
         return result;
-      } finally {
+      }).finally(() => {
         clearTimeout(deadline);
-        this.inflightAvailability.delete(id);
-      }
-    })();
+        if (this.inflightAvailability.get(id) === request) this.inflightAvailability.delete(id);
+      });
     this.inflightAvailability.set(id, request);
     return request;
   }

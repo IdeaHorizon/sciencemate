@@ -498,6 +498,44 @@ async def test_runtime_authentication_does_not_protect_an_ordinary_desktop(monke
     assert called == [True]
 
 
+async def test_remote_execution_subscription_streams_over_the_project_tunnel(ssh_server):
+    from app.api.v1.execution import _iter_remote_sse_frames
+
+    record, _, commands = ssh_server
+    requests = []
+
+    async def serve(reader, writer):
+        requests.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+            b": keepalive\n\nevent: execution\ndata: {\"sequence\": 8}\n\n"
+            b"event: end\ndata: {\"nextAfterSequence\": 8}\n\n"
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as backend:
+        record["runtime_port"] = backend.sockets[0].getsockname()[1]
+        store.save(record, {"api_token": TOKEN}, remember_secret=False)
+        async with asyncio.timeout(10):
+            frames = [frame async for frame in _iter_remote_sse_frames(
+                record["id"], project_id="project", session_id="session",
+                run_id="run", after_sequence=7, language="zh",
+            )]
+
+    assert frames == [("execution", {"sequence": 8}), ("end", {"nextAfterSequence": 8})]
+    request, = requests
+    assert request.startswith(
+        b"GET /api/v1/sessions/session/events/stream?runId=run&afterSequence=7 "
+    )
+    assert f"Authorization: Bearer {TOKEN}\r\n".encode() in request
+    assert b"X-Project: project\r\n" in request
+    assert b"X-Interface-Language: zh\r\n" in request
+    assert tunnels.connected(record["id"])
+    assert not commands
+
+
 async def test_closing_an_observation_stream_releases_the_reader_but_keeps_ssh(ssh_server):
     from app.services.remote_relay import PersonalProjectsRelay
 
@@ -1335,10 +1373,12 @@ async def test_remembered_ssh_login_survives_restart_and_reconfiguration(
             "/api/v1/remote-servers/connect", headers=headers, json=payload,
         )
         assert response.status_code == 409
-    for remember in [True, False]:
+    data.pop("remember_secret")
+    for preference, remember in [({}, True), ({"remember_secret": True}, True),
+                                 ({"remember_secret": False}, False)]:
         response = await client.post(
             "/api/v1/remote-servers/connect", headers=headers,
-            json={**data, "server_id": key, "remember_secret": remember},
+            json={**data, "server_id": key, **preference},
         )
         assert response.status_code == 202, response.text
         store._session_credentials.clear()
@@ -1385,3 +1425,136 @@ def test_busy_legacy_installer_requires_a_confirmed_known_version(mode, observed
         finally:
             server.shutdown()
             worker.join()
+
+
+async def test_reauthenticate_existing_runtime_without_provision_or_disconnect(
+    runtime_client,  # noqa: F811
+    ssh_server,
+    real_backend,
+    monkeypatch,
+):
+    from app.api.v1 import remote_servers as api
+
+    async def never_install(*args, **kwargs):
+        pytest.fail("A new login must never install or restart the remote runtime")
+
+    monkeypatch.setattr(api, "provision", never_install)
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, commands = ssh_server
+    record.update(auth_method="password", identity_file="", runtime_port=real_backend["port"])
+    key = record["id"]
+    path = f"/api/v1/remote-servers/{key}"
+    store.save(record, {"api_token": TOKEN}, remember_secret=False)
+    assert (await client.get(path + "/availability", headers=headers)).json()[
+        "state"
+    ] == "authentication_required"
+    login = {"auth_method": "password", "secret": PASSWORD, "remember_secret": True}
+    response = await client.post(path + "/login", headers=headers, json=login)
+    assert response.status_code == 200, response.text
+    assert PASSWORD not in response.text and TOKEN not in response.text
+    assert tunnels.connected(key)
+    endpoint = await tunnels.endpoint(record)
+    # A live tunnel proves nothing about the new password. Reject it without
+    # damaging the original tunnel, saved login or token.
+    failed = await client.post(path + "/login", headers=headers, json={**login, "secret": "wrong"})
+    assert failed.status_code == 409 and "wrong" not in failed.text
+    assert await tunnels.endpoint(record) == endpoint
+    # Open the encrypted record in three clean interpreter processes with no
+    # inherited tunnel or session cache. The temporary key stands in for the OS keychain.
+    from app.services import credential_key
+
+    probe = """
+import asyncio, sys
+from app.config import settings
+from app.services import credential_key, remote_servers
+from app.services.remote_transport import tunnels
+settings.platform_data_root = sys.argv[1]
+key = sys.stdin.buffer.read()
+credential_key.master_key = lambda: key
+async def main():
+    info = await remote_servers.ask(sys.argv[2], "GET", "/api/v1/remote-runtime")
+    assert info["personal"]
+    await tunnels.close()
+asyncio.run(main())
+"""
+    await tunnels.close()
+    for _ in range(3):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            probe,
+            str(settings.platform_data_root),
+            key,
+            cwd=REPO / "platform/backend",
+            stdin=asyncio.subprocess.PIPE,
+        )
+        await process.communicate(credential_key.master_key())
+        assert process.returncode == 0
+    # An explicit opt-out removes only the saved login.
+    response = await client.post(
+        path + "/login", headers=headers, json={**login, "remember_secret": False}
+    )
+    assert response.status_code == 200
+    assert store.credentials_for(key)["password"] == PASSWORD
+    assert not store.saved_login(record)
+    await tunnels.close()
+    store._session_credentials.clear()
+    assert store.credentials_for(key) == {"api_token": TOKEN}
+    assert real_backend["process"].poll() is None and not commands
+
+
+async def test_reauthentication_cannot_change_identity_or_save_an_unverified_login(
+    runtime_client,  # noqa: F811
+    ssh_server,
+    real_backend,
+):
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, commands = ssh_server
+    record.update(auth_method="password", identity_file="", runtime_port=real_backend["port"])
+    key = record["id"]
+    path = f"/api/v1/remote-servers/{key}/login"
+    login = {"auth_method": "password", "secret": PASSWORD, "remember_secret": True}
+    for fingerprint, token, method in [
+        (None, TOKEN, "password"),
+        ("SHA256:wrong", TOKEN, "password"),
+        (record["fingerprint"], "expired", "password"),
+        (record["fingerprint"], TOKEN, "key"),
+    ]:
+        store.save(
+            {**record, "fingerprint": fingerprint}, {"api_token": token}, remember_secret=False
+        )
+        response = await client.post(path, headers=headers, json={**login, "auth_method": method})
+        assert response.status_code == 409, response.text
+        assert not tunnels.connected(key)
+        assert store.credentials_for(key) == {"api_token": token}
+        assert not store.saved_login(record)
+    assert not commands
+
+
+async def test_adding_same_address_cannot_erase_saved_login_or_hide_corrupt_storage(
+    runtime_client,  # noqa: F811
+    ssh_server,
+    monkeypatch,
+):
+    from app.api.v1 import remote_servers as api
+
+    monkeypatch.setattr(api, "_start_install", lambda *a, **k: pytest.fail("Unexpected install"))
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, _ = ssh_server
+    record.update(auth_method="password", identity_file="")
+    store.save(record, {"api_token": TOKEN, "password": PASSWORD}, remember_secret=True)
+    data = {field: record[field] for field in ("name", "host", "username", "port", "auth_method")}
+    response = await client.post(
+        "/api/v1/remote-servers/connect",
+        headers=headers,
+        json={**data, "password": PASSWORD, "remember_secret": False},
+    )
+    assert response.status_code == 409
+    assert store.saved_login(record) == {"password": PASSWORD}
+    store._path(record["id"], ".enc").write_bytes(b"corrupted")
+    item = (await client.get("/api/v1/remote-servers", headers=headers)).json()["items"][0]
+    assert item["credential_error"] is True
+    assert TOKEN not in json.dumps(item) and PASSWORD not in json.dumps(item)

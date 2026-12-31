@@ -68,6 +68,7 @@ def env(tmp_path, monkeypatch):
         pytest.fail(f"Unexpected remote effect {action}")
 
     monkeypatch.setattr(remote_resources, "_handler", bridge)
+    monkeypatch.setattr(remote_resources, "_bindings", None)
     return state, rows, calls
 
 
@@ -90,6 +91,95 @@ async def scope_for(state, rid=A):
 
     resource, = (await managed_ssh.discover(state, rid))["project_resources"]
     return dict(SCOPE, target=f"{rid}@{resource['binding_sha256']}")
+
+
+@pytest.mark.parametrize("mode", ["assisted", "autonomous", "unattended", "continuous_research"])
+async def test_ssh_follows_coordinator_binding_for_new_submissions(env, monkeypatch, mode):
+    state, _, calls = env
+    monkeypatch.setattr(pause_driver, "_APPROVAL_POLICY", mode)
+    monkeypatch.setattr(pause_driver, "AUTO_APPROVE_ENABLED", mode != "assisted")
+    reads = []
+
+    async def bindings(current):
+        reads.append(current.project_id)
+        return [A]
+
+    monkeypatch.setattr(remote_resources, "_bindings", bindings)
+    preview = await discover(state)
+    assert reads == ["p"]  # one lookup for both same-name accounts
+    assert preview[A] == "project_bound"
+    assert preview[B] == ("unattended_would_deny" if pause_driver.unattended() else "confirmation_required")
+    plan = await submit(state, dry=True)
+    assert plan["new_job_approval"] == preview[A] and not plan["job_submitted"]
+    assert "submit" not in calls
+    resource_budget.declare(state, {"concurrent_jobs": 1})
+    job = await submit(state)
+    assert job["scheduler_phase"] == "running" and calls.count("submit") == 1
+    assert resource_budget.usage(state)["active_jobs"] == 1
+    intent, = (r for r in ledger.open_ledger(state).records() if r["kind"] == "intent")
+    assert intent["submit_authority"] == "project_bound"
+    assert not approvals.session_approval_grants(state)
+    assert (await control(state, "cancel_job", job["job_id"]))["status"] == "pause"
+    assert "cancel" not in calls
+    assert (await submit(state, B))["status"] == "pause"
+
+
+@pytest.mark.parametrize("change", ["unbound", "unavailable", "disabled", "read_only", "budget"])
+async def test_project_binding_is_live_and_only_replaces_the_submission_prompt(env, monkeypatch, change):
+    state, rows, calls = env
+
+    async def bindings(_):
+        if change == "unavailable" and "probe" in calls:
+            raise OSError("binding service unavailable")
+        return [] if change == "unbound" and "probe" in calls else [A]
+
+    monkeypatch.setattr(remote_resources, "_bindings", bindings)
+    assert (await submit(state, dry=True))["new_job_approval"] == "project_bound"
+    if change == "disabled":
+        rows[0]["is_enabled"] = False
+    elif change == "read_only":
+        side_effect_contract.declare_read_only(state)
+        assert (await discover(state))[A] == "read_only"
+    elif change == "budget":
+        resource_budget.declare(state, {"core_hours": 0.001}, declared_by="user")
+    result = await submit(state, walltime_minutes=10)
+    expected = {"disabled": "ssh_resource_unavailable", "read_only": "read_only", "budget": "budget_exhausted"}
+    assert result.get("reason", result["status"]) == expected.get(change, "pause")
+    assert "submit" not in calls and "put" not in calls
+
+
+async def test_project_binding_does_not_override_denial_of_the_same_dispatch(env, monkeypatch):
+    state, _, calls = env
+    state._tool_dispatches = {"original": "anchor"}
+    state.hook_state["_current_tool_call_id_being_executed"] = "original"
+    args = dict(scheduler="ssh", resource_id=A, command="echo sample", dry_run=False)
+    offer = (await tool_registry.execute("submit_job", state, **args))["pause_event"]
+    approvals.decide(state, offer, "deny")
+
+    async def bindings(_):
+        return [A]
+
+    monkeypatch.setattr(remote_resources, "_bindings", bindings)
+    retry = await tool_registry.execute("submit_job", state, **args)
+    assert retry["error_code"] == "approval_denied" and "submit" not in calls
+    assert (await submit(state))["scheduler_phase"] == "running"  # new dispatch
+    assert calls.count("submit") == 1
+
+
+async def test_new_project_binding_cannot_retarget_a_pending_approval(env, monkeypatch):
+    state, rows, calls = env
+    connected(rows[0])
+    offer = (await submit(state))["pause_event"]
+    op = approvals.decide(state, offer, "approve")["operation_id"]
+    change_binding(rows[0], "host")
+
+    async def bindings(_):
+        return [A]
+
+    monkeypatch.setattr(remote_resources, "_bindings", bindings)
+    result = await approvals.run_approved(state, op)
+    assert result["status"] == "pause" and result["pause_event"]["offer_id"] != offer["offer_id"]
+    assert "submit" not in calls
 
 
 @pytest.mark.parametrize("authorized_id", [None, A, B])

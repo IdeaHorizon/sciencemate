@@ -192,6 +192,9 @@ def first_page(state, query, papers, diagnostics, limit, **extra):
             pos = positions[key]
             unique[pos] = _merge_candidate(unique[pos], paper)
     diagnostics = dict(diagnostics)
+    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs") or {}
+    if inputs.get("required_questions"):
+        diagnostics["required_questions"] = inputs["required_questions"]
     if not diagnostics.get("source_counts"):
         diagnostics["source_counts"] = dict(Counter(p["source"] for p in unique if p.get("source")))
     snapshot = {"search_id": uuid.uuid4().hex, "query": query, "papers": unique,
@@ -235,7 +238,8 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     try:
         result = await academic_search.run_literature_search(
             {"query": query, "limit": 200}, progress,
-            enabled_sources=sources if explicit else None, year_from=year_from, screening=screening,
+            enabled_sources=sources if explicit else None, strict_sources=allowed is not None,
+            year_from=year_from, screening=screening,
             full_abstracts=True,
         )
         extra = await private_task if private_task else {"papers": [], "warnings": [], "sources": {}}
@@ -255,8 +259,10 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     if allowed:
         from .search_engines import is_source_allowed
         result = dict(result, papers=[p for p in result.get("papers", []) if is_source_allowed(p.get("source"), sources)])
-    public_and_school = merge_school_papers(result, extra.get("school_papers", []), limit=200)
-    papers = merge_channels(public_and_school["papers"], extra.get("cnki_papers", []))
+    school = extra.get("school_papers", []) if include_school else []
+    cnki = extra.get("cnki_papers", []) if "cnki" in sources else []
+    public_and_school = merge_school_papers(result, school, limit=200)
+    papers = merge_channels(public_and_school["papers"], cnki)
     if year_from is not None:
         def within_year(paper):
             try:
@@ -328,7 +334,10 @@ async def read_screening(state, search_id: str, offset: int = 0, limit: int = 10
     end = offset + len(batch)
     return {"status": "success", "search_id": search_id, "offset": offset,
             "next_offset": end if end < len(records) else None, "record_count": len(records),
-            "screening": snapshot["diagnostics"]["screening"], "adjacent_only": adjacent_only,
+            **{key: snapshot["diagnostics"][key] for key in (
+                "screening", "required_questions", "only_sources", "unavailable_sources"
+            ) if key in snapshot["diagnostics"]},
+            "adjacent_only": adjacent_only,
             "records": batch, "compiled_groups": trace["compiled_groups"],
             "planner_groups": trace["planner_groups"],
             "guidance": "相邻论文仅供补查，不能证明缺失的研究条件。可按题名用 search_papers 补查原文。"}

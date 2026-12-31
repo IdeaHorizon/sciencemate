@@ -1141,6 +1141,7 @@ async def _model_reply(
     system_continuation: bool = False,
     cancelled_run_ids: tuple[str, ...] = (),
     research_context: dict | None = None,
+    network_review: dict | None = None,
     research_deadline: dict | None = None,
 ):
     if rejoin is not None:
@@ -1220,6 +1221,7 @@ async def _model_reply(
             autonomy=autonomy,
             sandbox_attempt=sandbox_attempt,
             **({"research_context": research_context} if research_context else {}),
+            **({"network_review": network_review} if network_review else {}),
             **({"research_deadline": research_deadline} if research_deadline else {}),
             system_continuation=system_continuation,
             **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
@@ -1285,6 +1287,7 @@ async def execute_local_turn(
     admitted_command: Command | None = None,
     answer_run_id: str | None = None,
     research_deadline: dict | None = None,
+    platform_context_snapshot: dict | None = None,
 ) -> dict:
     """`system_continuation=True`：这一轮不是用户开口，是平台自己接着跑（重启后
     从断点续 continuous 研究）。它只改一件事 —— 那条驱动消息记成 `role="system"`
@@ -1307,17 +1310,15 @@ async def execute_local_turn(
         await apply_standby(db, user, role_bindings, admitted_command.payload["routeFallback"])
     backend = role_bindings[REASONING_ROLE]
     backend_id = str(backend.id)
-    if project:
-        conversation.platform_context_snapshot = build_platform_context_snapshot(
-            project=project,
-            session=conversation,
-        )
-        await db.flush()
-    platform_context_snapshot = (
-        dict(conversation.platform_context_snapshot)
-        if isinstance(conversation.platform_context_snapshot, dict)
-        else None
-    )
+    # Restart admission already froze this context alongside its command.
+    if platform_context_snapshot is None:
+        if project:
+            conversation.platform_context_snapshot = build_platform_context_snapshot(
+                project=project, session=conversation,
+            )
+            await db.flush()
+        if isinstance(conversation.platform_context_snapshot, dict):
+            platform_context_snapshot = dict(conversation.platform_context_snapshot)
     workspace_expected_head = str((platform_context_snapshot or {}).get("baseCommitSha") or "")
     execution_provenance = {
         "researchWorkspace": (platform_context_snapshot or {}).get("researchWorkspace"),
@@ -1967,13 +1968,10 @@ async def execute_local_turn(
 
         if continuation is not None:
             from app.models.execution import ASSERTS_ACTIVE_WORK
-            from app.services.restart_resume import _latest_runs
+            from app.services.restart_resume import _latest_root
             from app.services.science_goals import matches_revision
 
-            latest = next((r for r in await _latest_runs(db)
-                           if r.session_id == session_id and r.project_id == project_id), None)
-            if latest is not None:
-                await db.refresh(latest)
+            latest = await _latest_root(db, project_id, session_id)
             await db.refresh(conversation)
             await db.refresh(project)
             current_policy = await project_autonomy_policy(db, project, lang=language)
@@ -2038,6 +2036,9 @@ async def execute_local_turn(
             if saved_goal:
                 goal_control["continue_previous"] = True
             await db.commit()
+        review = payload.get("networkReview")
+        if review and review["target"] != autonomy.execution_target:
+            return await cancel_superseded()
         reply, usage, harness_result = await _model_reply(
             role_bindings,
             message,
@@ -2060,6 +2061,7 @@ async def execute_local_turn(
             rejoin=rejoin,
             language=language,
             system_continuation=system_continuation,
+            **({"network_review": review} if review else {}),
             **({"research_context": admitted_command.payload["researchContext"]}
                if admitted_command and admitted_command.payload.get("researchContext") else {}),
             **({"research_deadline": research_deadline} if research_deadline else {}),

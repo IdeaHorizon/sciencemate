@@ -163,3 +163,83 @@ def test_host_io_and_persistence_failures_do_not_become_unverified_success(tmp_p
     assert result["status"] == "error", result
     assert "unavailable" in result["error"]
     assert not reviewer.list_artifacts("review_critique", own_only=True)
+
+
+def test_explicit_source_and_target_pins_cannot_follow_replacement_bytes(tmp_path):
+    from core.review_revision import capture_references, claim_check
+
+    author = _bound_author(tmp_path)
+    subject = _subject(author, "conditions", targets=[{"target_id": "abstract", "sha256": "a" * 64}])
+    reviewer = _task(author, subject)
+    path = author.project_worktree / "S1.txt"
+    path.write_text("A: baseline 100, method 90.")
+    pin, = capture_references(reviewer, [{"path": str(path)}])
+    assert capture_references(reviewer, [pin]) == [pin]
+    row = {"target_id": "abstract", "status": "supported", "rationale": "A decreased by 10%.",
+           "references": [pin]}
+    with pytest.raises(ValueError, match="target_sha256"):
+        claim_check(reviewer, subject["id"], {**row, "target_sha256": "b" * 64})
+    artifact = {"artifact_id": subject["id"]}
+    pin_record, = capture_references(reviewer, [artifact])
+    for wrong in ({"version": pin_record["version"] + 1}, {"content_hash": "b" * 64},
+                  {"sha256": pin["sha256"]}):
+        with pytest.raises(ValueError):
+            capture_references(reviewer, [{**artifact, **wrong}])
+    path.write_text("B: baseline 100, method 70.")
+    with pytest.raises(ValueError, match="sha256"):
+        capture_references(reviewer, [pin])
+    result = asyncio.run(execute("submit_scientific_review", reviewer,
+                                 review={"summary": "Preserve the observation.", "claim_checks": [row]}))
+    native = json.loads(reviewer.read_artifact(result["artifact_id"])["content"])
+    assert not native["final_claim_checks"]
+    assert native["unbound_observations"][0]["requested_observation"] == row
+    assert "sha256" in native["unbound_observations"][0]["reason"]
+
+
+def test_same_results_passage_keeps_separate_conditions_and_claim_locations(tmp_path):
+    """Seven supplied reviewer judgments. This tests recording, not an LLM's accuracy."""
+    from core.review_revision import validate_review_references
+
+    author = _bound_author(tmp_path)
+    source = author.project_worktree / "S1.txt"
+    source.write_text("Mean time per job (ms). A: baseline 100, method 90. B: baseline 100, method 70.")
+    ref = {"path": str(source), "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+           "location": "S1 p. 1 Results"}
+    groups = {}
+    for group, value in [("A", 90), ("B", 70)]:
+        groups[group] = {**ref, "comparison": {
+            "group": group, "metric": "Mean time per job", "unit": "ms", "baseline": "100",
+            "value": str(value), "calculation": f"(100 - {value}) / 100 = {100-value}%"}}
+    # A correct Results sentence cannot clear a different claim in the Abstract.
+    cases = [
+        ("Results", "A and B took 10% and 30% less time.", "supported", "Each baseline is 100 ms.", "AB"),
+        ("Table", "Decreases span 10–30% in the tested groups.", "supported", "Both groups only.", "AB"),
+        ("Abstract", "A took 30% less time.", "contradicted", "30% belongs to B.", "AB"),
+        ("Discussion", "A took 11.1% less time.", "contradicted", "Divide by 100, not 90.", "A"),
+        ("Memory", "A reduced peak memory 10%.", "unverified", "S1 supplies times only.", ""),
+        ("Conclusion", "All untested workloads save at least 10%.", "unverified", "No such data in S1.", ""),
+        ("Cost", "Cost fell.", "out_of_scope", "Only timing was reviewed.", ""),
+    ]
+    targets, rows = [], []
+    for section, sentence, status, reason, selected in cases:
+        digest = hashlib.sha256(sentence.encode()).hexdigest()
+        targets.append({"target_id": section, "location": section, "sha256": digest, "text": sentence})
+        rows.append({"target_id": section, "target_sha256": digest, "status": status, "rationale": reason,
+                     "references": [groups[g] for g in selected] or [ref]})
+    subject = _subject(author, "fixed_results", targets=targets)
+    reviewer = _task(author, subject)
+    result = asyncio.run(execute("submit_scientific_review", reviewer, review={
+        "summary": "The abstract attributes the other group's result to A.", "claim_checks": rows}))
+    assert result["status"] == "success", result
+    native = json.loads(reviewer.read_artifact(result["artifact_id"])["content"])
+    actual = native["final_claim_checks"]
+    assert len(actual) == len(rows)
+    for submitted, saved in zip(rows, actual, strict=True):
+        assert saved["location"] == submitted["target_id"]
+        assert {k: saved[k] for k in submitted} == submitted
+    assert native["final_claim_coverage"]["unverified"] == ["Memory", "Conclusion"]
+    assert not validate_review_references(reviewer, native)
+    source.write_text("Different results.")
+    assert any("changed" in error for error in validate_review_references(reviewer, native))
+    source.unlink()
+    assert any("no longer readable" in error for error in validate_review_references(reviewer, native))

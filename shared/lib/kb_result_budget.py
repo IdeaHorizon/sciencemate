@@ -38,9 +38,12 @@ def _clip(s: Any, n: int = _TEXT_PREVIEW_CHARS) -> str:
     return text if len(text) <= n else text[:n] + "…"
 
 
-def summarize_kb_record(entity_type: str, r: dict) -> dict:
+def summarize_kb_record(entity_type: str, r: dict, *, query="") -> dict:
     """把一条 KB record 投影成轻量摘要行（几十~两百字符），保留 id + 判断/
     定位用的关键字段。想看全文用 get_kb_record(entity, id)。"""
+    if entity_type == "all":
+        kind = r["entity_type"]
+        return {**summarize_kb_record(kind, r, query=query), "entity_type": kind}
     base = {
         "id": r.get("id"),
         "scope": r.get("scope"),
@@ -101,6 +104,15 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
             "text": _clip(r.get("text"), 160),
             "n_authors": len(r.get("author_concept_ids") or []),
         })
+        if r.get("origin_artifact_id"):
+            base.update(origin_artifact_id=_clip(r["origin_artifact_id"], 175),
+                        origin_artifact_version=r.get("origin_artifact_version"))
+        if query:
+            from core.knowledge_passage import excerpt
+            from core.knowledge_retrieval import id_entity, is_current
+
+            if not id_entity(query) and is_current(r):
+                base.update(excerpt(r, query))
     # 入库见证（#730）跟着摘要行走：摘录截掉了注入那句，见证不能也跟着丢。
     # 读工具的数据框把它换成读时视图，不会原样给模型。
     if r.get(WITNESS_FIELD):
@@ -146,6 +158,7 @@ def budget_kb_search(
     entity_type: str,
     *,
     projection: str = "summary",
+    query: str = "",
     max_tokens: int = DEFAULT_RESULT_TOKEN_BUDGET,
 ) -> dict:
     """search_kb 的统一返回构造：投影 + token 预算，保证输出与 KB 总量无关。
@@ -166,8 +179,10 @@ def budget_kb_search(
         kept, truncated = budget_rows(records, max_tokens=max_tokens)
         if truncated:
             # full 模式超预算 → 降级为 summary（信息保全：所有匹配仍以摘要呈现）
-            summary_rows = [summarize_kb_record(entity_type, r) for r in records]
-            kept, truncated = budget_rows(summary_rows, max_tokens=max_tokens)
+            kept, truncated = budget_rows(
+                records, max_tokens=max_tokens,
+                projector=lambda r: summarize_kb_record(entity_type, r, query=query),
+            )
             return {
                 "status": "success",
                 "entity_type": entity_type,
@@ -199,7 +214,7 @@ def budget_kb_search(
     # summary（默认）
     rows, truncated = budget_rows(
         records, max_tokens=max_tokens,
-        projector=lambda r: summarize_kb_record(entity_type, r),
+        projector=lambda r: summarize_kb_record(entity_type, r, query=query),
     )
     out = {
         "status": "success",

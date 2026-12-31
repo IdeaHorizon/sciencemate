@@ -10,6 +10,7 @@ import hashlib
 import json
 
 from core.coordinator_turn import identity
+from core.research_observation import content_signal, material_signal, receipt_signals
 
 KEY = "_research_no_delivery"
 RECONSIDER = 6
@@ -57,22 +58,100 @@ def _fingerprint(value):
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def _delivery(result):
+def _assessment_signal(state, report):
+    """Observe changes in the underlying evidence, not reissued report IDs.
+
+    A revision of a judgment can deserve attention even on the same samples.
+    Ignore paths, order, report wording and dispatch IDs. This is a reminder
+    to check the work, never a test of truth or statistical independence.
+    """
+    from shared.lib.scientific_assessments import pinned_assessment
+
+    try:
+        record = pinned_assessment(state, report)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError):
+        # Missing history cannot turn a report identifier into new evidence.
+        record = None
+    meta = (record or {}).get("metadata") or {}
+    sources = set()
+    for row in meta.get("evidence_observations") or ():
+        if isinstance(row, dict) and row.get("status") == "available":
+            if digest := material_signal(state, row):
+                sources.add(digest)
+    receipts = meta.get("study_comparison_results") or [meta.get("study_comparison_result")]
+    for receipt in receipts:
+        if isinstance(receipt, dict):
+            sources.update(receipt_signals(state, receipt))
+    choice = report.get("direction_choice") or {}
+    premise = choice.get("decisive_premise") or {}
+    source, pair = premise.get("source") or {}, premise.get("paired_measurement") or {}
+    if source.get("status") == "located" and source.get("sha256"):
+        if digest := material_signal(state, source):
+            sources.add(digest)
+    measurement = None
+    if pair.get("status") == "counted":
+        measurement = [
+            material_signal(state, pair),
+            pair.get("left"),
+            pair.get("right"),
+            pair.get("counts"),
+        ]
+    issues = {
+        key: item.get("disposition") for key, item in (meta.get("issue_reviews") or {}).items()
+    }
+    return (
+        "assessment",
+        sorted(sources),
+        measurement,
+        issues,
+        report.get("disposition"),
+        report.get("study_action"),
+        choice.get("action"),
+    )
+
+
+def _published(state, key, materials):
+    for material in materials:
+        field = "artifact_id" if key == "artifact_ids" else "path"
+        pin = material if isinstance(material, dict) else {field: material}
+        if signal := material_signal(state, pin):
+            yield "material", signal
+        elif not getattr(state, "project_worktree", None):
+            # A legacy return may only have an opaque locator. Notice it
+            # once; minting more names cannot keep resetting the watch.
+            yield "unverified", key
+
+
+def _delivery(state, result):
     report = result.get("returned_assessment") or {}
     if isinstance(report, dict) and report.get("article_hold"):
         # Reissuing the same unsupported writing opinion creates a fresh
         # report ID every time. It cannot keep a research loop alive by itself.
         return
+    if isinstance(report, dict) and report.get("artifact_id"):
+        # current_delivery can also contain the report's exported path and
+        # aliases. Do not count that same opinion via a second channel.
+        if not report.get("author_declared_provisional"):
+            yield _assessment_signal(state, report)
+        return
+    receipt = result.get("study_comparison_result") or {}
+    outputs = receipt.get("returned_artifacts") or ()
+    if receipt.get("observations") or (
+        outputs and all(isinstance(row, dict) and row.get("content_hash") for row in outputs)
+    ):
+        # Updated measurements often reuse an output name. Preserve material
+        # differences across versions and ignore re-exported identical data.
+        signals = sorted(set(receipt_signals(state, receipt)))
+        if signals:
+            yield "measurement", signals
+        return
     delivery = result.get("current_delivery") or {}
     if isinstance(delivery, dict):
         for key in ("workspace_paths", "artifact_ids"):
-            for material in delivery.get(key) or ():
-                yield key, material
-    if isinstance(report, dict) and report.get("artifact_id"):
-        yield "artifact_ids", report["artifact_id"]
+            yield from _published(state, key, delivery.get(key) or ())
 
 
-def _materials(records):
+def _materials(state, records):
     for call in records:
         result = call.get("result")
         if (
@@ -88,18 +167,18 @@ def _materials(records):
             if content:
                 # Renaming a file, refreshing a timestamp or allocating an
                 # artifact ID must not turn identical bytes into new work.
-                yield "written", content
+                if signal := content_signal(content, args.get("path", "")):
+                    yield "written", signal
             elif result.get("artifact_id"):
-                yield "artifact_ids", result["artifact_id"]
+                yield from _published(state, "artifact_ids", [result["artifact_id"]])
         elif name in {"run_bash", "execute_python"}:
-            for output in result.get("published") or ():
-                yield "workspace_paths", output
+            yield from _published(state, "workspace_paths", result.get("published") or ())
         elif name == "run_node":
-            yield from _delivery(result)
+            yield from _delivery(state, result)
         elif name == "run_nodes_parallel":
             for item in result.get("results") or ():
                 if isinstance(item, dict) and item.get("status") == "success":
-                    yield from _delivery(item)
+                    yield from _delivery(state, item)
 
 
 def _new(watch, observations):
@@ -120,8 +199,33 @@ def _new(watch, observations):
 
 def child_delivery(state, result):
     watch = _watch(state, create=True)
-    if watch is not None and _new(watch, _delivery(result)):
+    if watch is not None and _new(watch, _delivery(state, result)):
         watch["edits"] = 0
+        if child := result.get("child_run_id"):
+            pending = watch.setdefault("pending_children", [])
+            pending.append(child)
+            del pending[:-_HISTORY]
+
+
+def _returned(watch, records):
+    # The synchronous child callback runs before the tool batch is recorded.
+    # Count its new evidence in that batch, not as a subsequent stalled turn.
+    pending = watch.get("pending_children", [])
+    if not pending:
+        return False
+    matched = False
+    for row in records:
+        result = row.get("result")
+        if not isinstance(result, dict) or row.get("name") not in {
+            "run_node",
+            "run_nodes_parallel",
+        }:
+            continue
+        for child in result.get("results") or [result]:
+            if isinstance(child, dict) and child.get("child_run_id") in pending:
+                pending.remove(child["child_run_id"])
+                matched = True
+    return matched
 
 
 def note_batch(state, records, *, calculation=None):
@@ -129,10 +233,11 @@ def note_batch(state, records, *, calculation=None):
     watch = _watch(state, create=True)
     if watch is None:
         return False
-    observations = list(_materials(records))
+    observations = list(_materials(state, records))
     if calculation and calculation.get("console_sha256"):
         observations.append(("calculation", calculation["console_sha256"]))
-    if _new(watch, observations):
+    returned = _returned(watch, records)
+    if _new(watch, observations) or returned:
         watch["delivered"] = True
         # A numerical result can change on every run. Keep it. Conversely,
         # endlessly editing one's own progress file is activity without a check.
@@ -172,9 +277,10 @@ def note_turn(state, result):
     watch = _watch(state, create=True)
     if watch is None:
         return
-    if watch.pop("delivered", False) or _new(
-        watch, _materials(getattr(result, "tool_calls", ()) or ())
-    ):
+    records = getattr(result, "tool_calls", ()) or ()
+    returned = _returned(watch, records)
+    watch.pop("pending_children", None)
+    if watch.pop("delivered", False) or returned or _new(watch, _materials(state, records)):
         return
     if result.terminal_cause in _FAILURES:
         watch["failures"] = watch.get("failures", 0) + 1

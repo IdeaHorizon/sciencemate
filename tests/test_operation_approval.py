@@ -723,3 +723,19 @@ async def test_a_permission_without_persistent_run_identity_is_never_offered(ope
     minimal = SimpleNamespace(run_id="no-directory", node_type="experiment", hook_state={})
     with pytest.raises(approvals.ApprovalError, match="persistent run"):
         await tool_registry.execute("approval_probe", minimal, value="frozen")
+
+
+@pytest.mark.asyncio
+async def test_late_input_defers_approved_action_and_duplicate_answer_cannot_replay_it(operation):
+    state, effects = operation
+    payload = await pending(state)
+    record = approve(state, payload)
+    state.hook_state["injected_messages"] = [
+        {"user_message_id": "late", "user_text": "先不要继续", "content": "用户补充要求"}
+    ]
+    result = await approvals.run_approved(state, record["operation_id"])
+    assert not result["executed"] and result["reason"] == "direction_refresh_required"
+    state.hook_state.pop("injected_messages")
+    approve(state, payload)
+    assert await approvals.run_approved(state, record["operation_id"]) == result
+    assert effects == []

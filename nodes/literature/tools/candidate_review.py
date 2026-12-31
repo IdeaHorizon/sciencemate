@@ -5,7 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
-from shared.contrib.literature_identity import (ARXIV_DOI, arxiv_reference, content_key,
+from shared.contrib.literature_identity import (ARXIV_DOI, arxiv_reference, metadata_key_for,
                                                 normalize_doi, normalize_title, paper_identity)
 
 from .academic_tool import POOL_KEY, SEEN_KEY, _coverage, _load, delivery_key
@@ -72,8 +72,10 @@ class CandidateIdentities:
         self.coverage = coverage
         self.versions = defaultdict(set)
         self.title_only = set()
+        papers = tuple(papers)
+        self._metadata_key = metadata_key_for(papers)
         for paper in papers:
-            key = content_key(paper)
+            key = self._metadata_key(paper)
             ref = arxiv_reference(paper)
             if ref.error:
                 continue
@@ -90,7 +92,7 @@ class CandidateIdentities:
         ref = arxiv_reference(paper)
         if ref.error:
             return None
-        key = content_key(paper)
+        key = self._metadata_key(paper)
         title, year = group = _title_year(paper)
         aliases, versions = self.dois[group], self.preprints[group]
         if key:

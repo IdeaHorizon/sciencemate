@@ -49,6 +49,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -161,13 +162,17 @@ def _looks_like_a_payload(directory: Path) -> bool:
         (directory / "harness" / VERSION_MARKER).is_file()
 
 
+def _matches_version(directory: Path, version: str) -> bool:
+    return _looks_like_a_payload(directory) and version_of(directory / "harness") == version
+
+
 def active_payload_dir(data_root: Path) -> Path | None:
     """指针指着的那一版，且它真的完整 —— 否则当没有（回落随包那份）。"""
     pointer = read_pointer(data_root)
     if pointer is None:
         return None
     candidate = payload_root(data_root) / pointer.version
-    return candidate if _looks_like_a_payload(candidate) else None
+    return candidate if _matches_version(candidate, pointer.version) else None
 
 
 def version_of(harness_dir: Path | None) -> str | None:
@@ -175,7 +180,7 @@ def version_of(harness_dir: Path | None) -> str | None:
         return None
     try:
         text = (Path(harness_dir) / VERSION_MARKER).read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     return text or None
 
@@ -569,12 +574,65 @@ def describe_installed(data_root: Path, harness_dir: Path | None) -> tuple[str |
     return version_of(harness_dir), "bundled"
 
 
+def _running_payload(data_root: Path, harness_dir: Path | None) -> Path | None:
+    """The pointer, the selected harness and any swapped-in backend must agree."""
+    active = active_payload_dir(data_root)
+    if not active or not harness_dir:
+        return None
+    if Path(harness_dir).resolve() != (active / "harness").resolve():
+        return None
+    app = active / "extras" / "app"
+    if (app / "launcher.py").is_file() and app.resolve() != Path(__file__).resolve().parents[1]:
+        return None
+    return active
+
+
+def _discard_record(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not remove obsolete %s: %s", path.name, exc)
+
+
+def _stage_consumed(data_root: Path, version: str) -> bool:
+    staged = payload_root(data_root) / "staged" / version
+    target = payload_root(data_root) / version
+    return not staged.exists() and active_payload_dir(data_root) == target
+
+
+def reconcile_apply_error(
+    data_root: Path, harness_dir: Path | None, *, cleanup: bool = True,
+) -> str:
+    """Failures belong to the staged attempt. A committed retry consumes that attempt.
+
+    Older launchers can leave an unversioned error even after a successful handover.
+    A failed stage keeps its pointer, including when its files are incomplete.
+    """
+    path = apply_error_path(data_root)
+    try:
+        record = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+    active = _running_payload(data_root, harness_dir)
+    if active is None:
+        return record
+    stage = staged_pointer_path(data_root)
+    if stage.exists():
+        version = (_read_json(stage) or {}).get("version")
+        if version != active.name or not _stage_consumed(data_root, version):
+            return record
+    if cleanup:
+        _discard_record(path)
+    return ""
+
+
 def staged_version(data_root: Path) -> str | None:
     data = _read_json(staged_pointer_path(data_root))
     version = (data or {}).get("version")
     if not isinstance(version, str) or not version:
         return None
-    return version if _looks_like_a_payload(payload_root(data_root) / "staged" / version) else None
+    staged = payload_root(data_root) / "staged" / version
+    return version if _matches_version(staged, version) else None
 
 
 def check_for_update(data_root: Path, harness_dir: Path | None, configured_source: str,
@@ -595,13 +653,11 @@ def check_for_update(data_root: Path, harness_dir: Path | None, configured_sourc
                           just_updated=just_updated(data_root))
     # A pointer can have switched while developer mode still runs another tree.
     # Announce success only when this process actually runs the updated version.
-    if status.just_updated and (developer_mode or status.just_updated["to"] != installed):
+    if status.just_updated and (developer_mode or status.just_updated["to"] != installed
+                                or not _running_payload(data_root, harness_dir)):
         status.just_updated = None
-    try:
-        status.apply_error = said_by_the_record(
-            apply_error_path(data_root).read_text(encoding="utf-8").strip(), lang) or None
-    except OSError:
-        status.apply_error = None
+    status.apply_error = said_by_the_record(
+        reconcile_apply_error(data_root, harness_dir, cleanup=False), lang) or None
     if developer_mode:
         status.staged_version = None
         status.error = say({"zh": "正在使用开发者源码。请在开发者模式中切回安装版，重启后使用已安装的更新。",
@@ -832,8 +888,14 @@ def apply_staged_at_launch(data_root: Path) -> str | None:
     if not isinstance(version, str) or not version:
         return None
     staged = payload_root(data_root) / "staged" / version
+    target = payload_root(data_root) / version
+    if _stage_consumed(data_root, version):
+        # A previous launch committed current.json before cleanup was interrupted.
+        _discard_record(staged_pointer_path(data_root))
+        _discard_record(apply_error_path(data_root))
+        return None
     try:
-        if not _looks_like_a_payload(staged):
+        if not _matches_version(staged, version):
             raise UpdateError(f"已下载的 {version} 不完整（缺少必要文件）",
                               en=f"The downloaded {version} is incomplete (required files are missing)")
         problem = why_the_payload_cannot_start(staged)
@@ -843,7 +905,6 @@ def apply_staged_at_launch(data_root: Path) -> str | None:
                 en=f"Version {version} cannot start on this computer, so the current version is "
                    "still in use. Download the installer again to install this version.",
                 evidence=f"\n  {problem}")
-        target = payload_root(data_root) / version
         if target.exists():
             shutil.rmtree(target)
         os.replace(staged, target)
@@ -858,10 +919,6 @@ def apply_staged_at_launch(data_root: Path) -> str | None:
             "notes_url": notes_url if isinstance(notes_url, str) and notes_url else None,
             "announced": False,
         })
-        staged_pointer_path(data_root).unlink(missing_ok=True)
-        apply_error_path(data_root).unlink(missing_ok=True)
-        _prune(data_root, keep={version, previous})
-        return version
     except Exception as exc:
         try:
             # 两种语言都记下：读它的是「关于」页，而写它的这一刻（启动器里）不知道那一屏
@@ -871,11 +928,19 @@ def apply_staged_at_launch(data_root: Path) -> str | None:
                 "安装更新时出错，已继续使用当前版本", en="Something went wrong while installing the update, "
                 "so the current version is still in use", evidence=f"\n  {type(exc).__name__}: {exc}"))
             record = {"zh": said.said_in("zh"), "en": said.said_in("en"), "evidence": said.evidence.strip()}
-            apply_error_path(data_root).write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            _write_json_atomically(apply_error_path(data_root), record)
         except OSError:
             pass
         return None
 
+    # Replacing current.json commits the switch. Cleanup errors cannot undo it.
+    _discard_record(staged_pointer_path(data_root))
+    _discard_record(apply_error_path(data_root))
+    try:
+        _prune(data_root, keep={version, previous})
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not prune old payloads: %s", exc)
+    return version
 
 
 #: 探一次「载荷里的后端能不能被 import」要多久算超时。它只做 import，不开端口、不连库。
@@ -975,12 +1040,16 @@ def rollback(data_root: Path) -> str | None:
     current = read_pointer(data_root)
     if current is None or not current.previous:
         return None
-    if not _looks_like_a_payload(payload_root(data_root) / current.previous):
+    previous = payload_root(data_root) / current.previous
+    if not _matches_version(previous, current.previous):
         return None
+    # Cancel the pending retry first, or it would override rollback at next launch.
+    staged_pointer_path(data_root).unlink(missing_ok=True)
     _write_json_atomically(pointer_path(data_root), {
         "version": current.previous, "previous": None,
         "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
+    _discard_record(apply_error_path(data_root))
     return current.previous
 
 

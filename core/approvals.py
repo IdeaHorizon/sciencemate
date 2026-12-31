@@ -481,7 +481,8 @@ def _offer(record):
     capability = meta.get("type") == "capability_grant"
     options = source.get("options") or ["批准执行", "拒绝"]
     operation = record["operation"]
-    reusable_scope = _normalize_reusable_scope(source)
+    review = record.get("network_review")
+    reusable_scope = None if review else _normalize_reusable_scope(source)
     from core.secrets import redact
 
     renewal_notice = ""
@@ -489,7 +490,10 @@ def _offer(record):
         renewal_notice = (
             "上次确认已超时（超过有效期），原操作尚未执行。请重新核对并确认是否继续。\n\n"
         )
-    uncovered_reason = str(record.get("uncovered_reason") or "").strip()
+    uncovered_reason = (
+        f"复核原步骤 {review['request']['blockerId']}。只批准当前申请的范围，取件结果需另行核实。"
+        if review else str(record.get("uncovered_reason") or "").strip()
+    )
     uncovered_block = f"\n{uncovered_reason}\n" if uncovered_reason else ""
     context = (
         renewal_notice
@@ -524,6 +528,8 @@ def _offer(record):
     extra_meta = {
         "approval_operation_id": record["operation_id"],
     }
+    if review:
+        extra_meta["network_review_event_id"] = review["request"]["eventId"]
     if reusable_scope is not None:
         extra_meta["reusable_scope"] = reusable_scope
     if uncovered_reason:
@@ -648,6 +654,8 @@ async def capture(state, result):
             return record["result"]
         if record.get("phase") in {"approved", "executing"}:
             return await run_approved(state, record["operation_id"])
+        if record.get("network_review"):
+            return _paused(record)
         if not own_claim:
             from shared.lib.dangerous_commands import preauthorized
 
@@ -677,8 +685,23 @@ async def capture(state, result):
             # New operator and session grants always take precedence over an
             # old automatic denial. Returning to assisted mode allows a person
             # to decide again. Rephrasing the reason does not create authority.
+            from core import network_review
             from core.capability_grants import prior_egress_denial
             from core.pause_driver import unattended
+
+            review = network_review.claim(
+                state, operation, record["question"]["metadata"], record["operation_id"]
+            )
+            if review is False:
+                denied = decide(state, _offer(record), "deny", answered_by="review_unavailable")
+                return denied["result"]
+            if review:
+                with _record(state, record["operation_id"]) as (record, path):
+                    if record["phase"] != "pending":
+                        return payload_result(record)
+                    record["network_review"] = review
+                    _write(path, record)
+                return _paused(record)
             if unattended() and (prior := prior_egress_denial(state, record["question"]["metadata"])):
                 denied = decide(state, _offer(record), "deny", answered_by="auto")
                 return {**denied["result"], "blocker_id": prior["blocker_id"],
@@ -716,7 +739,10 @@ def decide(state, payload, choice, *, answered_by="person"):
             raise ApprovalError("This approval has been superseded")
         if choice not in {"approve", "approve_session", "deny"}:
             raise ApprovalError("An explicit approve or deny choice is required")
-        reusable_scope = _normalize_reusable_scope(record["question"])
+        review = record.get("network_review")
+        reusable_scope = None if review else _normalize_reusable_scope(record["question"])
+        if review and choice == "approve" and answered_by != "person":
+            raise ApprovalError("A network review requires a human decision")
         if choice == "approve_session" and reusable_scope is None:
             raise ApprovalError("Session-scoped approval is not available for this operation")
         if record.get("decision") == choice and record.get("phase") != "pending":
@@ -840,19 +866,33 @@ def apply_capability_decision(state, record):
         )
         granted = bool(granted and grants.gpu_lease(state) is not None)
     elif approved:
+        from core import network_review
+
+        review = record.get("network_review")
+        if review and (review["identity"] != network_review.identity(state)
+                       or not network_review.pending(state, review["request"])):
+            return {"status": "error", "error_code": "review_superseded", "executed": False,
+                    "error": "The execution identity changed or the step is no longer pending."}
         granted = grants.grant_from_answer(
             state, str(meta.get("host") or ""), "approve", reason=str(meta.get("reason") or ""),
             scope="descendants" if record.get("decision") == "approve_session" else meta.get("scope", "run"),
+            review_binding=review["identity"] if review else None,
         )
         granted = bool(granted and grants.is_granted(state, str(meta.get("host") or "")))
     else:
         granted = False
         if record.get("answered_by") == "auto":
-            grants.record_not_granted(state, meta)
+            reviewable = record["operation"]["tool"] == "request_network_access"
+            grants.record_not_granted(
+                state, meta, operation_id=record["operation_id"] if reviewable else ""
+            )
     state.append_transcript(
         "capability_grant_answered",
         capability=meta.get("capability"),
         host=meta.get("host"),
+        scope=meta.get("scope", "run"),
+        reporting_node=state.node_type,
+        execution_target=record["operation"]["execution_target"],
         granted=granted,
         answer_unreadable=False,
         answered_by=record.get("answered_by", "person"),

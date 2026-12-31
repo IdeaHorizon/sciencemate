@@ -14,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from . import mpi_runtime
+
 try:
     from . import ledger as _ledger
     from . import action_boundary as _boundary
@@ -184,6 +186,14 @@ def _reconcile_legacy_task(state: Any, record: dict[str, Any]) -> dict[str, Any]
                 "error": f"{type(exc).__name__}: {exc}", "completed_task_ids": []}
 
 
+def _mpi_receipt(row, record):
+    world = row.get("mpi_world")
+    if not world:
+        return {}
+    notice = mpi_runtime.rank_notice(world, (record.get("requested_resources") or {}).get("mpi_ranks"))
+    return {"mpi_world": world, **({"mpi_notice": notice} if notice else {})}
+
+
 def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, Any] | None,
                     scheduler_result: dict[str, Any] | None = None, observed_by: str = "",
                     output_observation: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -231,6 +241,7 @@ def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, A
                 return {"settled": False, "reason": "ledger_write_failed", "nonce": nonce,
                         "error": f"{type(exc).__name__}: {exc}"}
         return {"settled": True, "already": True, "nonce": nonce, "derived_state": prior.get("derived_state"),
+                **_mpi_receipt(prior, record),
                 "exit_code": prior.get("exit_code"), "record": prior,
                 "legacy_task_reconciliation": _reconcile_legacy_task(state, record)}
     derived_state, exit_code = _derive(scheduler, evidence)
@@ -244,6 +255,8 @@ def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, A
     try:
         from nodes.experiment.tools.study_measurement import terminal as study_terminal
         measurement = study_terminal(state, nonce, record, observation, derived_state, exit_code)
+        if world := mpi_runtime.job_world(record, observation):
+            measurement["mpi_world"] = world
         stored_observation = _capture.persist_observation(state, f"job-{nonce}", observation)
         row = _ledger.open_ledger(state, write=True).append_once(
             "job_terminal", f"job_terminal:{nonce}", nonce=nonce, scheduler=scheduler, external_id=job_id,
@@ -261,6 +274,7 @@ def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, A
                 "derived_state": derived_state, "exit_code": exit_code,
                 "error": f"{type(exc).__name__}: {exc}"}
     result = {"settled": True, "already": False, "nonce": nonce, "derived_state": derived_state,
+              **_mpi_receipt(row, record),
               "exit_code": exit_code, "record": row, "observation": stored_observation,
               "legacy_task_reconciliation": _reconcile_legacy_task(state, record)}
     try:

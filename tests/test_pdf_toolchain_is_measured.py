@@ -181,6 +181,37 @@ def test_describe_says_unknown_works_and_broken_differently():
     assert "实测**不可用**（tectonic（没有 biber））" in line and "program not found" in line
 
 
+def test_current_environment_never_executes_or_reuses_stale_probes(monkeypatch, tmp_path):
+    monkeypatch.setattr(latex, "_texlive_bin_dirs", lambda: ())
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(pdf_toolchain, "measure", lambda *a, **kw: pytest.fail("No initial probe"))
+    pdf_toolchain._write_record({"works": True, "identity": {"compiler": "stale"}})
+    status = pdf_toolchain.describe_for_prompt()
+    assert "实测可用" not in status and "未找到" in status
+    assert all(name in status for name in ("xelatex", "tectonic", "biber", "bibtex"))
+    assert pdf_toolchain.read_record()["identity"] == {"compiler": "stale"}
+
+    monkeypatch.setattr(latex.execution_target, "_declared",
+                        latex.execution_target.parse("wsl:Ubuntu"))
+    pdf_toolchain._write_record({"works": True, "identity": pdf_toolchain.identity()})
+    status = pdf_toolchain.describe_for_prompt()
+    assert "实测可用" not in status and "未找到" not in status
+    assert "wsl:Ubuntu" in status
+
+
+def test_public_failure_excludes_private_source_paths_logs_and_unknown_programs():
+    failure = {"status": "error", "error_code": _errs.TOOLCHAIN_MISSING,
+               "missing_dependencies": [{"file": "biblatex.sty"}, {"file": "/private/hidden.sty"}],
+               "stderr_tail": "private logs"}
+    facts = pdf_toolchain.failure_observation(failure)
+    text = pdf_toolchain.describe_failure(facts)
+    assert "biblatex.sty" in text and "private" not in str(facts) and "hidden" not in text
+    assert "private" not in pdf_toolchain.describe_failure(dict(kind="program", program="/private"))
+    unsafe = {"kind": "dependencies", "missing": ["private"]}
+    assert "private" not in pdf_toolchain.describe_failure(unsafe)
+    assert not pdf_toolchain.describe_failure({"kind": "private"})
+
+
 @pytest.mark.parametrize("stored, same_identity, remeasured", [
     ({"works": True}, True, False),    # 编过、工具没换：用它
     ({"works": True}, False, True),    # 工具换了（升级、装了 biber）：重测

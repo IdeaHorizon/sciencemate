@@ -82,6 +82,53 @@ def build_request_envelope(
     }
 
 
+def data_request_id(request: Mapping[str, Any]) -> str:
+    """Keep the original Experiment ledger identity distinct from wire digests."""
+    raw = json.dumps(request, ensure_ascii=False, sort_keys=True)
+    return "data_request__" + hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def request_envelope(request: Mapping[str, Any], spec_id: str, revision: int = 1) -> dict:
+    """Logical request shared across callers. Core owns each actual dispatch ID."""
+    return build_request_envelope(
+        spec_id=spec_id, spec_revision=revision,
+        dispatch_id=f"{spec_id}:r{revision}", attempt_id="",
+        request_sha256=canonical_digest(request),
+        purpose=str(request.get("purpose") or ""),
+        request_kind=str(request.get("request_kind") or "formal_input_preparation"),
+        required_assets=request.get("required_assets") or (),
+    )
+
+
+def bind_coordinator_request(state, inputs: dict) -> dict | None:
+    """Only an explicit file request against a readable frozen plan can be reused.
+
+    Ordinary Data consultations still receive their original inputs. Never
+    overwrite a caller's conflicting pin or attest to a supplied envelope.
+    """
+    from core.ledger import sha256_text
+
+    aid = inputs.get("source_prereg_artifact_id")
+    if (inputs.get("request_kind") != "formal_input_preparation"
+            or inputs.get("scientific_parameters") != "frozen_prereg_only"
+            or "handoff_envelope" in inputs or "spec" in inputs
+            or not isinstance(inputs.get("required_assets"), list) or not inputs["required_assets"]
+            or not isinstance(aid, str) or not aid.startswith("pre_registration__")):
+        return None
+    plan = state.read_deposited_artifact(aid)
+    if (not plan or state.resolve_artifact_id(aid) != aid or plan["type"] != "pre_registration"
+            or not plan["metadata"].get("frozen")
+            or sha256_text(plan["content"]) != plan["content_hash"]):
+        return None
+    pins = {"source_prereg_version": plan["version"], "source_prereg_content_hash": plan["content_hash"]}
+    if any(key in inputs and (type(inputs[key]) is not type(value) or inputs[key] != value)
+           for key, value in pins.items()):
+        return None
+    request = {**inputs, **pins}
+    return {**request, "spec": json.dumps(request, ensure_ascii=False, sort_keys=True),
+            "handoff_envelope": request_envelope(request, data_request_id(request))}
+
+
 def extract_request_envelope(node_inputs: Any) -> dict[str, Any] | None:
     if not isinstance(node_inputs, Mapping):
         return None

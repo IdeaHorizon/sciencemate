@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+MEASUREMENT_FIELDS = ("group", "metric", "unit", "value")
+COMPARISON_FIELDS = (*MEASUREMENT_FIELDS, "baseline", "calculation")
 DISPOSITIONS = ("maintained", "resolved", "withdrawn", "unverified")
 CLAIM_STATUSES = ("supported", "contradicted", "unverified", "out_of_scope")
 
@@ -215,13 +217,30 @@ def capture_references(state: Any, references: list[dict] | None) -> list[dict]:
         location = str(reference.get("location") or "").strip()
         if reference.get("artifact_id"):
             record = _record(state, str(reference["artifact_id"]))
-            checked.append({"artifact_id": record["id"], "version": record["version"],
-                            "content_hash": record["content_hash"], "location": location,
-                            "artifact_type": record.get("type"),
-                            "historical_review": record.get("type") == "review_critique"})
+            bound = {"artifact_id": record["id"], "version": record["version"],
+                     "content_hash": record["content_hash"], "location": location,
+                     "artifact_type": record.get("type"),
+                     "historical_review": record.get("type") == "review_critique"}
         else:
             path = _project_path(state, str(reference["path"]), allow_library=True)
-            checked.append({"path": str(path), "sha256": _file_hash(path), "location": location})
+            bound = {"path": str(path), "sha256": _file_hash(path), "location": location}
+        # A supplied pin describes what the reviewer saw, even if the source
+        # was replaced *before* submission. Never restamp it with new bytes.
+        for field in ("version", "content_hash", "sha256"):
+            if field in reference and (field not in bound or type(reference[field]) is not type(bound[field])
+                                       or reference[field] != bound[field]):
+                raise ValueError(f"Review reference {field} does not match the current source")
+        if "comparison" in reference:
+            comparison = reference["comparison"]
+            if (not location or not isinstance(comparison, dict)
+                    or not set(MEASUREMENT_FIELDS) <= comparison.keys()
+                    or comparison.keys() - set(COMPARISON_FIELDS)
+                    or any(not isinstance(v, str) or not v.strip() for v in comparison.values())):
+                raise ValueError("A comparison needs its source location, group, metric, unit and reported value")
+            # Observations stay with their source row. A derived value belongs
+            # in calculation, never in the original measurement.
+            bound["comparison"] = dict(comparison)
+        checked.append(bound)
     return checked
 
 
@@ -437,6 +456,9 @@ def claim_check(state: Any, subject_id: str, check: dict) -> dict:
                    if (row.get("target_id") or row.get("id")) == identifier), None)
     if target is None:
         raise ValueError(f"Unknown final-claim target for this review subject: {identifier}")
+    target_hash = target.get("sha256") or _digest(target)
+    if "target_sha256" in check and check["target_sha256"] != target_hash:
+        raise ValueError("target_sha256 does not match the current manuscript claim")
     status = check.get("status")
     rationale = str(check.get("rationale") or "").strip()
     if status not in CLAIM_STATUSES or not rationale:
@@ -445,7 +467,9 @@ def claim_check(state: Any, subject_id: str, check: dict) -> dict:
     printed = _printed_evidence(state, subject, check)
     if status in {"supported", "contradicted"} and not references:
         raise ValueError("A factual final-claim finding needs actual source or calculation references")
-    return {"target_id": identifier, "target_sha256": target.get("sha256") or _digest(target),
+    from core.research_target import review_stamp
+    return {**review_stamp(state), "target_id": identifier,
+            "target_sha256": target_hash,
             "location": target.get("location"), "status": status,
             "rationale": rationale, "references": references, **printed}
 

@@ -31,7 +31,8 @@ async def research_learning(
             from core import study_runtime
 
             if operation == "protocol":
-                protocol = study_runtime.describe(state)
+                view = study_runtime.inspect_study(state)
+                protocol = view["protocol"]
                 if "judgment" in protocol:
                     from core.research_learning import digest
 
@@ -40,11 +41,14 @@ async def research_learning(
                         view=digest(protocol["judgment"]),
                         action=protocol["judgment"]["transfer"]["action"],
                     )
-                return {"status": "success", "protocol": protocol}
+                return {"status": "success", **view}
             result = await study_runtime.execute(
                 state, choice, evidence=evidence, probability=probability
             )
-            return frame_payload({"status": "success", **result}, via="kb")
+            reply = {"status": "success", **result}
+            if result["passed"] is False:
+                reply["next_check"] = study_runtime.inspect_study(state, last=choice)["next_check"]
+            return frame_payload(reply, via="kb")
         if operation in ("forecast", "apply") and promised_read_only(state) is not None:
             return {"status": "error", "reason": "read_only"}
         book = Notebook(state, read_only=operation not in ("forecast", "apply"))
@@ -97,6 +101,8 @@ register_tool(
             "图谱参数放 science。查实测先用 explore，kind 选 evidence，可省略 query。"
             "宿主绑定开放课题时 instrument 查设计与可用操作，discover(spec) 试探，"
             "confirm(plan,可选bridge) 锁定一次盲检。"
+            "先独立判断方向，再用 landscape(query,可选domain,conditions,budget) 查同条件证据、"
+            "反例、预测误差与待验证方向。domain 精确筛选登记研究，普通项目观测用 query。"
             "lessons(query,domain) 找可借鉴的跨学科检验，类比须在目标独立复验。"
             "inquire(key,domain,mode,protocol,scope,plan,可选bridge) 冻结预期，须宿主核验。"
             "survey(domain,mode,protocol,scope,spec) 汇总同口径结果，summarize_cases 同参数保存。"
@@ -108,6 +114,7 @@ register_tool(
             "更新加 id 和 expected 当前版本，withdraw(id,expected_digest) 撤回自己的想法。"
             "check(predicate,conditions) 一次返回同条件实测值、方向和反例。"
             "synthesize(title,tests,conditions) 汇总后返回可用于交接的 node.id。"
+            '新测量前用 research_learning(operation="register_pilot", science=...) 冻结预测策略。'
             "calibrate(tests,pilots,conditions) 核对试点收益与 validation，勿将回测作验证。"
             "distinguish(ids,budget) 比较预测。methods_for_skill(family,revision) 反查方法，"
             "bind_skill/unbind_skill 另需方法 id、expected_digest。所有建议都要独立复核。"

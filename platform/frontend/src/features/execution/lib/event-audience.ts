@@ -106,6 +106,9 @@ const AUDIENCE: Record<ExecutionEventKind, EventAudience> = {
   "run.injected": "process",
   "run.recovering": "process",
   "run.blocked": "process",
+  "network.decided": "process",
+  "resource.acquired": "process",
+  "resource.failed": "process",
   // 「我在睡，睡到几点」是运行态记账，不是说给人听的话 —— 人要看的是
   // 那条实时状态行（它会显示停靠到几点），不是流水里多一行事件。
   "run.parked": "process",

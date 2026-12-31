@@ -511,6 +511,23 @@ class Notebook:
                 item.pop("proof", None)
             yield row, item
 
+    @staticmethod
+    def source_groups(rows):
+        """Group observations by workspace and any shared input."""
+        from .scientific_judgment import _clusters
+
+        entries = {}
+        for i, (row, item) in enumerate(rows):
+            inputs = item.get("proof", {}).get("inputs")
+            if inputs:
+                for source in inputs:
+                    entries[(row["scope"], source, i)] = i
+            else:
+                # Preserve legacy source collapsing. These records have no experimental standing.
+                key = "note:" + digest(item["source"])
+                entries[(key, key, i)] = i
+        return _clusters(entries)
+
     def retrieve(self, topic, conditions, *, limit=3):
         """Resolve all authority and contradictions before limiting the display."""
         from .autonomous_learning import current, read_snapshot
@@ -520,7 +537,8 @@ class Notebook:
         with read_snapshot(self) as db:
             rows = list(self._visible(db, topic, conditions))
             methods = current(self.state, db=db, book=self)
-        lanes, sources, directions, representatives = set(), set(), {}, {}
+        groups = self.source_groups(rows)
+        lanes, directions, representatives = set(), {}, {}
         for row, item in rows:
             proof = item.pop("proof", {})
             if row["grant_id"]:
@@ -535,7 +553,6 @@ class Notebook:
                 target = "unverified:" + item["kind"]
             direction = item["direction"]
             lanes.add(row["lineage"])
-            sources.add(group)
             directions.setdefault(target, set()).add(direction)
             key = (target, group, direction)
             # The private claim locator and donor paths never leave this API.
@@ -576,14 +593,14 @@ class Notebook:
             )
         )
         match = methods.get("topic") == topic and methods.get("conditions") == conditions
-        result = dict(independent=len(sources), contributions=len(lanes))
+        result = dict(independent=len(groups), contributions=len(lanes))
         if match:
             if methods.get("comparisons"):
                 result["comparisons"] = methods["comparisons"]
             if methods["records"]:
                 # A measurement and a procedure have different targets.
                 conflict |= bool(methods["conflict"])
-                result.update(independent=methods["independent"], finding_lineages=len(sources))
+                result.update(independent=methods["independent"], finding_lineages=len(groups))
                 records = methods["records"] + records
                 records.sort(key=lambda r: r["direction"] == "supports")
         return dict(
@@ -648,7 +665,7 @@ class Notebook:
             )
             queued = dict(
                 db.execute(
-                    """SELECT status,count(*) FROM jobs WHERE scope=?
+                    """SELECT status,count(*) FROM jobs WHERE scope=? AND status!='projecting'
                 GROUP BY status""",
                     (self.scope,),
                 )

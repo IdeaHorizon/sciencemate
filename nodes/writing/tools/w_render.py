@@ -1105,6 +1105,9 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
         "manuscript_project": project,
         "generated_main_sha256": state.hook_state.get("writing_generated_main_sha256")}
     if res.get("status") != "success":
+        from shared.lib.pdf_toolchain import failure_observation
+
+        report.update(render_run_id=state.run_id, render_failure=failure_observation(res))
         # 是稿子的错还是这台机器的事，由编译那一层定（_compile_latex 的失败归属：没有 TeX
         # 报错时它会拿已知能编过的样本在同一条路上重编）。这里只转述，不另下判断 ——
         # 曾经这里写死「改那一节再 render_manuscript」，干净 Windows 上 tectonic 根本起不来

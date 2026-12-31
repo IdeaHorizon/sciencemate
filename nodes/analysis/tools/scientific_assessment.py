@@ -29,6 +29,13 @@ _CHOICE_FIELDS = {
 }
 
 
+_OPTIONAL_DIRECTION = {
+    "prediction": "What do you expect to observe in the proposed check? Omit if unknown.",
+    "stop_if": "When would further investment cease to be justified?",
+    "reopen_if": "What new observation or resource would justify reopening?",
+}
+
+
 def _decision_premise(state, premise):
     """Keep the author's inference and its source independently inspectable."""
     fields = ("interpretation", "if_wrong")
@@ -74,8 +81,17 @@ def _direction_choice(state, proposal):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{key}: {meaning}")
         choice[key] = value.strip()
+    for key in _OPTIONAL_DIRECTION:
+        if key in proposal:
+            value = proposal[key]
+            if not isinstance(value, str) or not value.strip() or len(value) > 800:
+                raise ValueError(f"Provide a non-empty {key} of at most 800 characters, or omit it.")
+            choice[key] = value.strip()
     if choice["selected_course"].casefold() == choice["alternative"].casefold():
         raise ValueError("The alternative must be a distinct research course or stopping option.")
+    if proposal.get("history_use") is not None:
+        from core.research_decisions import use_read
+        choice["history_use"] = use_read(state, proposal["history_use"])
     if proposal.get("decisive_premise") is not None:
         choice["decisive_premise"] = _decision_premise(state, proposal["decisive_premise"])
     return choice
@@ -166,7 +182,7 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         basis="insufficient_evidence", manuscript_implications=None,
         evidence_paths=None, artifact_ids=None, project_replan=None, study_dispatch_id=None,
         study_dispatch_ids=None, study_action=None, direction_choice=None, provisional=False, finding=None,
-        responds_to_message_id=None, manuscript_case=None, issue_reviews=None, **_):
+        responds_to_message_id=None, manuscript_case=None, issue_reviews=None, direction_reviews=None, **_):
     if assessment is None:
         assessment = finding
     if not isinstance(assessment, str) or not assessment.strip():
@@ -281,6 +297,15 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         metadata["study_comparison_result"] = receipts[0]
     if len(receipts) > 1:
         metadata["study_comparison_results"] = receipts
+    if direction_reviews is not None:
+        from core.research_decisions import reviewed_outcomes
+
+        try:
+            if provisional:
+                raise ValueError("Only a final opinion can review a direction.")
+            metadata["direction_reviews"] = reviewed_outcomes(state, persisted, direction_reviews)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            return {"status": "error", "error": str(exc)}
     if issue_reviews and research_issues.enabled(state):
         try:
             metadata["issue_reviews"] = issue_review.bind_reviews(
@@ -390,9 +415,25 @@ register_tool(ToolDefinition(
             "When assigned returned comparisons, select the dispatch_id you are judging here, or use "
             "study_dispatch_ids for a joint judgment. A result identified only after return is exploratory.")},
         "study_dispatch_ids": {"type": "array", "items": {"type": "string"}, "description": "Related returned comparisons interpreted together in this opinion; cite exact dispatch IDs from this study session."},
+        "direction_reviews": {"type": "array", "minItems": 1, "maxItems": 12,
+            "description": "Optional interpretation of a direction prediction for each cited study dispatch. "
+                           "Use only decision_id values bound before dispatch. This opinion cannot certify a forecast.",
+            "items": {"type": "object", "properties": {
+                "dispatch_id": {"type": "string"}, "decision_id": {"type": "string"},
+                "outcome": {"type": "string", "enum": ["consistent", "contradicted", "unresolved"]},
+                "reason": {"type": "string", "maxLength": 800}},
+                "required": ["dispatch_id", "decision_id", "outcome", "reason"], "additionalProperties": False}},
         "direction_choice": {"type": "object", "description": "For a consequential choice of what to study next, separate from study_action on the original test. A valid negative result can motivate investigating a new lead. The caller decides whether to act.",
                              "properties": {"action": {"type": "string", "enum": list(_COURSES)},
                                             **{key: {"type": "string", "description": value} for key, value in _CHOICE_FIELDS.items()},
+                                            **{k: {"type": "string", "description": v, "maxLength": 800}
+                                               for k, v in _OPTIONAL_DIRECTION.items()},
+                                            "history_use": {"type": "object",
+                                                "description": "Optional. How did a previously inspected research_learning source affect this choice? Report even a rejection. This does not establish benefit.",
+                                                "properties": {"science_id": {"type": "string"},
+                                                    "response": {"type": "string", "enum": ["adopted", "modified", "rejected", "deferred"]},
+                                                    "reason": {"type": "string", "maxLength": 500}},
+                                                "required": ["science_id", "response", "reason"], "additionalProperties": False},
                                             "decisive_premise": {"type": "object",
                                                 "description": "For a choice resting on a consequential empirical or theoretical premise, identify what the source actually identifies. Cite a short passage of the underlying calculation, observation or derivation if available; an unavailable premise can remain conditional.",
                                                 "properties": {"interpretation": {"type": "string"},

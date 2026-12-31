@@ -11,6 +11,7 @@ import contextvars
 import logging
 from concurrent.futures import ThreadPoolExecutor
 
+from core.curator_audit import integration_scope
 from core.ledger import sha256_text
 from core.side_effect_contract import promised_read_only
 from core.state import State
@@ -100,6 +101,7 @@ def enqueue(parent, ids):
         # shared Git lane, no live reference to the mutable parent session.
         child.project_worktree = parent.project_worktree
         child.project_root = parent.project_root
+        child.integration_scope = integration_scope(parent)
         child.append_transcript("run_start", node_type="_curator", mode="integration",
                                 parent_run_id=parent.run_id, background=True, sources=selected)
         _worker.submit(contextvars.copy_context().run, _integrate, child, store, selected)
@@ -153,7 +155,8 @@ def _integrate(child, store, selected):
         child.append_transcript("curator_integration_receipt", results=results, background=True)
         child.write_summary({"run_id": child.run_id, "node_type": child.node_type,
                              "project_id": child.project_id, "mode": "integration",
-                             "status": status, "background": True, "results": results})
+                             "status": status, "background": True, "results": results,
+                             "integration_scope": child.integration_scope})
         child.append_transcript("run_end", status=status)
     except OSError:
         _log.exception("Could not record curator receipt %s", child.run_id)

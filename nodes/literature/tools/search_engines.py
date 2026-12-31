@@ -21,7 +21,9 @@ import httpx
 from .config import SEARCH_ENGINES, DEFAULT_RESULTS_PER_SOURCE, PER_SOURCE_LIMITS
 from .crossref_http import crossref_list_get
 from shared.contrib.literature_provenance import selected_metadata_provenance
-from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
+from shared.contrib.literature_identity import (
+    PublicationIdentityIndex, arxiv_reference, paper_identity,
+)
 from shared.contrib.publication_categories import published_journal_metadata
 
 
@@ -83,6 +85,7 @@ class Paper:
     author_identities: list = field(default_factory=list)
     verified_author_ids: list = field(default_factory=list)
     zenodo_creators: list = field(default_factory=list)
+    arxiv_id: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -1473,12 +1476,15 @@ class SearchManager:
         arxiv_timeout_seconds: float = 15.0,
         per_source_limits: dict[str, int] | None = None,
         results_callback: Callable[[list], None] | None = None,
+        use_local_index: bool = True,
     ):
-        try:
-            from .local_index import LocalPaperIndex
-            self.local_index = LocalPaperIndex()
-        except Exception:
-            self.local_index = None
+        self.local_index = None
+        if use_local_index:
+            try:
+                from .local_index import LocalPaperIndex
+                self.local_index = LocalPaperIndex()
+            except Exception:
+                pass  # The public providers remain usable without an index.
         self._s2_key = sem_scholar_key or os.environ.get("SEMANTIC_SCHOLAR_API_KEY", "")
         self._results_callback = results_callback
         self._progress_callback = progress_callback
@@ -1562,11 +1568,34 @@ class SearchManager:
                 rows = conn.execute("SELECT doi,title,year,source,metadata_json FROM papers WHERE " + clauses + " ORDER BY updated_at DESC LIMIT ?", (*params, max(1, int(limit)))).fetchall()
         except sqlite3.Error:
             return []
-        out=[]
-        for doi,title,year,source,raw in rows:
-            try: meta=json.loads(raw or "{}") if isinstance(raw,str) else {}
-            except (TypeError,ValueError): meta={}
-            out.append(Paper(title=str(title or meta.get("title") or ""), authors=meta.get("authors") or [], year=year, venue=str(meta.get("venue") or ""), doi=str(doi or ""), source=str(source or meta.get("source") or ""), citations=int(meta.get("citations") or 0), url=str(meta.get("url") or ""), abstract=str(meta.get("abstract") or ""), keywords=meta.get("keywords") or [], pub_type=str(meta.get("pub_type") or "journal-article"), pub_date=str(meta.get("pub_date") or meta.get("published_at") or ""), pdf_url=str(meta.get("pdf_url") or ""), is_oa=bool(meta.get("is_oa")), oa_url=str(meta.get("oa_url") or ""), subjects=meta.get("subjects") or [], arxiv_categories=meta.get("arxiv_categories") or []))
+        out = []
+        for key, title, year, source, raw in rows:
+            try:
+                meta = json.loads(raw or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            ref = arxiv_reference(meta)
+            if ref.error:
+                continue
+            # An asset lookup key may encode an arXiv version or a URL hash.
+            # Keep it private and return the DOI actually supplied by the source.
+            fallback = "" if ref.number or str(key).startswith("url:") else key
+            out.append(Paper(
+                title=str(title or meta.get("title") or ""), authors=meta.get("authors") or [],
+                year=year, venue=str(meta.get("venue") or ""),
+                doi=str(meta.get("doi", fallback) or ""), arxiv_id=ref.identifier,
+                source=str(source or meta.get("source") or ""),
+                citations=int(meta.get("citations") or 0),
+                url=str(meta.get("url") or ""), abstract=str(meta.get("abstract") or ""),
+                keywords=meta.get("keywords") or [],
+                pub_type=str(meta.get("pub_type") or "journal-article"),
+                pub_date=str(meta.get("pub_date") or meta.get("published_at") or ""),
+                pdf_url=str(meta.get("pdf_url") or ""), is_oa=bool(meta.get("is_oa")),
+                oa_url=str(meta.get("oa_url") or ""), subjects=meta.get("subjects") or [],
+                arxiv_categories=meta.get("arxiv_categories") or [],
+            ))
         return out
 
     async def search_local(self, query: str, limit: int = 200) -> "SearchResults":
@@ -1963,9 +1992,10 @@ class SearchManager:
         return bool(re.search(r'[\u4e00-\u9fff]', query))
 
     def _merge_results(self, results1: list, results2: list) -> list:
-        identities = PublicationIdentityIndex()
+        records = results1 + results2
+        identities = PublicationIdentityIndex(candidates=records)
         merged = []
-        for p in results1 + results2:
+        for p in records:
             if not paper_identity(p):
                 continue
             publication = published_journal_metadata(p)
@@ -1987,7 +2017,7 @@ class SearchManager:
                 # 又对同一篇论文发起跨源元数据补齐请求。
                 scalar_fields = (
                     "abstract", "venue", "year", "url", "citations", "pdf_url",
-                    "oa_url", "pub_date", "pub_type", "doi",
+                    "oa_url", "pub_date", "pub_type", "doi", "arxiv_id",
                 )
                 for field_name in scalar_fields:
                     current = getattr(existing, field_name, None)
@@ -2265,14 +2295,22 @@ class SearchManager:
                               "OpenAlex": "openalex",
                               "GoogleScholar": "google_scholar"}
             diagnostics = {}
+            failed, completed = set(), set()
             for name, diag in self._last_search_diagnostics.items():
                 src = name_to_source.get(name, canonical_source(name))
                 diagnostics[src] = dict(diag)
-                if diag.get("status") == "ok" and diag.get("raw_count", 0) == 0:
-                    audit_warnings.append({"code": "source_no_matches", "sources": [src],
-                                           "detail": "请求成功但返回零篇；不是请求异常。"})
+                # Dual title/subject lookups share a provider. Preserve a partial
+                # failure as a warning, not a total outage or a zero-match query.
+                provider = "crossref" if name == "CrossRef-title" else src
+                if diag.get("status") == "ok":
+                    completed.add(provider)
+                    if diag.get("raw_count", 0) == 0:
+                        audit_warnings.append({"code": "source_no_matches", "sources": [provider],
+                                               "detail": "请求成功但返回零篇；不是请求异常。"})
                 elif diag.get("status") in {"error", "timeout"}:
-                    audit_warnings.append(source_failure_warning(src, diag))
+                    failed.add(provider)
+                    audit_warnings.append(source_failure_warning(provider, diag))
+            unavailable.update(failed - completed)
             for src, count in source_counts.items():
                 diagnostics.setdefault(src, {}).update({"deduped_count": count})
             return deduped, {

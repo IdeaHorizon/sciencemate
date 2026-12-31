@@ -96,6 +96,8 @@ tools:
   - request_human_input
   - write_scratchpad
   - memory_note
+  - memory_review
+  - memory_recall
 
 skills: [ai4s_scientific_preprocessing]
 loop_hooks: [project_orientation, scratchpad, turn_budget, data_initial_mesh, data_delivery_observation]

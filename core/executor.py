@@ -187,6 +187,7 @@ async def execute_node(
     depth: int = 0,
     sub_run_id: str | None = None,
     resume_run_id: str | None = None,
+    restore_assignment: bool = False,
     selected_input_ids: list[str] | None = None,
     deliverable: dict | None = None,
     planned_stop_authorized: bool = False,
@@ -299,7 +300,11 @@ async def execute_node(
         restored = load_messages_checkpoint(state)
         if restored:
             resumed_messages, resumed_from_turn = restored
-            if node_type != "writing":
+            if restore_assignment:
+                # This dispatch supplied the complete verified first assignment.
+                # A rejected prior attempt may have left extra fields in the checkpoint.
+                state.hook_state["forwarded_input_ids"] = list(selected_input_ids or [])
+            elif node_type != "writing":
                 # The checkpoint already owns original inputs. A continuation
                 # only needs its changed fields; omission does not delete the
                 # accepted configuration or require a model to resend it.
@@ -597,6 +602,9 @@ async def execute_node(
                 return summary
 
             # v1.0: 把 node_inputs 落 hook_state，让 hook 能拿到
+            if node_type in {"writing", "_reviewer"} and parent_state is not None:
+                from core.research_target import attach_review_target
+                node_inputs = attach_review_target(parent_state, state, node_inputs)
             if resume_run_id and node_type == "writing":
                 from nodes.writing.work_owner import continuation_inputs
                 node_inputs = continuation_inputs(state, node_inputs or state.hook_state.get("node_inputs") or {})
@@ -612,6 +620,13 @@ async def execute_node(
                 # The scientific journal belongs to the current research mode.
                 # Never derive this capability from model-supplied node_inputs.
                 from .continuous_research import enabled as ongoing_research
+                if parent_state is not None:
+                    from .research_target import binding as research_binding
+
+                    state.hook_state["_direction_target"] = (
+                        research_binding(parent_state) if parent_state.node_type == "_orchestrator"
+                        else parent_state.hook_state.get("_direction_target")
+                    )
                 if parent_state is not None and (
                     ongoing_research(parent_state) or parent_state.hook_state.get("continuous_research_context")
                 ):
@@ -655,7 +670,7 @@ async def execute_node(
             messages = build_messages(harness, state, node_inputs)
             if resumed_messages:
                 from core.session_inbox import restore_forwarded_messages
-                restore_forwarded_messages(state)
+                restore_forwarded_messages(state, resumed_messages)
                 # 「恢复不就是把之前那堆 message 再输入给大模型让它继续推进吗」——
                 # 正是。system prompt 用**当前**的（harness 可能已更新），其余接上
                 # checkpoint 里的历史；工具协议用与主循环同一份修复逻辑补齐，
@@ -1895,15 +1910,22 @@ async def _prepare_final_summary(
     # 出去（同一条 write_claim / update_claim_status 路径，闸一道不少）。幂等，
     # 失败只记账不杀 finalize —— summary.json 比一次投影重要。
     kb_projection: list[dict] | None = None
-    if "research_state" in produced_types:
+    if "research_state" in produced_types or (state.node_type == "analysis" and state.project_worktree):
         try:
             from shared.tools.library.kb import project_research_state_to_kb
+            from core.learning_review import interrupted_projection
 
             _rs_entries = [a for a in state.list_artifacts(artifact_type="research_state",
                                                             own_only=True)]
-            _rs = state.read_artifact(_rs_entries[-1]["id"]) if _rs_entries else None
-            if isinstance(_rs, dict):
+            _rs = state.read_deposited_artifact(_rs_entries[-1]["id"]) if _rs_entries else None
+            # A concurrent Analysis run can replace the shared head between
+            # inventory and read. Never borrow its projection or permission.
+            if isinstance(_rs, dict) and _rs.get("produced_by_run_id") == state.run_id:
                 kb_projection = await project_research_state_to_kb(state, _rs)
+            elif not _rs_entries and (prior := interrupted_projection(state)):
+                outcomes = await project_research_state_to_kb(state, prior)
+                state.append_transcript("kb_claim_projection_recovered",
+                                        version=prior["version"], count=len(outcomes))
         except Exception as _exc:  # noqa: BLE001
             state.append_transcript(
                 "kb_claim_projection_failed",

@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Laptop, Plus, Server } from "lucide-react";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
+import { refreshRemoteConnection } from "@/lib/query/remote-connection";
 import { runtimeCheckTarget, type RemoteServer } from "@/lib/remote-runtime";
 import { RemoteRuntimeUpdate, useRemoteRuntime } from "@/features/update/RemoteRuntimeUpdate";
 import { useComputeInventory } from "@/features/compute/hooks/useComputeInventory";
@@ -52,6 +53,55 @@ function RuntimeModels({ server }: { server: RemoteServer }) {
   </div>;
 }
 
+function RemoteLogin({ server, onClose }: { server: RemoteServer; onClose: () => void }) {
+  const t = useT();
+  const cache = useQueryClient();
+  const login = useMutation({
+    gcTime: 0,
+    retry: false,
+    mutationFn: (data: FormData) => {
+      if (server.auth_method === "config") throw new Error(t({
+        zh: "认证方式已切换到本机 SSH 配置，请使用连接检查。",
+        en: "Authentication changed to local SSH configuration. Use Check connection.",
+      }));
+      return api.loginRemoteServer(server.id, {
+        auth_method: server.auth_method, secret: String(data.get("secret")),
+        remember_secret: data.has("remember"),
+      });
+    },
+    onSuccess: async () => {
+      await refreshRemoteConnection(cache, server.id);
+      onClose();
+    },
+  });
+  return <form className="runtime-connection-form" onSubmit={event => {
+    event.preventDefault();
+    login.mutate(new FormData(event.currentTarget));
+  }}>
+    <p>{t({ zh: "沿用现有服务器配置，只验证登录信息。不会安装或重启远程后端。",
+      en: "Verify the existing connection without installing or restarting the server." })}</p>
+    <fieldset disabled={login.isPending}>
+      <label>{server.auth_method === "password"
+        ? t({ zh: "SSH 密码", en: "SSH password" })
+        : t({ zh: "密钥口令", en: "Key passphrase" })}
+        <input type="password" name="secret" required autoComplete="off" />
+      </label>
+      <label className="runtime-check">
+        <input type="checkbox" name="remember" defaultChecked={server.remember_secret} />
+        {t({ zh: "在本机加密记住登录凭据", en: "Remember this login encrypted on this computer" })}
+      </label>
+      <small>{server.remember_secret
+        ? t({ zh: "取消勾选后，登录成功时将删除原有登录凭据。", en: "Uncheck to remove the saved login after signing in." })
+        : t({ zh: "不勾选时仅本次使用，重启后需重新登录。", en: "Leave unchecked to sign in again after restarting." })}</small>
+    </fieldset>
+    {login.error && <p className="settings-inline-error" role="alert">{login.error.message}</p>}
+    <div className="settings-form-actions">
+      <Button type="button" size="sm" variant="ghost" onClick={onClose} disabled={login.isPending}>{t({ zh: "取消", en: "Cancel" })}</Button>
+      <Button type="submit" size="sm" loading={login.isPending}>{t({ zh: "登录", en: "Sign in" })}</Button>
+    </div>
+  </form>;
+}
+
 function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels }: {
   server: RemoteServer;
   editing: boolean;
@@ -61,6 +111,7 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
 }) {
   const t = useT();
   const cache = useQueryClient();
+  const [signingIn, setSigningIn] = useState(false);
   const { rowRef, visible } = useProjectCardVisibility<HTMLElement>();
   const operation = useMutation({
     mutationFn: async (action: "check" | "disconnect" | "remove") => {
@@ -70,19 +121,14 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
     },
     onSuccess: async (_, action) => {
       if (action === "disconnect" && modelsOpen) onToggleModels();
-      await Promise.all([
-        cache.invalidateQueries({ queryKey: qk.remoteServers(), exact: true }),
-        cache.invalidateQueries({ queryKey: qk.remoteVersion(server.id) }),
-        cache.invalidateQueries({ queryKey: qk.runtimeModels(server.id) }),
-        cache.invalidateQueries({ queryKey: qk.runtimeModelRoles(server.id) }),
-      ]);
+      await refreshRemoteConnection(cache, server.id);
     },
   });
   // The settings list can contain many servers. Only visible cards need a live check.
-  const runtime = useRemoteRuntime(!visible || editing || operation.isPending ? "" : runtimeCheckTarget(server), "settings");
-  const busy = editing || operation.isPending || runtime.updating;
+  const runtime = useRemoteRuntime(!visible || editing || signingIn || operation.isPending ? "" : runtimeCheckTarget(server), "settings");
+  const busy = editing || signingIn || operation.isPending || runtime.updating;
   const disconnected = server.enabled === false;
-  const connected = !disconnected && (server.connected || !!runtime.data);
+  const connected = !disconnected && !runtime.error && (server.connected || !!runtime.data);
 
   return <section ref={rowRef} className="runtime-card" aria-label={server.name}>
     <h2>
@@ -104,6 +150,11 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
       : runtime.id
         ? <RemoteRuntimeUpdate runtime={runtime} surface="settings" />
         : <small className="runtime-version-note" aria-hidden="true">&nbsp;</small>}
+    {server.credential_error && <p className="settings-inline-error" role="alert">
+      {t({ zh: "无法读取本机加密凭据。请检查系统钥匙串或应用数据目录，再重新配置连接。",
+        en: "Cannot read encrypted credentials. Check the OS keychain or app data directory, then reconfigure the connection." })}
+    </p>}
+    {signingIn && <RemoteLogin server={server} onClose={() => { operation.reset(); setSigningIn(false); }} />}
     <div className="runtime-actions">
       <Button size="sm" disabled={busy} onClick={() => operation.mutate("check")}>
         {operation.isPending && operation.variables === "check"
@@ -113,7 +164,11 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
       <Button size="sm" disabled={busy || !runtime.id || runtime.checking} onClick={() => void runtime.retry()}>
         {t({ zh: "检查更新", en: "Check for updates" })}
       </Button>
-      <Button size="sm" variant="ghost" disabled={busy} onClick={onEdit}>{t({ zh: "重新配置", en: "Reconnect" })}</Button>
+      {server.auth_method !== "config" && !server.credential_error && !signingIn &&
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => setSigningIn(true)}>
+          {t({ zh: "重新登录", en: "Sign in again" })}
+        </Button>}
+      <Button size="sm" variant="ghost" disabled={busy} onClick={onEdit}>{t({ zh: "重新配置", en: "Reconfigure" })}</Button>
       <Button size="sm" variant="ghost" disabled={busy} onClick={onToggleModels}>{t({ zh: "模型与密钥", en: "Models & credentials" })}</Button>
       <Button size="sm" variant="ghost" disabled={busy || disconnected} onClick={() => operation.mutate("disconnect")}>{t({ zh: "断开连接", en: "Disconnect" })}</Button>
       <Button size="sm" variant="ghost" disabled={busy} onClick={() => operation.mutate("remove")}>{t({ zh: "移除连接", en: "Remove connection" })}</Button>

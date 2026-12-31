@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 from .summarizer import estimate_text_tokens
@@ -56,6 +57,6 @@ async def load_group(state, group, **_):
 
 def measure(state, schemas):
     # Budget exactly the final set before eviction, paging or compaction.
-    state.hook_state["_tool_schema_tokens"] = (
-        estimate_text_tokens(json.dumps(schemas, ensure_ascii=False)) if schemas else 0
-    )
+    encoded = json.dumps(schemas, ensure_ascii=False)
+    state.hook_state["_tool_schema_tokens"] = estimate_text_tokens(encoded) if schemas else 0
+    return hashlib.sha256(encoded.encode()).hexdigest()

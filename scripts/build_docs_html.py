@@ -844,9 +844,6 @@ def _md_only_page(filename: str) -> str:
     """通用：纯 markdown → html，不带 diagram。"""
     md_text = (DOCS / filename).read_text(encoding="utf-8")
     body, _ = md_to_html(md_text)
-    if filename in {"research-learning.md", "autonomous-learning.md"}:
-        for target in ("autonomous-learning", "scientific-questions"):
-            body = body.replace(f'href="{target}.md"', f'href="{target}.html"')
     return body
 
 
@@ -1381,6 +1378,8 @@ def main():
         "autonomous-learning.html": ("独立检查与自动迁移", _md_only_page("autonomous-learning.md")),
         "scientific-questions.html": ("科学问题与证据范围", _md_only_page("scientific-questions.md")),
         "memory-system.html": ("Memory System", page_memory_system(data)),
+        "decision-context.html": ("单轮决策上下文", _md_only_page("decision-context.md")),
+        "continuity-memory.html": ("项目交接与运行记忆", _md_only_page("continuity-memory.md")),
 
         "human-in-the-loop.html": ("Human-in-the-Loop", _md_only_page("human-in-the-loop.md")),
 
@@ -1446,6 +1445,9 @@ def main():
 
     print("\n--- Root pages ---")
     for fname, (title, body) in pages.items():
+        # Only rewrite a sibling link if this build publishes its destination.
+        for target in pages:
+            body = body.replace(f'href="{Path(target).stem}.md"', f'href="{target}"')
         toc_items = []
         seen_anchors: set[str] = set()
         for m in re.finditer(r'<h([23])(?:\s+id="([^"]+)")?[^>]*>(.+?)</h\1>',

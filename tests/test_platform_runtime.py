@@ -1389,3 +1389,82 @@ async def test_explicit_review_in_a_new_session_reaches_the_coordinator(tmp_path
     assert len(llm.seen) == 1
     assert any(message in str(m.content) for m in llm.seen[0][0])
     assert any(t["function"]["name"] == "run_node" for t in llm.seen[0][1]["tools"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+async def test_network_review_with_a_real_experiment_child(tmp_path, monkeypatch, decision):
+    from core.sandbox import SandboxManifest
+    from platform_runtime import RequestSource
+
+    host = "downloads.psl.noaa.gov"
+    request = dict(host=host, scope="run", node="experiment", target="local", whatFor="olr.nc",
+                   sourceRun="old-child", blockerId="old-child:1", redirectOf="", eventId="event")
+    manifest = SandboxManifest(attempt_id="new-attempt", run_id="new-run",
+                               mounts=((str(tmp_path.resolve()), "rw"),))
+    binding = dict(user_id="person", session_id="session-rpc", run_id=manifest.run_id,
+                   sandbox_attempt_id=manifest.attempt_id,
+                   sandbox_manifest=manifest.canonical_payload(),
+                   sandbox_manifest_hash=manifest.sha256, network_review=request)
+    call = {
+        "id": "fresh-question", "type": "function",
+        "function": {"name": "request_network_access", "arguments": json.dumps({
+            "host": host, "scope": "run", "reason": "rainfall sensitivity", "what_for": "olr.nc",
+        })},
+    }
+
+    def scripted(tool_call):
+        return _FakeLLM([
+            LLMResponse(content=None, tool_calls=[tool_call], finish_reason="tool_calls",
+                        usage={"total_tokens": 5}),
+            LLMResponse(content="No retrieval attempted.", tool_calls=[], finish_reason="stop",
+                        usage={"total_tokens": 2}),
+        ])
+
+    child = scripted(call)
+    monkeypatch.setattr("core.llm.LLMClient", lambda *args, **kwargs: child)
+    dispatch = {
+        "id": "new-dispatch", "type": "function",
+        "function": {"name": "run_node", "arguments": json.dumps({
+            "node_type": "experiment", "task": "Check results before requesting missing olr.nc.",
+        })},
+    }
+    llm = scripted(dispatch)
+    home = tmp_path / "isolated-home"
+    _write_instruction_files(home, "project-rpc")
+    events = []
+
+    def commands():
+        yield dict(op="init", request_id="init", tenant_id="tenant-test", project_id="project-rpc",
+                   session_id="session-rpc", home_dir=str(home))
+        yield dict(op="run_unattended", request_id="review", message="核对原取件步骤并重新询问我。",
+                   authorized_risk_classes=[], autonomy_mode="continuous_research",
+                   app_binding=binding,
+                   execution_target="local", max_turns=1)
+        first, = [e["data"] for e in events if e["type"] == "result"]
+        assert first["status"] == "paused"
+        card = first["pause_event"]
+        assert card["pending_tool_call_id"] == "fresh-question"
+        assert card["metadata"]["network_review_event_id"] == request["eventId"]
+        assert len(llm.seen) == len(child.seen) == 1
+        assert any("olr.nc" in (message.content or "") for message in llm.seen[0][0])
+        yield dict(op="answer", request_id="answer", pause_id="fresh-question", answer="",
+                   choice={"offer_id": card["offer"]["offer_id"], "choice_id": decision},
+                   app_binding=binding, authorized_risk_classes=[],
+                   autonomy_mode="continuous_research")
+        yield dict(op="terminate", request_id="end")
+
+    class Replies(RequestSource):
+        concurrent_commands = False
+        commands_iter = commands()
+
+        async def readline(self, limit):
+            return json.dumps(next(self.commands_iter)) + "\n"
+
+    await serve_jsonl(Replies(), lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    assert not [e for e in events if e["type"] == "error"]
+    records = (json.loads(line) for path in home.rglob("transcript.jsonl")
+               for line in path.read_text(encoding="utf-8").splitlines())
+    answer, = (r for r in records if r["event"] == "capability_grant_answered")
+    assert answer["answered_by"] == "person" and answer["granted"] is (decision == "approve")
+    assert answer["host"] == host and answer["reporting_node"] == "experiment"

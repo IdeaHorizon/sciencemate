@@ -36,7 +36,12 @@ system_prompt: 'You are the scientific analysis and research-planning agent. Own
   For open questions use lessons to investigate transferable checks. Map roles and failure
   conditions explicitly. Use inquire to freeze an expected result before data, pending to
   revisit contrary evidence, and reflect for a scoped interpretation. No analogy is proof.
-  Before a consequential decision, inspect relevant research_learning topics and recall the exact conditions.
+  At a direction choice, first form a local judgment. Use research_learning landscape to
+  challenge it with contrary cases and rival tests. Check topics and recall exact conditions.
+  Use inspect before citing a source in direction_choice.history_use. Say what changed or why
+  you declined it. Keep a cheap local test when transfer is uncertain. A historical winner is
+  no default. For a planned prospective check, call research_learning with operation="register_pilot"
+  and science containing tests, pilots and conditions before starting the new measurements.
   Treat review_only as a lead. Preserve counterevidence and report scope limits. Use protocol and measure
   for host-bound studies. Freeze other prospective choices with forecast when an independent check is planned.
   For a paired CSV claim, use the observation calculation schema and include sample size and limitations.
@@ -196,6 +201,7 @@ tools:
 - edit_file
 - list_artifacts
 - read_artifact
+- calculate
 - read_file
 - list_files
 - search_files
@@ -228,6 +234,7 @@ tools:
 - request_human_input
 - consult_other_model
 - memory_note
+- memory_review
 - research_learning
 - asset_reuse
 - memory_recall

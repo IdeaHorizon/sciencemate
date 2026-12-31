@@ -109,6 +109,10 @@ def _probe() -> tuple[frozenset[Invariant], str, bool]:
 
 class Win32Backend:
     name = "win32"
+    restricted_read_reason = (
+        "Native Windows cannot restrict file reads for this action. "
+        "本机无法限定文件读取范围，命令未启动。请勿重试。需要具备读取隔离能力的执行目标，如配有 bubblewrap 的 WSL。"
+    )
 
     def __init__(self) -> None:
         self._caps: frozenset[Invariant] | None = None
@@ -146,16 +150,15 @@ class Win32Backend:
 
     def prepare(self, spec: CommandSpec, *, state: Any) -> NativeLaunch:
         del state
+        # MIC limits writes. It cannot hide a single review file either.
+        if spec.restrict_reads or spec.withheld_files:
+            raise IsolationContractError(self.restricted_read_reason)
         if sys.platform == "win32" and spec.readonly_roots:
             if Invariant.READONLY_CARVEOUT not in self.capabilities():
                 raise IsolationContractError(
                     "Windows cannot verify read-only files and directories (readonly_carveout). "
                     "Run python -I core/isolation/_win32_exec.py probe before retrying."
                 )
-        if spec.restrict_reads:
-            raise IsolationContractError(
-                "Native Windows cannot restrict file reads for this action. "
-                "Use a WSL target with an available Linux sandbox.")
         scratch_dir = private_scratch()
         layers = write_layers(spec.writable_roots, spec.readonly_roots, scratch_dir=scratch_dir,
                               persistent_cache=spec.persistent_cache)

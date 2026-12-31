@@ -624,3 +624,20 @@ async def test_only_a_survey_gets_one_writing_prompt_and_no_extra_queries(provid
         assert result["candidate_count"] == first["candidate_count"]
         assert [p["doi"] for p in result["papers"]] == [p["doi"] for p in first["papers"]]
     assert len(providers.queries) == 6 * queries
+
+
+@pytest.mark.asyncio
+async def test_explicit_sources_bound_metadata_lookups_for_incomplete_papers(providers, monkeypatch):
+    # A DOI without an abstract exercises candidate, final and slow enrichment.
+    providers.rows[:] = [providers.rows[0]]
+    providers.rows[0].abstract = ""
+    lookups = []
+
+    async def enrich(self, papers, sources):
+        lookups.extend(sources)
+
+    monkeypatch.setattr(search_engines.SearchManager, "_enrich_metadata_cross_source", enrich)
+    state = SimpleNamespace(hook_state={})
+    result = await _dispatch_search_papers(state, "particle sedimentation", only_sources=["arxiv"])
+    assert result["returned_sources"] == ["arxiv"]
+    assert set(lookups) <= {"arxiv"}

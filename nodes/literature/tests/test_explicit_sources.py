@@ -24,6 +24,9 @@ def calls(monkeypatch):
                     unavailable_sources=sorted(log.unavailable))
 
     class Manager:
+        def __init__(self, *, use_local_index=True):
+            self.local_index = None
+
         async def search_all(self, query, *, enabled_sources, **kwargs):
             return SearchResults([Paper(**p) for p in deliver(enabled_sources)],
                                  requested_sources=enabled_sources, attempted_sources=enabled_sources,

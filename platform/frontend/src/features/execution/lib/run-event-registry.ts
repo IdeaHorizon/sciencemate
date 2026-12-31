@@ -1,3 +1,4 @@
+import { appendRunEventBatch } from "./run-activity-index.ts";
 import { isCoordinatorStatement } from "./event-audience.ts";
 import { belongsToRun } from "./run-scope.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
@@ -245,10 +246,7 @@ export class CanonicalRunEventRegistry {
     const added = entry.pending;
     entry.pending = [];
     const current = entry.snapshot.events;
-    const events = current.concat(added);
-    if (added.some((event, i) => event.sequence <= (events[current.length + i - 1]?.sequence ?? 0))) {
-      events.sort((a, b) => a.sequence - b.sequence);
-    }
+    const events = appendRunEventBatch(current, added);
     this.publish(entry, {
       ...entry.snapshot, events,
       assistantDraft: clearDraft ? "" : entry.snapshot.assistantDraft,

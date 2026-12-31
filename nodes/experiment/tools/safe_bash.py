@@ -50,7 +50,7 @@ try:
         shell_path_resolution, uses_wsl_paths,
     )
     from .build_resource_guard import build_resource_plan_block
-    from .mpi_runtime import singleton_diagnosis
+    from .mpi_runtime import rank_notice, singleton_diagnosis, world_observation
     from .preflight import EXECUTION_STAGES, formal_launch_block
     from .run_contract import record_actual_run_params as _record_actual_run_params
     from .path_roles import (
@@ -71,7 +71,7 @@ except ImportError:  # loaded as top-level ``tools.safe_bash`` by node runtime
         shell_path_resolution, uses_wsl_paths,
     )
     from tools.build_resource_guard import build_resource_plan_block
-    from tools.mpi_runtime import singleton_diagnosis
+    from tools.mpi_runtime import rank_notice, singleton_diagnosis, world_observation
     from tools.preflight import EXECUTION_STAGES, formal_launch_block
     from tools.run_contract import record_actual_run_params as _record_actual_run_params
     from tools.path_roles import (
@@ -834,7 +834,7 @@ async def _exec_and_log(
     _v3_handle: Any = None
     _v3_uncertain: dict | None = None
 
-    def _v3_settle(*, state_name: str, exit_code=None, stderr_text: str = "") -> None:
+    def _v3_settle(*, state_name: str, exit_code=None, stderr_text: str = "", mpi_world=None) -> None:
         """统一边界结算：拍后置快照、冻结身份、写结算。失败不返回普通 success。"""
         nonlocal _v3_uncertain
         if _v3_handle is None:
@@ -844,7 +844,7 @@ async def _exec_and_log(
         except ImportError:  # pragma: no cover
             from tools import action_boundary as _ab  # type: ignore
         outcome = _ab.settle(state, _v3_handle, outcome=state_name, exit_code=exit_code,
-                             stderr_text=stderr_text)
+                             stderr_text=stderr_text, **({"mpi_world": mpi_world} if mpi_world else {}))
         if outcome.get("status") == "effect_recording_uncertain":
             _v3_uncertain = outcome
 
@@ -990,8 +990,6 @@ async def _exec_and_log(
             from tools.subprocess_policy import validate_model_payload_roots
         writable, readonly = validate_model_payload_roots(state, writable, readonly)
         effective_path = Path(effective_cwd).resolve(strict=True)
-        if not writable:
-            raise ValueError("command has no authorized writable root")
         if not any(
             effective_path == root or effective_path.is_relative_to(root)
             for root in [*writable, *readonly]
@@ -1058,6 +1056,8 @@ async def _exec_and_log(
                 shell, "-o", "pipefail", "-c", payload_cmd,
                 state=state,
                 owner_action_id=getattr(_v3_handle, "action_id", None),
+                # Keep [] sandboxed with private scratch when no persistent writes are granted.
+                sandbox_ephemeral=not writable,
                 timeout=timeout,
                 cwd=effective_cwd,
                 writable_roots=writable,
@@ -1175,9 +1175,11 @@ async def _exec_and_log(
         "workdir_authority": workdir_authority or ("cwd_param" if declared_workdir else "inherited"),
         **timing,
     }
+    if ("mpi" in cmd or "srun" in cmd) and _mpi_request(cmd):
+        res["mpi_world"] = world_observation(stdout) or {"status": "missing"}
     _v3_settle(state_name=("timed_out" if status == "timeout" else
                            "cancelled" if status == "cancelled" else "settled"),
-               exit_code=returncode, stderr_text=err)
+               exit_code=returncode, stderr_text=err, mpi_world=res.get("mpi_world"))
     if _v3_uncertain is not None:
         return {**res, **_v3_uncertain}
     if returncode in {125, 126, 137, 138} and "HARNESS_SANDBOX_LIMIT" in err:
@@ -8681,8 +8683,7 @@ _MPI_RANK_LAUNCHERS = _MPI_LAUNCHERS | {
 }
 
 
-def _record_mpi_actual_params(state: Any, cmd: str) -> int | None:
-    """Return the launcher request, not a measurement of MPI_COMM_WORLD."""
+def _mpi_request(cmd: str) -> tuple[str, int] | None:
     expanded = _expand_cmd_vars(cmd or "")
     if not _MPI_RANK_LAUNCHERS.intersection(
             Path(token).name for token in expanded.split()):
@@ -8696,13 +8697,17 @@ def _record_mpi_actual_params(state: Any, cmd: str) -> int | None:
         if not tokens or Path(tokens[0]).name not in _MPI_RANK_LAUNCHERS:
             continue
         for index, token in enumerate(tokens[1:-1], start=1):
-            if token in _MPI_RANK_OPTS and tokens[index + 1].isdigit():
-                ranks = int(tokens[index + 1])
-                _record_actual_run_params(
-                    state, f"{Path(tokens[0]).name}:{token}",
-                    {"mpi_ranks": ranks})
-                return ranks
+            if token in _MPI_RANK_OPTS and re.fullmatch("[0-9]{1,9}", tokens[index + 1]):
+                return f"{Path(tokens[0]).name}:{token}", int(tokens[index + 1])
     return None
+
+
+def _record_mpi_actual_params(state: Any, cmd: str) -> int | None:
+    """Return the launcher request, not a measurement of MPI_COMM_WORLD."""
+    if request := _mpi_request(cmd):
+        name, ranks = request
+        _record_actual_run_params(state, name, {"mpi_ranks": ranks})
+        return ranks
 
 
 def _simulation_contract_block(
@@ -9320,6 +9325,8 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
         result["execution_witness"] = execution_witness
     try:
         ranks = _record_mpi_actual_params(state, cmd)
+        if notice := rank_notice(result.get("mpi_world") or {}, ranks):
+            result["mpi_notice"] = notice
         if ranks and ranks > 1:
             text = f"{result.get('stdout_tail', '')}\n{result.get('stderr_tail', '')}"
             if diagnosis := singleton_diagnosis(text, ranks):

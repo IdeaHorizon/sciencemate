@@ -166,6 +166,26 @@ def test_execution_gate_notice_explains_lock_and_escape():
     assert "--session" in text
 
 
+def test_continuous_recovery_keeps_original_dispatch_instead_of_recommending_reset(monkeypatch):
+    from types import SimpleNamespace
+
+    from cli import terminal
+
+    lines = []
+    monkeypatch.setattr(terminal, "_emit_above_prompt", lines.append)
+    monkeypatch.setattr(terminal, "_GATE_BLOCK", dict(calls={}, first_seen=0.0, last_emit=0.0))
+    state = SimpleNamespace(hook_state=dict(
+        continuous_loop=True, autonomy_mode="continuous_research",
+        _unconfirmed_tool_calls={"original": "run_node"},
+    ))
+    assert terminal.emit_execution_gate_notice(state, force=True)
+    assert "待核对" in lines[-1] and "run_node" in lines[-1]
+    assert "/reset" not in terminal.stall_notice(600)
+    assert "isolated" in terminal.execution_gate_status_lines(state)[0]
+    state.hook_state["_unconfirmed_tool_calls"].clear()
+    assert terminal.execution_gate_status_lines(state) == ["  execution_gate: open"]
+
+
 def test_list_unconfirmed_calls_prefers_hook_state():
     from types import SimpleNamespace
 

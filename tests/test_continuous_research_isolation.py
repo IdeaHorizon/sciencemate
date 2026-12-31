@@ -263,3 +263,134 @@ def test_local_process_locks_its_actual_writable_roots_not_just_cwd(study, monke
     assert isolation.blocked(study, "execute_python", {"code": "print(1)"})
     paths[:] = [tmp_path / "independent"]
     assert not isolation.blocked(study, "run_bash", {"cmd": "derive"})
+
+
+def sibling(parent, node):
+    state = State.new(node, parent.root.parent, project_id=parent.project_id)
+    cancellation.begin(state).attach(parent.execution)
+    return state
+
+
+@pytest.mark.asyncio
+async def test_refusal_identifies_the_conflicting_sibling_and_allows_reporting(study):
+    old, new = sibling(study, "data"), sibling(study, "analysis")
+    isolation.remember(study, request())  # remote-only, unrelated to a local write
+    isolation.remember(
+        old, call("data_web_download", "download", url="https://example.org/private").tool_calls[0]
+    )
+    new.hook_state["_unconfirmed_tool_calls"] = {}
+    args = dict(path="outputs/report.txt", content="result")
+    refusal = await tools.execute("write_file", new, **args)
+    assert refusal["error_code"] == "unconfirmed_tool_outcome" and not refusal["executed"]
+    assert refusal["unconfirmed_calls"] == {"download": "data_web_download"}
+    assert refusal["blocking_operations"] == [
+        {
+            "run_id": old.run_id,
+            "node_type": "data",
+            "tool_call_id": "download",
+            "tool_name": "data_web_download",
+            "recovery": "receipt_only",
+        }
+    ]
+    assert "private" not in str(refusal) and "report_blocker" in refusal["error"]
+    from core.agent_loop import _brief
+
+    preview = _brief(refusal)
+    assert "download" in preview["recovery"] and old.run_id in preview["recovery"]
+    report = await tools.execute("report_blocker", new, summary="download has no receipt")
+    assert report["status"] == "success" and new.hook_state["blockers"]
+    assert isolation.blocked(new, "write_file", args)
+    # Reconcile on the actual owner. Only the original receipt restores access.
+    from core.conversation_store import reconcile_reentrant_calls
+
+    old.append_transcript(
+        "tool_result",
+        tool_call_id="download",
+        name="data_web_download",
+        content='{"status":"error","error":"download failed"}',
+    )
+    await reconcile_reentrant_calls(old, [], turn=2)
+    assert not isolation.blocked(new, "write_file", args)
+    assert refusal["unconfirmed_calls"] == {"download": "data_web_download"}
+
+
+@pytest.mark.asyncio
+async def test_same_provider_call_id_across_owners_is_not_one_operation(study):
+    old, new = sibling(study, "data"), sibling(study, "analysis")
+    isolation.remember(study, request(key="same"))
+    isolation.remember(old, request(key="same"))
+    result = await tools.execute("remote_exec", new, resource_id="gpu", command="start")
+    operations = result["blocking_operations"]
+    assert {op["run_id"] for op in operations} == {study.run_id, old.run_id}
+    assert all(op["recovery"] == "adapter" and op["tool_call_id"] == "same" for op in operations)
+
+
+@pytest.mark.asyncio
+async def test_background_dispatch_reports_original_call_and_owner(study):
+    new = sibling(study, "analysis")
+    study._child_dispatches = {
+        "dispatch": dict(
+            owner_tool="run_node",
+            call_id="original",
+            node_type="data",
+            dispatch_id="dispatch",
+            unconfirmed=True,
+            background=True,
+        )
+    }
+    study.hook_state["_unconfirmed_tool_calls"] = {"background:dispatch": "data"}
+    isolation.remember(study, request())  # no overlap with the write or duplicate dispatch
+    result = await tools.execute("write_file", new, path="notes/x", content="test")
+    assert result["unconfirmed_calls"] == {"original": "run_node"}
+    assert result["blocking_operations"] == [
+        {
+            "run_id": study.run_id,
+            "node_type": study.node_type,
+            "tool_call_id": "original",
+            "tool_name": "run_node",
+            "dispatch_id": "dispatch",
+            "recovery": "adapter",
+        }
+    ]
+    duplicate = await tools.execute("run_node", new, node_type="data", node_inputs={})
+    assert duplicate["blocking_operations"] == result["blocking_operations"]
+
+
+@pytest.mark.asyncio
+async def test_remote_alias_decision_uses_live_owners_after_lookup(study, monkeypatch):
+    from core import remote_resources
+
+    old, new = sibling(study, "data"), sibling(study, "analysis")
+    isolation.remember(study, request())
+    writes = []
+
+    async def emit(**kwargs):
+        writes.append(kwargs["resource_id"])
+        return {"status": "success"}
+
+    async def bridge(state, action, params):
+        assert action == "list"
+        isolation.release(study, "first")
+        if not isolation.held_names(old):
+            isolation.remember(old, request("other", "second"))
+        else:
+            isolation.release(old, "second")
+        return dict(
+            status="success",
+            resources=[
+                dict(
+                    id=key,
+                    project_id=state.project_id,
+                    provider="ssh",
+                    config=dict(ssh={"host": host}, observation={"hostname": host}),
+                )
+                for key, host in (("gpu", "A"), ("other", "B"), ("alias", "B"))
+            ],
+        )
+
+    monkeypatch.setitem(tools._REGISTRY.executors, "remote_exec", emit)
+    monkeypatch.setattr(remote_resources, "_handler", bridge)
+    first = await tools.execute("remote_exec", new, resource_id="alias", command="start")
+    assert first.get("unconfirmed_calls") == {"second": "remote_exec"} and not writes
+    second = await tools.execute("remote_exec", new, resource_id="alias", command="start")
+    assert second["status"] == "success" and writes == ["alias"]

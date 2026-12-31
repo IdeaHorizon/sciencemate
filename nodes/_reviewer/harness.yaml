@@ -111,6 +111,7 @@ tools:
   - search_files                       # P6：通用文件工具（读全 worktree，替代 artifact CRUD 的读侧）
   - read_external_artifact
   - resolve_citations
+  - calculate
   - read_file                       # 读可访问的证据文件；owner spec 由框架注入
   - read_writing_source             # 原始 PDF/JSON/CSV 证据，完整分页与出处；不把抽取当事实核验
   - read_argument_context           # 完整冻结稿与Methods；先检查中心推理
@@ -140,6 +141,7 @@ tools:
   # PROFILE / project memory
   - read_profile
   - memory_note                     # 一条可复用教训 → 直接入册（无候选队列）
+  - memory_review
   - memory_recall                   # 主动深查记忆（开工已按适用面送过一批）
   # 输出
   - open_review_dialogue
@@ -153,6 +155,7 @@ tools:
 
 loop_hooks:
   - reviewer_orientation           # 全文审稿先读冻结稿
+  - review_evidence                # 仅使用本次审读对象及其绑定的证据
   - project_orientation            # 保留项目路径和运行环境
   - writing_source_context          # actual source/snapshot reads survive ordinary compaction
   - reviewer_critique_lands         # #194/#301/#395-6：轮次耗尽也必须留下审查结论

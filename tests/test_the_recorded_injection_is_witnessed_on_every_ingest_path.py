@@ -30,7 +30,7 @@ import httpx
 import pytest
 
 from core.bootstrap import bootstrap
-from core.llm import FRAMEWORK_NOTICE_CLOSE, framework_notice
+from core.llm import FRAMEWORK_NOTICE_CLOSE, FRAMEWORK_NOTICE_OPEN, framework_notice, is_framework_notice
 from core.state import State
 from core.tool_registry import execute as execute_tool
 from shared.lib import external_content as ec
@@ -153,20 +153,26 @@ def test_records_written_before_the_witness_existed_are_still_framed_on_read():
     assert "role_override" in _marks(one["witness"][rec["id"]])
 
 
-def test_the_turn_by_turn_kb_delta_injects_new_records_inside_the_frame():
-    from core.loop_hooks import HookContext
-    from core.loop_hooks_builtin import _kb_delta_on_turn_start
+@pytest.mark.asyncio
+async def test_the_turn_by_turn_kb_delta_injects_new_records_inside_the_frame():
+    from core import knowledge_delivery
     from core.loader import load_harness
+    from core.loop_hooks import HookContext, list_hooks, run_on_turn_start
 
+    bootstrap()
     st = _state()
+    hooks = list_hooks(["kb_delta"])
     ctx = HookContext(harness=load_harness("_curator"), state=st, messages=[], turn=1)
-    assert _kb_delta_on_turn_start(ctx) is None          # 第一轮只记时间
+    assert await run_on_turn_start(hooks, ctx) == []  # 首轮只记录已有内容
     st.write_kb("concepts", {"canonical_name": "CodeBuddy", "concept_type": "tool",
                              "description": WITH_CONTROL_TAGS})
     ctx.turn = 2
-    [msg] = _kb_delta_on_turn_start(ctx)
+    # 检查 agent_loop 实际追加的消息，保留 hook 交付的归属与上下文槽。
+    [msg] = await run_on_turn_start(hooks, ctx)
+    assert is_framework_notice(msg) and msg.context_slot == knowledge_delivery.SLOT
+    assert msg.content.startswith(FRAMEWORK_NOTICE_OPEN) and msg.content.endswith(FRAMEWORK_NOTICE_CLOSE)
+    assert msg.content.count(FRAMEWORK_NOTICE_OPEN) == msg.content.count(FRAMEWORK_NOTICE_CLOSE) == 1
     _assert_framed_with_witness(msg.content)
-    assert framework_notice(msg.content).content.count(FRAMEWORK_NOTICE_CLOSE) == 1
 
 
 def test_the_kb_section_of_the_first_prompt_is_framed():

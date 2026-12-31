@@ -139,6 +139,10 @@ async def _run_repl() -> int:
         "不给则沿用这个会话上次的声明。",
     )
     parser.add_argument(
+        "--require-research-target", action="store_true",
+        help="持续科研中，整稿须覆盖提前绑定的核心问题。仅与 --autonomy continuous_research 一起指定。",
+    )
+    parser.add_argument(
         "--continuous",
         action="store_true",
         help="自动续轮。未指定 --autonomy 时使用 unattended，不会授予额外权限。",
@@ -163,6 +167,8 @@ async def _run_repl() -> int:
         help="非交互模式下以结构化 JSON 输出最终结果到 stdout。",
     )
     args = parser.parse_args()
+    if args.require_research_target and args.autonomy != "continuous_research":
+        parser.error("--require-research-target requires --autonomy continuous_research")
     if args.autonomy == "continuous_research":
         args.continuous = True
 
@@ -306,6 +312,9 @@ async def _run_repl() -> int:
     else:
         from core.session_driver import apply_autonomy
         apply_autonomy(state)
+    if args.require_research_target:
+        from core.research_target import REQUIRED
+        state.hook_state[REQUIRED] = True
     persisted_loop = runtime._continuous_loop(state)
     if args.continuous:
         runtime._set_continuous_loop(state, True, reset_phase=True)
@@ -372,10 +381,10 @@ async def _run_repl() -> int:
             }
         )
 
-    # 未确认旧动作会锁执行入口：启动时就要让人看见（别等模型在上下文里悄悄提）。
+    # 在首次核对前就说明当前模式如何处理旧动作。
     gate_calls = terminal.list_unconfirmed_calls(state, messages)
+    terminal.track_execution_gate(gate_calls, state=state)
     if gate_calls:
-        terminal.track_execution_gate(gate_calls)
         print(terminal.execution_gate_notice(gate_calls))
         print()
 

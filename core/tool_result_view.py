@@ -37,6 +37,11 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
     """Start with the useful field and provide an exact cursor into its receipt."""
     # A page of a receipt keeps that receipt's coordinates. Paging a page would
     # otherwise create a new object and make it impossible to finish the original.
+    from .manual_receipts import tool_facts
+
+    facts = tool_facts(payload)
+    clean = text if facts is payload else json.dumps(facts, ensure_ascii=False)
+    payload = facts
     historical = historical and payload.get("historical") is True
     if historical:
         reference = payload.get("result_ref")
@@ -51,6 +56,12 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
         if not isinstance(body, str):
             body = json.dumps(body, ensure_ascii=False)
         offset, total = 0, len(body)
+        if not field and clean is not text:
+            # For raw JSON the next offset must address the archived bytes,
+            # not the re-encoded view. Only offer their exact common prefix.
+            from os.path import commonprefix
+
+            body = commonprefix((text, clean))
     summary = {key: value for key in (
         "status", "outcome", "do_not_resubmit", "content_is_untrusted_data", "path", "sha256",
         "artifact_id", "version", "child_run_id", "error_code",
@@ -85,7 +96,7 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
         # Owners already declare the decision facts for their receipts. Carry
         # those through the bounded view while reserving space for evidence.
         try:
-            compacted = compactor(text)
+            compacted = compactor(clean)
             # Older declarations can prefix a human-readable heading.
             decision = json.loads(compacted if compacted.lstrip().startswith("{")
                                   else compacted.partition("\n")[2])
@@ -133,12 +144,14 @@ def _fits(text, byte_limit, token_limit):
     return size <= byte_limit and (size <= token_limit or estimate_text_tokens(text) <= token_limit)
 
 
-def project_tool_results(harness, state, messages, *, output_tokens):
+def project_tool_results(harness, state, messages, *, output_tokens, usage=None):
     """Share a single tool page budget across the results of an assistant turn."""
     from .tool_call_cache import is_cacheable
 
     view = get(state)
     if view is None:
+        if usage is not None:
+            usage.include(messages)
         return messages
     view.adopt(messages, replayable_of=is_cacheable)
     counts = {}
@@ -150,15 +163,18 @@ def project_tool_results(harness, state, messages, *, output_tokens):
         elif message.role == "tool" and not is_primary_input(message):
             counts[batch] = counts.get(batch, 0) + 1
             batches[index] = batch
+    # Measure fixed inputs once. Only the *rendered* pages contribute to the
+    # remaining budget and display counts, never the original oversized bodies.
+    from .summarizer import estimate_tokens
+
+    fixed_messages = [m for i, m in enumerate(messages) if i not in batches]
+    if usage is not None:
+        usage.include(fixed_messages)
     if not batches:
         return messages
 
-    # Size the live batch against the non-evictable prompt. The working set
-    # owner evicts old receipts across batches, preserving the newest exchange.
-    from .summarizer import estimate_tokens
-
     target = target_tokens(harness, state, output_tokens)
-    fixed = estimate_tokens([m for i, m in enumerate(messages) if i not in batches])
+    fixed = usage.total if usage is not None else estimate_tokens(fixed_messages)
     available = max(0, min(target // 4, target - fixed))
     byte_limit = page_byte_limit(harness, state)
     updated = messages
@@ -234,4 +250,6 @@ def project_tool_results(harness, state, messages, *, output_tokens):
             updated = list(messages)
         updated[index] = replace(message, content=presented,
                                  context_slot=RESULT_SLOT + reference if reference else None)
+    if usage is not None:
+        usage.include(updated[i] for i in batches)
     return updated

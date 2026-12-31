@@ -106,12 +106,13 @@ def _check_delivery(state, delivery, facts):
         detail = ("待核验 " + "、".join(labels[k] for k in missing) + "。"
                   + str(facts.get("gaps") or [])[:450])
         _open(state, delivery["owner"], pin, "全文核验", detail,
-              checks=delivery["checks"], missing=missing)
+              checks=delivery["checks"], missing=missing, pdf_diagnosis=facts.get("pdf_diagnosis"))
     else:
         _settle(state, pin["artifact_id"], verified_manuscript=pin)
 
 
-def _open(state, owner, pin, action, question, *, checks=(), key=None, missing=()):
+def _open(state, owner, pin, action, question, *, checks=(), key=None,
+          missing=(), pdf_diagnosis=None):
     if not (review := _current(state, create=True)):
         return
     entry = dict(child_run_id=owner, source=pin, action=action, question=question)
@@ -121,6 +122,8 @@ def _open(state, owner, pin, action, question, *, checks=(), key=None, missing=(
         entry.update(required=True, checks=sorted(checks))
     if missing:
         entry["missing_checks"] = missing
+        if {"pdf_verified", "rebuild_verified"}.intersection(missing):
+            entry["pdf_diagnosis"] = pdf_diagnosis
     if all(existing.get(name) == value for name, value in entry.items()):
         return
     review["pending"][key] = entry
@@ -132,18 +135,31 @@ def _settle(state, artifact, **basis):
         state.append_transcript("research_choice_addressed", **entry, **basis)
 
 
-def note_comparison(state, result):
-    """Only a returned comparison tied to this exact opinion counts as a probe."""
-    receipt = result.get("study_comparison_result") or {}
-    source = (receipt.get("comparison") or {}).get("source") or {}
-    if (not source or not receipt.get("returned_artifacts") or receipt.get("child_status") != "completed"
-            or receipt.get("conformance") not in {"not_applicable", "passed"} or not (review := _current(state))):
-        return
-    artifact = source["artifact_id"]
-    if source == review["pending"].get(artifact, {}).get("source"):
-        _settle(state, artifact, comparison_dispatch=receipt["dispatch_id"])
-        if not review["pending"]:
-            review.pop("offered", None)
+def has_alternative(state, artifact_id):
+    """A pending investigation on another opinion can outlive this branch."""
+    pending = (_current(state) or {}).get("pending", {})
+    return any(key != artifact_id and entry.get("action") in {"investigate", "pivot"}
+               and not entry.get("deferred") for key, entry in pending.items())
+
+
+def note_comparison(state, result, *, launch=None):
+    """One verified probe can discharge only the opinion it actually tested."""
+    from core.continuous_research import current_replan, enabled, tested_alternative
+
+    if enabled(state) and not launch:
+        return False
+    if not tested_alternative(state, launch or {}, result):
+        return False
+    receipt = result["study_comparison_result"]
+    source = ((current_replan(state) or {}).get("source") if receipt.get("proposal")
+              else receipt["comparison"].get("source"))
+    if source and receipt.get("dispatch_id") and (review := _current(state)):
+        artifact = source["artifact_id"]
+        if source == review["pending"].get(artifact, {}).get("source"):
+            _settle(state, artifact, comparison_dispatch=receipt["dispatch_id"])
+            if not review["pending"]:
+                review.pop("offered", None)
+    return True
 
 
 def resolve(state, child_run_id, reasoning):
@@ -161,6 +177,8 @@ def resolve(state, child_run_id, reasoning):
             item["deferred"] = True
             state.append_transcript("research_delivery_incomplete", **item, reasoning=reasoning.strip())
         else:
+            from core.continuous_research import retire_probe
+            retire_probe(state, item["source"])
             _settle(state, key, reasoning=reasoning.strip())
     return {"status": "success", "decision_recorded": targets, "approval_implied": False,
             "remaining": _notice(state)}
@@ -192,6 +210,8 @@ def outstanding_work(state):
             version = item["source"].get("version")
             label = f"论文第 {version} 版" if str(version).isdigit() else "这版论文"
             notes.append(f"{label}还缺{'、'.join(labels[k] for k in missing)}记录。")
+            if item.get("pdf_diagnosis"):
+                notes.append(item["pdf_diagnosis"])
         else:
             notes.append("尚未收到这版论文的完整核验记录。")
     return "".join(dict.fromkeys(notes))
@@ -205,9 +225,15 @@ def before_finish(state):
     from core.science_evidence import collect_science_evidence
 
     for key, delivery in review.get("deliveries", {}).items():
-        if key not in review["pending"] and (pin := delivery.get("manuscript")):
-            facts = collect_science_evidence(state, manuscript_id=key, expected=pin)
-            _check_delivery(state, delivery, dict(facts, checks_complete=facts["ready"]))
+        # A reviewer can finish after the author's last save. Recheck the
+        # commissioned version itself, never the latest article by recency.
+        pin = delivery["manuscript"]
+        facts = collect_science_evidence(state, manuscript_id=key, expected=pin)
+        if key in review["pending"] and facts.get("manuscript_id") != key:
+            # No matching receipt. Preserve the outstanding gaps and any
+            # decision to defer them rather than reopening an unknown version.
+            continue
+        _check_delivery(state, delivery, dict(facts, checks_complete=facts["ready"]))
     if not review["pending"]:
         return
     if review.get("offered") or not (notice := _notice(state)):

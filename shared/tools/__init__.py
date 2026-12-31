@@ -27,6 +27,7 @@ from . import web                              # noqa: F401  web_search + web_fe
 from . import research_library  # noqa: F401
 from . import run_node                         # noqa: F401
 from .library import environment              # noqa: F401  bounded local software inventory
+from .library import calculation               # noqa: F401  pure literal arithmetic
 from .library import python_exec               # noqa: F401
 from .library import derivation_check           # noqa: F401  推导验证四件套（共享工具面）
 from .library import kb                        # noqa: F401  KB CRUD + search + slicers

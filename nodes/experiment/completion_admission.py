@@ -264,6 +264,8 @@ def return_sealed_finish(ctx):
         else:
             parts.append(f"正文未收录。{report.get('reason') or '请核查原件'}。材料位置见同版实验日志。")
     parts.append(delivery["summary"])
+    if delivery.get("outcome") == "partial":
+        parts.append(finish_findings.verification_followup(evaluation))
     if delivery.get("blocker"):
         parts.append(str(delivery["blocker"].get("summary") or ""))
     if delivery.get("limitations"):
@@ -350,6 +352,11 @@ def experiment_completion_admission(
             notice = "部分内容条件未能核实，详见本轮观察记录。不能据此判断实际值不符或全部通过。"
         elif not independent and reported and reported.get("outcome") == "partial" and not mismatch:
             notice = "重新读取的字段已相符。先前的部分交付仍是历史结论，本次尚无新的整体完成声明。"
+        condition = content.get("execution_condition")
+        if condition and condition["status"] != "matched":
+            if outcome == "success" or (outcome is None and condition["status"] == "mismatch" and not changed):
+                outcome = "partial"
+            notice = condition["detail"] + "。已保留结果，请核对原作业的执行记录。"
     source_findings = source.get("findings") or []
     audit_summary = _bounded_row(audit, ("passed", "applicable", "status", "error_code", "reason", "outcome", "error_type"))
     audit_summary["current_output_source"] = {
@@ -369,6 +376,8 @@ def experiment_completion_admission(
         counts = {key: sum(row["status"] == key for row in content.get("observed", []))
                   for key in ("matched", "mismatch", "unverified")}
         facts["content"] = {**counts, **_bounded_row(content, ("not_read", "error_type"))}
+        if content.get("execution_condition"):
+            facts["execution_condition"] = content["execution_condition"]
     return CompletionDecision(
         "allow", "experiment_delivery_sealed" if sealed else "experiment_completion_observed",
         _digest(facts), facts, task_outcome=outcome, notice=notice)

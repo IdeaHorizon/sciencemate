@@ -534,6 +534,17 @@ def _reading_copy_check(state, title, content=None):
     }
 
 
+def _brief_metadata(brief: dict) -> dict:
+    """Record the original questions for the reader of the delivery receipt.
+    Their presence is not a claim that the manuscript answered them.
+    """
+    fields = {"genre": brief.get("genre"), "title": brief.get("title"),
+              "brief_provided": bool(brief) and not brief.get("observation_error")}
+    if brief.get("required_questions"):
+        fields["required_questions"] = brief["required_questions"]
+    return fields
+
+
 async def _submit_manuscript_files(state: Any, quality_status: str | None = None, reason: str = "",
                              force: bool = False, source_only: bool = False, verified_pdf: bool = False,
                              *, compiled_report: dict | None = None, scientific_responses=None) -> dict:
@@ -667,7 +678,7 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
                 "source_path": str(manuscript_dir(state))}
     notes_text = notes.read_text(encoding="utf-8") if notes.is_file() else ""
     metadata = {
-        "format": "latex", "delivery_format": "pdf", "genre": brief.get("genre"), "title": brief.get("title"),
+        "format": "latex", "delivery_format": "pdf", **_brief_metadata(brief),
         "pdf_path": render.get("pdf_path"), "pdf_sha256": render.get("pdf_sha256"), "pages": render.get("pages"),
         "source_revision": render.get("source_revision"), "source_manifest": render.get("source_manifest"),
         "evidence_revision": referee.get("evidence_revision") if review_bound else None,
@@ -693,7 +704,6 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
         "review_request": referee.get("review_request") if review_bound else None,
         "author_notes_path": str(notes) if notes.is_file() else None, "author_notes_sha256": file_sha(notes),
         "author_notes_format_suggestions": [s for s in NOTES_SECTIONS if s not in notes_text],
-        "brief_provided": bool(brief) and not brief.get("observation_error"),
         "bibliography_entries": (hl.get("H5_bibliography") or {}).get("n_entries"),
         "bibliography_verification": bibliography.get("entries", []),
         "cited_duplicate_works": bibliography.get("cited_duplicate_works", []),
@@ -759,13 +769,13 @@ async def _submit_source_only(state: Any, brief: dict, render: dict, notes: Path
         return {"status": "error", "error": "No actual nonempty LaTeX source to export. "
                 "Select the existing project or standalone .tex via configure_manuscript_project. "
                 "For a new manuscript, write to prepare_manuscript_format's section_paths."}
-    from .w_project import review_source_manifest
+    from .w_project import project_spec, review_source_manifest
     manifest = review_source_manifest(state)
     notes_text = notes.read_text(encoding="utf-8") if notes.is_file() else ""
     gaps = ["Source-only delivery; no current PDF, render certification or final page pixels are claimed."]
     if render.get("status") != "success":
         gaps.append("Render observation: " + str(render.get("status") or "not_attempted") + "; " + str(render.get("error") or ""))
-    metadata = {"format": "latex", "delivery_format": "source_only", "genre": brief.get("genre"), "title": brief.get("title"),
+    metadata = {"format": "latex", "delivery_format": "source_only", **_brief_metadata(brief),
         "quality_status": quality_status, "review_status": "unverified",
         "source_revision": manifest["revision"], "source_manifest": manifest,
         "pdf_path": None, "pdf_sha256": None, "pages": None, "hard_lines_passed": None,
@@ -774,10 +784,13 @@ async def _submit_source_only(state: Any, brief: dict, render: dict, notes: Path
         "render_status": render.get("status") or "not_attempted", "render_error": render.get("error"),
         "author_notes_path": str(notes) if notes.is_file() else None, "author_notes_sha256": file_sha(notes),
         "author_notes_format_suggestions": [s for s in NOTES_SECTIONS if s not in notes_text],
-        "brief_provided": bool(brief) and not brief.get("observation_error"),
         "metadata_observations": [item["observation_error"] for item in (brief, render) if item.get("observation_error")],
         "known_gaps": gaps, "delivery_reason": reason or None,
         "forced": bool(force), "deliverable": True}
+    if (render.get("status") == "error" and render.get("render_run_id") == state.run_id
+            and render.get("manuscript_project") == project_spec(state)
+            and isinstance(render.get("render_failure"), dict)):
+        metadata["render_failure"] = render["render_failure"]
     referee = read_report_observation(paper_dir(state) / "referee_report.json")
     if referee.get("critique_artifact_id"):
         try:

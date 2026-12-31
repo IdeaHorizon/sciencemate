@@ -526,9 +526,20 @@ async def project_chat_stream(
         assert_conversation_runtime_available,
         harness_session_manager as _hsm,
     )
+    progress = data.target is not None and data.target.mode == "progress"
+    if progress and (
+        conversation is None or not isinstance(data.answer, TextAnswer) or data.answer.offer_id
+    ):
+        raise HTTPException(422, _say({
+            "zh": "请在已有会话中发送文字进度问题。",
+            "en": "Progress checks require an existing session and a text question.",
+        }, lang))
     paused = None
     if conversation is not None:
-        await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
+        await require_drive_access(
+            db, user=user, project=project, session_id=conversation.session_id
+        )
+    if conversation is not None and not progress:
         worker = (str(project.id), str(conversation.session_id))
         # Resolve the original worker before deciding where to send the answer.
         if not _hsm.has_live_runtime(*worker):

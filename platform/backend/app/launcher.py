@@ -636,6 +636,10 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
+    # Only the final launcher knows which backend and harness are actually running.
+    from app.services.self_update import reconcile_apply_error
+
+    reconcile_apply_error(root, harness)
     if args.command == "doctor":
         for name, value in describe_environment():
             print(f"{name:>10}: {value}")

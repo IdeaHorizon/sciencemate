@@ -206,20 +206,30 @@ def test_citation_pins_original_artifact_and_reports_later_changes(state):
     assert again["evidence_links"][0]["origin_artifact_version"] == 1
 
 
-def test_memory_backlog_is_bounded_and_eventually_delivered(state):
+def test_unchanged_manual_does_not_drain_its_backlog_across_turns(state, monkeypatch):
+    # Pin the chronology. Without a query the latest peer is preferred, but a
+    # later task can still retrieve an older item outside the opening budget.
+    times = iter(f"2026-02-01T12:00:{i:02d}+00:00" for i in range(12))
+    monkeypatch.setattr(M, "_now", lambda: next(times))
     for i in range(12):
         M.append_manual(state, section=M.SECTION_PITFALL, text=f"Observation {i}: " + "必须保留条件" * 110, nodes=["analysis"], tools=[], run_id=state.run_id)
     harness = NodeHarness(node_type="analysis", tools=[])
     _memory_delta_on_turn_start(HookContext(harness, state, [], 1))
     first = _memory_onboarding_on_turn_start(HookContext(harness, state, [], 1))
-    assert len(first[0].content.encode()) <= 4096
-    assert len(state.hook_state["_memory_manual_versions"]) < 12
+    assert len(first[0].content.encode()) <= 4400  # includes framework attribution
+    assert first[0].context_slot == "memory_manual"
+    assert "Observation 11:" in first[0].content
+    assert "Observation 10:" not in first[0].content
     for turn in range(2, 20):
-        messages = _memory_delta_on_turn_start(HookContext(harness, state, [], turn))
-        if messages:
-            assert len(messages[0].content.encode()) <= 4400  # includes framework data envelope
+        assert _memory_delta_on_turn_start(HookContext(harness, state, first, turn)) is None
         state.hook_state = json.loads(json.dumps(state.hook_state))
-    assert len(state.hook_state["_memory_manual_versions"]) == 12
+    assert len(M.manual_entries(state)) == 12
+    assert "_memory_manual_versions" not in state.hook_state
+    assert len(first) == 1
+    state.hook_state["node_inputs"] = {"task": "Observation 10"}
+    updated = _memory_delta_on_turn_start(HookContext(harness, state, first, 20))
+    assert updated and "Observation 10:" in updated[0].content
+    assert first == []  # previous frame expired
 
 
 def test_changed_user_law_refreshes_the_actual_existing_messages(state):
@@ -253,13 +263,14 @@ def test_manual_maintenance_preserves_provenance_and_concurrent_observations(sta
     M.append_manual(state, section=M.SECTION_PITFALL, text="First measured integration failure", nodes=["analysis"], run_id="run_first")
     M.append_manual(state, section=M.SECTION_PITFALL, text="Second measured density failure", nodes=["experiment"], run_id="run_second")
     resolved, release = threading.Event(), threading.Event()
-    original = forget._resolve
-    def delay_resolution(*args):
-        result = original(*args)
+    original = M.resolve_manual_references
+    def delay_resolution(entries, references, *, for_edit):
+        assert for_edit is True
+        result = original(entries, references, for_edit=for_edit)
         resolved.set()
         assert release.wait(5)
         return result
-    monkeypatch.setattr(forget, "_resolve", delay_resolution)
+    monkeypatch.setattr(M, "resolve_manual_references", delay_resolution)
     with ThreadPoolExecutor(max_workers=2) as pool:
         maintenance = pool.submit(forget.merge_entries, state, ["First measured", "Second measured"],
                                   "Check the measured density before choosing the integrator")

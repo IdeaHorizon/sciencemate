@@ -7,6 +7,7 @@ refuses to reuse a forecast after losing the original authority.
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter, defaultdict
 from statistics import fmean
 
@@ -31,10 +32,16 @@ def _spec(graph, tests, pilots, context):
     return key, target, probes
 
 
-def _data(graph, db, specs, context):
+def _data(graph, db, specs, context, *, after=None):
     for j, spec in enumerate(specs):
-        for node, identity in _evidence(graph, db, _contract(spec), context):
-            yield [node["id"], node["digest"], node.get("grant")], j, identity, node["measurement"]
+        for node, identity in _evidence(graph, db, _contract(spec), context, after=after):
+            yield (
+                [node["id"], node["digest"], node.get("grant")],
+                j,
+                identity,
+                node["measurement"],
+                node.get("preexisting"),
+            )
 
 
 def _plan(graph, db, key):
@@ -70,6 +77,7 @@ def freeze(graph, *, tests, pilots, context):
         branch = result["options"][selected] if selected is not None else None
         pins = sorted(digest(r) for r in refs)
         model = dict(
+            frozen_at=time.time_ns(),
             spec=digest([tests, pilots]),
             base=result["base"],
             selected=selected,
@@ -106,19 +114,22 @@ def followup(graph, *, tests, pilots, context):
         }
         if digest(sorted(pins)) != model["pins"]:
             return _blocked("stale")
+        if not model.get("frozen_at"):
+            return _blocked("stale")
         groups = {}
         train = set()
         directions = defaultdict(lambda: [set() for _ in specs])
         seen = {}
-        for ref, j, identity, m in _data(graph, db, specs, context):
+        for ref, j, identity, m, old in _data(graph, db, specs, context, after=model["frozen_at"]):
             sample = identity[-1]
             sig = digest(m)
             if seen.setdefault((sample, j), sig) != sig:
                 return _blocked("stale")
             groups[identity] = sample
             pin = digest(ref)
-            if pin in pins:
+            if old or pin in pins:
                 train.add(sample)
+            if pin in pins:
                 pins.remove(pin)
             directions[sample][j].add(_classify(m, specs[j]))
         if pins:

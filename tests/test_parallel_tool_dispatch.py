@@ -196,10 +196,10 @@ async def test_parallel_reads_commit_together_before_a_write(tmp_path, monkeypat
     writes = []
     save = conversation_store.write_snapshot
 
-    def observe(path, payload):
+    def observe(path, payload, **options):
         receipts = [m["tool_call_id"] for m in payload["messages"] if m["role"] == "tool"]
         writes.append((payload["tool_dispatch"], receipts))
-        save(path, payload)
+        save(path, payload, **options)
 
     monkeypatch.setattr(conversation_store, "write_snapshot", observe)
     result = await run_loop(_harness(), state, [LLMMessage("user", "go")], _OneTurn(calls))

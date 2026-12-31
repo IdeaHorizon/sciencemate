@@ -35,7 +35,7 @@ runtime_router = APIRouter()
 AVAILABILITY_TIMEOUT_SECONDS = 5.0
 _operations: dict[str, dict] = {}
 _tasks: set[asyncio.Task] = set()
-_installing: set[str] = set()
+_changing_connections: set[str] = set()
 
 
 class ConnectionInput(BaseModel):
@@ -140,7 +140,7 @@ async def list_connections() -> dict:
     return {
         "items": [
             {**item, "connected": tunnels.connected(item["id"]),
-             "remember_secret": bool(await asyncio.to_thread(store.saved_login, item))}
+             **await asyncio.to_thread(store.login_status, item)}
             for item in store.all_servers()
         ]
     }
@@ -178,6 +178,13 @@ async def connect_server(
             ),
             None,
         )
+        if existing:
+            login = await asyncio.to_thread(store.login_status, existing)
+            if login.get("remember_secret") or login.get("credential_error"):
+                raise HTTPException(409, say({
+                    "zh": "该服务器已有连接。请在原连接上补充登录凭据或重新配置。",
+                    "en": "This server already exists. Sign in or edit the existing connection.",
+                }, lang))
     # Existing connections keep their pinned identity; editing a fingerprint cannot replace it.
     record = {
         **data.model_dump(exclude={
@@ -191,22 +198,32 @@ async def connect_server(
         record["fingerprint"] = existing["fingerprint"]
     if data.auth_method != "key":
         record["identity_file"] = ""
+    same_login = (
+        data.server_id and existing and existing["auth_method"] == data.auth_method
+        and (data.auth_method != "key" or existing.get("identity_file") == data.identity_file)
+    )
     key = {"password": "password", "key": "passphrase"}.get(data.auth_method)
     credentials = {}
     if key and (value := getattr(data, key)) and value.get_secret_value():
         credentials[key] = value.get_secret_value()
     elif data.use_saved_secret:
         # Never reuse a secret based on an alias match or a changed identity.
-        if (data.server_id and existing and existing["auth_method"] == data.auth_method
-                and (data.auth_method != "key"
-                     or existing.get("identity_file") == data.identity_file)):
-            credentials = await asyncio.to_thread(store.saved_login, existing)
+        if same_login:
+            try:
+                credentials = await asyncio.to_thread(store.saved_login, existing)
+            except ThereIsNoSuchHomeError as exc:
+                raise _connection_error(exc, lang) from exc
         if not credentials:
             raise HTTPException(409, say({
                 "zh": "保存的凭据已不可用，请重新输入密码或密钥口令。",
                 "en": "Saved credentials are unavailable. Enter the password or passphrase again.",
             }, lang))
-    return _start_install(record, credentials, lang, remember_secret=data.remember_secret)
+    # An omitted preference cannot opt a new password in or delete a saved one.
+    remember = (
+        None if same_login and "remember_secret" not in data.model_fields_set
+        else data.remember_secret
+    )
+    return _start_install(record, credentials, lang, remember_secret=remember)
 
 
 def _connection_error(exc: ThereIsNoSuchHomeError, lang: Language) -> HTTPException:
@@ -284,10 +301,10 @@ async def update_runtime(
 
 
 def _require_idle(server_id: str, lang: Language) -> None:
-    if server_id in _installing:
+    if server_id in _changing_connections:
         raise HTTPException(409, say({
-            "zh": "该服务器正在安装后端，请稍后再试。",
-            "en": "An installation is already in progress on this server. Try again later.",
+            "zh": "该服务器的连接正在更新，请稍后再试。",
+            "en": "This connection is being updated. Try again later.",
         }, lang))
 
 
@@ -299,7 +316,7 @@ def _start_install(
 ) -> dict:
     _require_idle(record["id"], lang)
     operation_id = str(uuid4())
-    _installing.add(record["id"])
+    _changing_connections.add(record["id"])
     operation = {"id": operation_id, "phase": "connecting", "done": False}
     # Bound finished-operation history; active installs remain visible.
     for key in list(_operations):
@@ -345,7 +362,7 @@ def _start_install(
                 )
             operation.update(phase="ready", server={
                 **installed, "connected": True,
-                "remember_secret": bool(await asyncio.to_thread(store.saved_login, installed)),
+                **await asyncio.to_thread(store.login_status, installed),
             })
         except HostKeyRequiredError as exc:
             operation.update(phase="host_key", fingerprint=exc.fingerprint, error=exc.said_in(lang))
@@ -371,7 +388,7 @@ def _start_install(
                 ):
                     await tunnels.disconnect(record["id"])
             finally:
-                _installing.discard(record["id"])
+                _changing_connections.discard(record["id"])
                 operation["done"] = True
 
     task = asyncio.create_task(install(), name=f"remote-install-{operation_id}")
@@ -387,9 +404,51 @@ async def installation_status(operation_id: str) -> dict:
     return _operations[operation_id]
 
 
+class ServerLogin(BaseModel):
+    auth_method: Literal["key", "password"]
+    secret: SecretStr = Field(min_length=1)
+    remember_secret: StrictBool
+
+
+@router.post("/{server_id}/login")
+async def login_server(
+    server_id: str, data: ServerLogin, lang: Language = Depends(language_on_screen)
+) -> dict:
+    """Authenticate only the recorded identity and device. No provisioning or model sync."""
+    _require_idle(server_id, lang)
+    _changing_connections.add(server_id)
+    try:
+        record = store.get(server_id)
+        if not record or record["id"] != server_id:
+            raise HTTPException(404, "Server not found")
+        if (not record.get("fingerprint") or record["auth_method"] != data.auth_method
+                or (data.auth_method == "key" and not record.get("identity_file"))):
+            raise HTTPException(409, say({
+                "zh": "请先重新核对服务器身份和认证方式。",
+                "en": "Verify the server identity and authentication method first.",
+            }, lang))
+        token = (await asyncio.to_thread(store.credentials_for, server_id))["api_token"]
+        field = "password" if data.auth_method == "password" else "passphrase"
+        credentials = {"api_token": token, field: data.secret.get_secret_value()}
+        async with tunnels.new_login(record, credentials) as base:
+            info = await store.ask_at(base, token, "GET", "/api/v1/remote-runtime")
+            if info.get("protocol") != store.PROTOCOL or not info.get("personal"):
+                raise HTTPException(409, "Update the remote runtime to connect.")
+            await asyncio.to_thread(
+                store.save, {**record, "enabled": True}, credentials,
+                remember_secret=data.remember_secret,
+            )
+        return {"connected": True}
+    except ThereIsNoSuchHomeError as exc:
+        raise _connection_error(exc, lang) from exc
+    finally:
+        _changing_connections.discard(server_id)
+
+
 @router.post("/{server_id}/check")
 async def check_server(server_id: str, lang: Language = Depends(language_on_screen)) -> dict:
     try:
+        _require_idle(server_id, lang)
         store.set_enabled(server_id, True)
         info = await store.ask(server_id, "GET", "/api/v1/remote-runtime")
         if info.get("protocol") != store.PROTOCOL or not info.get("personal"):

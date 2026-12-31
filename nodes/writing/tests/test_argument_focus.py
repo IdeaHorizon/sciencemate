@@ -379,3 +379,18 @@ def test_title_block_identifies_sample_authors_on_the_rendered_byline(writing):
                              ("Ada Lovelace", False)]:
         observed = hard_lines(state, [f"Test title\n{byline}\nAbstract\nPeer-review draft."], "")["H1_title_block"]
         assert bool(observed.get("sample_byline")) == expected
+
+
+def test_reformat_same_assignment_keeps_explicit_questions_and_requirements(writing):
+    state, _, _ = writing
+    original = asyncio.run(w_brief._write_brief(
+        state, "Scheduling", genre="project_summary", language_body="en",
+        required_questions=["Latency?", "Peak memory?"], must_haves=["Report batch size."]))
+    revised = asyncio.run(w_brief._write_brief(state, "Scheduling", venue="Preprint"))
+    for key in ("required_questions", "must_haves", "genre", "language"):
+        assert revised["brief"][key] == original["brief"][key]
+    adjusted = asyncio.run(w_brief._write_brief(state, "Scheduling", required_questions=[]))
+    assert adjusted["brief"]["required_questions"] == []
+    state.hook_state["node_inputs"]["research_question"] = "Write a separate manuscript."
+    fresh = asyncio.run(w_brief._write_brief(state, "New project"))
+    assert not fresh["brief"]["must_haves"] and not fresh["brief"]["venue"]

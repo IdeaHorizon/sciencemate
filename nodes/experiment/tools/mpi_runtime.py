@@ -1,6 +1,8 @@
 """Diagnose observed MPI failures without launching or resubmitting a job."""
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 import re
 from typing import Any
 
@@ -23,6 +25,146 @@ _WORLD_RE = re.compile(
     r'\brank"?[ \t:=]+(\d+)[ \t,/:]+(?:of[ \t]+|"?(?:world_)?size"?[ \t:=]+)(\d+)\b',
     re.IGNORECASE,
 )
+
+# Narrow, line-oriented application evidence. The loose rank/size matcher
+# above is diagnostic only (a rank can also belong to a subgroup).
+_ROW = re.compile(rb"MPI_CHECK rank=([0-9]{1,9}) size=([0-9]{1,9}) allreduce=([0-9]{1,9})(?:[ \t].*)?")
+
+
+def world_observation(stdout: bytes) -> dict[str, Any]:
+    """One bounded payload stream. Never join rank fragments across launches."""
+    if len(stdout) > 1024 * 1024 or b"MPI_CHECK" not in stdout:
+        return {}
+    digest = hashlib.sha256(stdout).hexdigest()
+    rows = [line.strip() for line in stdout.splitlines() if b"MPI_CHECK" in line]
+    samples = [tuple(map(int, match.groups())) for line in rows if (match := _ROW.fullmatch(line))]
+    fact = {"stdout_sha256": digest, "row_count": len(rows)}
+    if b"MPI probe:" in stdout or b"Launcher exit:" in stdout:
+        return {**fact, "status": "probe_only"}
+    if len(samples) != len(rows) or stdout.count(b"MPI_CHECK") != len(rows):
+        return {**fact, "status": "incomplete"}
+    if len(rows) > 1 and all(row == (0, 1, 1) for row in samples):
+        return {**fact, "status": "singleton_reports"}
+    size = len(rows)
+    if (any(n != size or total != size or rank >= size for rank, n, total in samples)
+            or len({rank for rank, _, _ in samples}) != size):
+        return {**fact, "status": "inconsistent"}
+    return {**fact, "status": "observed", "world_size": size, "allreduce": size}
+
+
+def job_world(record, observation):
+    """Read only fresh local scheduler stdout from this terminal capture."""
+    path = record.get("stdout_path")
+    resources = record.get("requested_resources") or {}
+    if resources.get("mpi_ranks", 1) in (None, 1) and "mpi" not in str(record.get("command")).lower():
+        return {}
+    if (record.get("scheduler") != "local" or not path or record.get("slurm_target")
+            or not Path(path).is_absolute() or observation.get("overlapping_actions")):
+        return {}
+    pair = (observation.get("identities") or {}).get(str(path)) or {}
+    before, after = pair.get("before"), pair.get("after") or {}
+    fresh = (path in observation.get("created", []) or
+             (path in observation.get("modified", []) and (before or {}).get("size") == 0))
+    if not fresh or not after.get("sha256") or not after.get("size"):
+        return {}
+    from .content_verification import observe
+    try:
+        current, payload = observe(Path(path))
+    except (OSError, ValueError):
+        return {}
+    if payload is None or current != after:
+        return {}
+    return world_observation(payload)
+
+
+def rank_notice(fact, requested):
+    """A resource request is useful context, never a task acceptance condition."""
+    size = fact.get("world_size")
+    if type(requested) is int and size and size != requested:
+        return (f"申请了 {requested} 个 MPI 进程，作业报告的通信组为 {size} 个。"
+                "核对原题规定的是实际规模还是资源上限，勿将申请量作为实测值。")
+
+
+def _formal_sizes(checks, methods, owner):
+    """Reuse a verified original output field. A proposed assertion is not a measurement."""
+    sizes = set()
+    fields = {"/world_size", "/mpi_world_size", "/MPI_COMM_WORLD/size"}
+    by_name = {m["id"]: m for m in methods if m.get("required") and m.get("kind") == "file"}
+    for check in checks:
+        evidence = check["evidence"]
+        method = by_name.get(check.get("name"))
+        if (not method or not check.get("passed") or not check.get("required")
+                or evidence.get("producers") != [owner]):
+            continue
+        observed = evidence.get("content_verification") or {}
+        if observed.get("json_pointer") in fields and type(observed.get("json_value")) is int:
+            sizes.add(observed["json_value"])
+        for field in fields.intersection(observed.get("matched_pointers", [])):
+            value = method["json_equals"][field]
+            if type(value) is int:
+                sizes.add(value)
+    return sizes
+
+
+def assess_world(condition, records, checks=(), methods=()):
+    """Match an original directive to one payload, not to a successful probe or retry by order."""
+    if not condition:
+        return None
+    candidates = {}
+    requested = {row.get("nonce") for row in records if row.get("kind") == "intent"
+                 and (row.get("requested_resources") or {}).get("mpi_ranks") not in (None, 1)}
+    actions = {row.get("action_id") for row in records if row.get("kind") == "action_started"
+               and row.get("effect_class") == "experiment" and row.get("tool") != "finish.check"}
+    for row in records:
+        world = row.get("mpi_world") or {}
+        if world.get("status") == "probe_only":
+            continue
+        if row.get("kind") == "job_terminal" and (world or row.get("nonce") in requested):
+            if row.get("derived_state") != "COMPLETED":
+                continue
+            owner = row.get("output_observation")
+        elif (row.get("kind") == "action_settled" and row.get("state", "settled") == "settled"
+              and world and row.get("action_id") in actions):
+            owner = row["action_id"]
+        else:
+            continue
+        if owner and row.get("exit_code") == 0:
+            candidates[owner] = world
+    # Only a frozen deliverable can disambiguate multiple attempts. A model
+    # cannot select a favourable run by adding or dropping an optional check.
+    def producers(declared):
+        return {p for check in checks if check.get("required") and check.get("passed")
+                and (check.get("assessment_kind") == "delivery_object") == declared
+                for p in check["evidence"].get("producers", [])}
+
+    formal = producers(False)
+    selected = formal if formal else candidates.keys()
+    # A declared object can contradict a proposed binding, but cannot
+    # establish which of several otherwise ambiguous attempts to accept.
+    if not selected <= candidates.keys() or producers(True) - selected:
+        selected = set()
+    fact = {**condition, "status": "unverified", "candidates": len(selected)}
+    if len(selected) == 1:
+        owner = next(iter(selected))
+        world = candidates[owner]
+        fact.update(producer=owner, observation=world.get("status", "missing"))
+        sizes = _formal_sizes(checks, methods, owner) if methods else set()
+        if world.get("status") == "observed":
+            sizes.add(world["world_size"])
+        if len(sizes) > 1:
+            fact["observation"] = "conflicting_reports"
+        elif sizes and min(sizes) > 0 and fact["observation"] in {"observed", "missing"}:
+            actual, expected = sizes.pop(), condition["value"]
+            if fact["observation"] == "missing":
+                fact["observation"] = "formal_output"
+            passed = {"==": actual == expected, ">=": actual >= expected,
+                      "<=": actual <= expected}[condition["operator"]]
+            fact.update(actual=actual, status="matched" if passed else "mismatch")
+    finding = (f"实际通信组为 {fact['actual']} 个进程" if "actual" in fact else
+               "反复报告单进程，未证实并行通信" if fact.get("observation") == "singleton_reports" else
+               "无法从同一次应用执行核实通信组规模")
+    fact["detail"] = f"原要求为「{condition['clause']}」，{finding}"
+    return fact
 
 
 def singleton_diagnosis(text: str, requested_ranks: int) -> dict[str, Any] | None:

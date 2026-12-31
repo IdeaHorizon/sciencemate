@@ -1,30 +1,15 @@
-"""记忆的送达 —— 沉淀只是回路的一半。
+"""Bounded, source-aware views of the project manual and current decisions.
 
-## 为什么四条通道都必须机械触发
-
-「只要还需要模型主动去查，它就有一半概率不查」是本仓实测出来的。上一代把
-33.5KB 高质量教训放在盘上，主动读工具却被撤下、被动注入又被 `kb_query`
-门控挡死 —— 实测 9 个节点里 8 个裸调度下**一个字节都收不到**。
-
-所以这里没有 query 门控、没有 opt-in、没有"相关性判断"：
-
-    宪法      每轮，全节点        用户立的规矩，逐字
-    局面      每 run 开工         盘面现算 + 调度器叙事
-    开工切片   turn 1，全节点      手册中适用于本节点的条目
-    首用附单   首次调用工具 X 时    手册中挂在 X 上的条目
-
-前两条无条件；后两条按 `applies_to` **机械匹配**，不按语义相关性 ——
-相关性判断需要 embedding、会漏、且解释不了为什么没送到。
-
-## 预算
-
-全部是**常数**，不随手册规模变（KB「有界读取」原则的记忆版）：手册长到
-一千条，注入量还是这些。手册可以长 —— 它是参考区，靠切片送达。
+The manual is optional historical guidance. Its notification history never
+establishes authorization or proves a required source was sent.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from core import memory as M
@@ -43,7 +28,10 @@ TOOL_BRIEF_BYTE_CAP = 512
 CONSTITUTION_HEADING = "## 📜 本项目的目标与铁律（用户所立）"
 SITUATION_HEADING = "## 🧭 研究局面（框架现算）"
 ONBOARDING_HEADING = "## 📕 与你这次工作有关的既往教训"
-TOOL_BRIEF_HEADING = "📕 这个工具上次咬过人"
+TOOL_BRIEF_HEADING = "📕 相关工具经验"
+TOOL_BRIEF_FIELD = "memory_note_on_this_tool"
+TOOL_BRIEF_INTRO = TOOL_BRIEF_HEADING + "（历史线索，先核对条件）"
+MANUAL_PREFIXES = (ONBOARDING_HEADING, "📌 项目手册新增或修订")
 
 
 def _truncate(text: str, cap: int) -> str:
@@ -51,20 +39,19 @@ def _truncate(text: str, cap: int) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= cap:
         return text
-    suffix = f"\n…（摘录；全文用 memory_recall，预算 {cap} 字节）"
+    suffix = "\n…（节选，完整条件待核实）"
     return raw[:max(0, cap - len(suffix.encode()))].decode("utf-8", errors="ignore") + suffix
 
 
 # ── 通道 1：宪法 ────────────────────────────────────────────────────────────
 
 
-def constitution_block(state: Any) -> str | None:
+def constitution_block(state: Any, *, required: bool = False) -> str | None:
     """研究目标 + 科研铁律。**无条件注入，位于一切可变状态之前。**
 
     它的权威来自说话的人，不来自加工 —— 所以排在被模型改写过的任何东西前面。
     """
-    goal = M.read_section(state, M.SECTION_GOAL).strip()
-    law_entries = M.laws(state)
+    goal, law_entries = M.project_policy(state, required=required)
     if not goal and not law_entries:
         return None
     out = [CONSTITUTION_HEADING, "",
@@ -81,6 +68,52 @@ def constitution_block(state: Any) -> str | None:
         # 出处不进注入面：它是给**人**看的审计线索，进 prompt 只会挤占预算。
         # 要看依据就读 MEMORY.md —— 那才是它该被读到的地方。
     return "\n".join(out).strip()
+
+
+def _opening_digest(opening: str, start: int, end: int) -> str:
+    digest = hashlib.sha256(f"{start}:{end}:".encode())
+    digest.update(opening.encode())
+    return digest.hexdigest()
+
+
+def bind_constitution(state, opening: str, text: str, start: int) -> None:
+    """Bind the writer's exact section to this system message, never to a text match."""
+    hooks = state.hook_state
+    hooks["_memory_constitution_text"] = text
+    if text or CONSTITUTION_HEADING in opening:
+        end = start + len(text)
+        hooks["_memory_constitution_span"] = [start, end, _opening_digest(opening, start, end)]
+    else:
+        hooks.pop("_memory_constitution_span", None)
+
+
+def constitution_span(state, opening: str) -> tuple[int, int] | None:
+    """Return the owned region, an insertion point, or None for an ambiguous old opening."""
+    if CONSTITUTION_HEADING not in opening:
+        return len(opening), len(opening)
+    hooks = state.hook_state
+    mark = hooks.get("_memory_constitution_span")
+    if mark is not None:
+        if (isinstance(mark, (tuple, list)) and len(mark) == 3
+                and type(mark[0]) is int and type(mark[1]) is int
+                and 0 <= mark[0] <= mark[1] <= len(opening)
+                and mark[2] == _opening_digest(opening, mark[0], mark[1])):
+            return mark[0], mark[1]
+        return None
+    # A pre-upgrade snapshot has no span. Only adopt a complete, unique
+    # framework section corroborated by its original injection manifest.
+    prior = hooks.get("_memory_constitution_text") or ""
+    manifest = hooks.get("_startup_injection_manifest") or {}
+    if ("memory_constitution" in manifest.get("system", ())
+            and prior.startswith(CONSTITUTION_HEADING) and opening.count(CONSTITUTION_HEADING) == 1):
+        from core.context_engine import PREFIX_BOUNDARY
+
+        start = opening.find(prior)
+        end = start + len(prior)
+        if (start >= 0 and (not start or opening[:start].endswith("\n\n"))
+                and (end == len(opening) or opening.startswith(("\n\n## ", "\n\n" + PREFIX_BOUNDARY), end))):
+            return start, end
+    return None
 
 
 def _applicable_laws(state, entries):
@@ -115,14 +148,14 @@ def law_checklist(state: Any) -> list[str]:
 # ── 通道 2：局面 ────────────────────────────────────────────────────────────
 
 
-def _with_decisions(previous: str, state: Any) -> str | None:
+def _with_decisions(previous: str, state: Any, include_handoff: bool) -> str | None:
     """Never separate an action from the condition that reopens it or truncate a data frame."""
     from shared.lib.external_content import render_frame
 
     from .autonomous_learning import briefing
     from .continuity_memory import briefing as continuity_briefing
 
-    rows = continuity_briefing(state) + M.open_decisions(state)
+    rows = (continuity_briefing(state) if include_handoff else []) + M.open_decisions(state)
     from .daily_learning import orientation
     prospect = orientation(state)
     if prospect:
@@ -148,7 +181,7 @@ def _with_decisions(previous: str, state: Any) -> str | None:
     return _truncate(previous, SITUATION_BYTE_CAP) if previous else None
 
 
-def situation_block(state: Any, node_type: str) -> str | None:
+def situation_block(state: Any, node_type: str, *, include_handoff: bool = True) -> str | None:
     """盘面现算的研究局面 + 调度器写的叙事。
 
     **九成不落盘**：什么冻了、兑现几条、有多少证据 —— 全在盘面上，手工维护的
@@ -165,7 +198,7 @@ def situation_block(state: Any, node_type: str) -> str | None:
         # rationale here, with its actual author, including in a fresh session.
         narrative = M.read_section(state, M.SECTION_NARRATIVE).strip()
         history = "## 调度器历史决策与理由\n\n" + narrative if narrative else ""
-        return _with_decisions(history, state)
+        return _with_decisions(history, state, include_handoff)
 
     lines: list[str] = []
     try:
@@ -181,7 +214,7 @@ def situation_block(state: Any, node_type: str) -> str | None:
 
     narrative = M.read_section(state, M.SECTION_NARRATIVE).strip()
     if not lines and not narrative:
-        return _with_decisions("", state)
+        return _with_decisions("", state, include_handoff)
 
     out = [SITUATION_HEADING, ""]
     if lines:
@@ -190,73 +223,183 @@ def situation_block(state: Any, node_type: str) -> str | None:
         out += ["**为什么走到这一步**（调度器所记）", "", narrative, ""]
     out.append("以上是**本轮现算**的事实，不是谁记下来的状态 —— "
                "与你看到的盘面冲突时以盘面为准，并把冲突说出来。")
-    return _with_decisions("\n".join(out).strip(), state)
+    return _with_decisions("\n".join(out).strip(), state, include_handoff)
 
 
-# ── 通道 3：开工切片 ────────────────────────────────────────────────────────
+def current_handoff(state) -> tuple[str, bool]:
+    """Resolve the scoped plan at this turn. Never carry it in the stable system prefix."""
+    from .continuity_memory import briefing
+
+    rows = briefing(state)
+    if not rows:
+        return "", False
+    from shared.lib.external_content import render_frame
+
+    body = "\n".join(f'- [{r["id"]}] {r["content"]}' for r in rows)
+    notice = "历史交接，仅供复核。行动和授权以当前记录为准。\n" + render_frame(
+        body, via="project-memory")
+    return notice, any(row.get("contested") for row in rows)
 
 
-def onboarding_slice(state: Any, node_type: str,
-                     tool_names: Iterable[str] = (), *, track_delivery: bool = False) -> str | None:
-    """本节点开工时该知道的既往教训。
+@dataclass(frozen=True)
+class ManualSelection:
+    body: str = ""
+    entries: tuple[str, ...] = ()
+    excerpts: tuple[str, ...] = ()
 
-    匹配判据是机械的：`applies_to.nodes` 命中本节点，或 `applies_to.tools`
-    与**本节点工具面**相交（讲的是你根本调不到的工具的教训，对你没用）。
-    """
-    surface = {t for t in tool_names if t}
-    hits = [e for e in M.manual_entries(state)
-            if node_type in e.nodes or (surface & set(e.tools))]
-    if not hits:
-        return None
-    # Keep the surface filter and defect priority. Within a tier use the
-    # actual request, so an early, irrelevant backlog cannot fill every slot.
+
+def _without_query(entries, node_type: str | None) -> list[M.ManualEntry]:
+    """Diversify a finite display budget, without changing a lesson's validity."""
+    from collections import Counter, defaultdict
+
+    def priority(e):
+        # A tool in the harness may never be called. Prefer explicit node scope.
+        return node_type in e.nodes, e.repeated_report
+
+    def timestamp(e):
+        return e.updated_at or e.created_at or e.last_seen
+
+    def order(e):
+        scope = e.nodes if node_type in e.nodes else e.tools
+        return (*priority(e), e.section == M.SECTION_PITFALL, -len(scope), timestamp(e), e.entry_id)
+
+    seen = set()
+    per_run, per_day = Counter(), Counter()
+    rounds = defaultdict(list)
+    for entry in sorted(entries, key=order, reverse=True):
+        # One file may support several distinct lessons, and the same text
+        # can be conditioned on different evidence.
+        hint = entry.source_files, M._exact_norm(entry.text)
+        if hint in seen:
+            continue
+        seen.add(hint)
+        # A single run or a burst of writes on one day should not fill the
+        # briefing. Missing legacy metadata is not evidence of a shared source.
+        tier = priority(entry)
+        source = entry.change_run or entry.run_id or entry.entry_id
+        day = timestamp(entry)[:10] or source
+        turn = (*tier, -per_run[tier, source], -per_day[tier, day])
+        rounds[turn].append(entry)
+        per_run[tier, source] += 1
+        per_day[tier, day] += 1
+    return [e for turn in sorted(rounds, reverse=True) for e in rounds[turn]]
+
+
+def _select(entries, query: str, *, node_type: str | None = None,
+            tool_match: bool = False) -> list[M.ManualEntry]:
+    """A task miss is not a match. Actual tool use supplies independent relevance."""
+    from core.knowledge_retrieval import lexical_rank
+
+    if query.strip():
+        ranked = lexical_rank([{"id": e.entry_id, "text": e.text} for e in entries], query[:2000])
+        if ranked or not tool_match:
+            by_id = {e.entry_id: e for e in entries}
+            return [by_id[row["id"]] for row, _ in ranked]
+    return _without_query(entries, node_type)
+
+
+def _task_text(state) -> str:
+    hooks = getattr(state, "hook_state", {})
+    inputs = hooks.get("node_inputs") or {}
+    fields = ("task", "research_question", "objective", "goal", "question")
+    task = [inputs[k][:1000] for k in fields if isinstance(inputs, dict) and isinstance(inputs.get(k), str)]
+    return " ".join(task).strip()
+
+
+def _manual_query(state) -> str:
     from core.memory_contract import current_request
-    scores = {}
-    query = current_request(state) if len(hits) > 1 else ""
-    if query:
-        from core.knowledge_retrieval import lexical_rank
-        ranked = lexical_rank([{"id": e.entry_id, "text": e.text} for e in hits], query[:2000])
-        scores = {row["id"]: rank for row, rank in ranked}
-    hits.sort(key=lambda e: (not e.defect, -scores.get(e.entry_id, 0), -e.seen))
 
-    out = [ONBOARDING_HEADING, ""]
-    delivered = []
-    for e in hits:
-        mark = "⚠️ " if e.defect else ""
-        tail = f"（已复发 {e.seen} 次）" if e.seen > 1 else ""
-        text = _truncate(e.text, ONBOARDING_BYTE_CAP // 2)
-        line = f"- [{e.entry_id} rev={e.revision}] {mark}{text}{tail}"
-        if len(("\n".join(out) + "\n" + line).encode()) > ONBOARDING_BYTE_CAP - 450:
+    hooks = getattr(state, "hook_state", {})
+    request = current_request(state) if hooks.get("human_intake_ref") else ""
+    return " ".join((request, _task_text(state))).strip()
+
+
+def _request_key(state):
+    hooks = getattr(state, "hook_state", {})
+    return (_task_text(state), repr(hooks.get("human_intake_ref")),
+            hooks.get("_conversation_workspace"), getattr(state, "project_id", None),
+            getattr(state, "actor_id", None), getattr(state, "tenant_id", None))
+
+
+def manual_selection(state, node_type: str, tool_names: Iterable[str] = ()) -> ManualSelection:
+    """One bounded selection per task and file generation. No persistent text cache."""
+    surface = frozenset(tool_names)
+    generation = M.manual_generation(state, node_type=node_type, tool_names=surface)
+    key = (generation, node_type, surface, _request_key(state))
+    cached = getattr(state, "_manual_selection", None)
+    if generation[0] and cached and cached[0] == key:
+        return cached[1]
+    selection = _render_manual(state, node_type, surface)
+    if hasattr(state, "__dict__"):
+        state._manual_selection = key, selection
+    return selection
+
+
+def _manual_lead(entry: M.ManualEntry) -> str:
+    """Keep an interpretation with its source. A pin verifies bytes, not reasoning."""
+    if not entry.source_pins:
+        return entry.text
+    paths = json.dumps(entry.source_files, ensure_ascii=False)
+    return f"请先核对原件 {paths} 的适用条件。此前的判断供复核：{entry.text}"
+
+
+def _render_manual(state, node_type, surface):
+    hits = M.manual_entries(state, node_type=node_type, tool_names=surface)
+    if not hits:
+        return ManualSelection()
+    from shared.lib.external_content import render_frame
+
+    items, shown, excerpts = [], [], []
+    intro = ONBOARDING_HEADING + "\n核实原条件后再采用。当前证据或用户要求有变化时重新判断。"
+    if "memory_recall" in surface:
+        intro += "\n本轮若有 memory_recall，用 query 指定条目 ID、expected_revision 指定修订号核查。"
+    elif "read_file" in surface:
+        intro += "\n若需复核，请用 read_file 查阅当前可访问的项目原件。手册原文可能包含已失效的记录。"
+
+    def block(lines):
+        return intro + "\n" + render_frame("\n".join(lines), via="project-manual")
+
+    for entry in _select(hits, _manual_query(state), node_type=node_type):
+        lead = _manual_lead(entry)
+        text = _truncate(lead, ONBOARDING_BYTE_CAP // 2)
+        review = "多次运行报告，待复核。" if entry.repeated_report else ""
+        line = f"- [{entry.entry_id} rev={entry.revision}] {review}{text}"
+        if len(block([*items, line]).encode()) > ONBOARDING_BYTE_CAP:
             break
-        out.append(line)
-        delivered.append(e)
-    out += ["", "这些是本项目**付过学费**买来的。与你这次的观察冲突时，"
-                "冲突本身值得记下来 —— 用 memory_note。"]
-    import hashlib
-    import json
-    versions = state.hook_state.setdefault("_memory_manual_versions", {}) if track_delivery else {}
-    for entry in delivered:
-        raw = json.dumps(entry.as_dict(), sort_keys=True).encode()
-        versions[entry.entry_id] = hashlib.sha256(raw).hexdigest()
-    out.append("其余适用条目会在后续轮次送达；完整条件用 memory_recall 按条目 id 读取。")
-    return _truncate("\n".join(out), ONBOARDING_BYTE_CAP)
+        items.append(line)
+        shown.append(entry.entry_id)
+        if text != lead:
+            excerpts.append(entry.entry_id)
+    return ManualSelection(block(items) if items else "", tuple(shown), tuple(excerpts))
 
 
-# ── 通道 4：首用附单 ────────────────────────────────────────────────────────
+def onboarding_slice(state: Any, node_type: str, tool_names: Iterable[str] = ()) -> str | None:
+    return manual_selection(state, node_type, tool_names).body or None
 
 
-def tool_briefing(state: Any, tool_name: str) -> str | None:
-    """首次调用某工具后，把挂在它上面的教训附在结果信封里。
+def tool_briefing(state: Any, tool_name: str, *, entries=None) -> str | None:
+    """Show at most two leads for this tool. An excerpt never certifies a failure."""
+    from shared.lib.external_content import escape_control_tags
 
-    为什么挂在**首次调用之后**而不是之前：拦在之前需要在派发口做决策
-    （拦不拦、拦了怎么放行），那是一道会误伤的闸；附在结果上零风险，
-    而真正要防的是**第二次**用错 —— 首错由开工切片预防，迭代错由这里拦住。
-    """
-    hits = [e for e in M.manual_entries(state) if tool_name in e.tools]
+    hits = M.manual_entries(state, tool=tool_name) if entries is None else entries
     if not hits:
         return None
-    hits.sort(key=lambda e: (not e.defect, -e.seen))
-    out = [TOOL_BRIEF_HEADING]
-    for e in hits[:TOOL_BRIEF_MAX_ENTRIES]:
-        out.append(f"· {'⚠️ ' if e.defect else ''}{e.text}")
+    out = [TOOL_BRIEF_INTRO]
+    ranked = _select(hits, _manual_query(state), node_type=getattr(state, "node_type", None),
+                     tool_match=True)
+    for entry in ranked[:TOOL_BRIEF_MAX_ENTRIES]:
+        out.append(f"· [{entry.entry_id} rev={entry.revision}] {escape_control_tags(_manual_lead(entry))}")
     return _truncate("\n".join(out), TOOL_BRIEF_BYTE_CAP)
+
+
+def current_brief(state, name):
+    generation = M.manual_generation(state, tool=name)
+    key = generation, getattr(state, "node_type", None), _request_key(state)
+    cache = getattr(state, "_manual_briefs", {})
+    if generation[0] and name in cache and cache[name][0] == key:
+        return cache[name][1]
+    brief = tool_briefing(state, name)
+    if hasattr(state, "__dict__"):
+        cache[name] = key, brief
+        state._manual_briefs = cache
+    return brief

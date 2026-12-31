@@ -13,6 +13,7 @@ export type RemoteServer = {
   connected: boolean;
   enabled?: boolean;
   remember_secret?: boolean;
+  credential_error?: boolean;
 };
 
 export type RemoteServerInput = Pick<RemoteServer,

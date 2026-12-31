@@ -169,7 +169,7 @@ def render_section(path: str | os.PathLike | None = None) -> str:
     )
     lines.append(
         "探到了有用的环境事实（某软件的真实调用方式、版本、坑），用 "
-        "`memory_note(text=...)` 记下来 —— "
+        "`memory_note(text=...)` 记录新的经验，已有记录发生变化时用 memory_review 更正 —— "
         "否则下一轮会话要重新发现一次。"
     )
     return "\n".join(lines)

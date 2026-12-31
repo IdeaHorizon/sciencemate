@@ -57,6 +57,18 @@ _TIMEOUT = 15.0
 _RETRY = 2
 
 
+def _recover_web_read(arguments, *, state, tool_call_id):
+    """Only the response was at stake. A new request costs quota and may see a different page."""
+    return {"result": {
+        "status": "error",
+        "error_code": "web_read_interrupted",
+        "error": (
+            "网页读取中断，没有保存可用结果。恢复时未再次联网。"
+            "若仍需该来源，请先核对联网授权和剩余请求额度，再重新读取。"
+        ),
+    }}
+
+
 async def _http_get(url: str, *,
                      headers: dict | None = None) -> httpx.Response:
     """GET with retry on transient errors。失败抛 httpx.HTTPError。"""
@@ -211,6 +223,7 @@ async def _web_search(state: State, query: str, limit: int = 10,
 register_tool(
     ToolDefinition(
         name="web_search",
+        interrupted_recovery=_recover_web_read,
         result_view=RecordView("results", ("title", "url"), metadata=("backend",)),
         description=(
             "通用网页搜索（DuckDuckGo HTML 主、百度 fallback）。返每条 "
@@ -390,6 +403,7 @@ async def _web_fetch(state: State, url: str, max_chars: int = 20000,
 register_tool(
     ToolDefinition(
         name="web_fetch",
+        interrupted_recovery=_recover_web_read,
         description=(
             "抓 URL 内容，保留正文里链接的实际地址（剥 script/nav/footer/iframe 等噪音）。"
             "适用：跟 web_search 配合（先 search 拿 url，再 fetch 看正文）；"

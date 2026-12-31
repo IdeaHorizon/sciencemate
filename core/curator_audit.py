@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +25,6 @@ from core.state import State, _kb_file_lock
 
 def _audit_dir(state: State) -> Path:
     base = state.project_root if state.project_root else state.root
-    base.mkdir(parents=True, exist_ok=True)
     return base
 
 
@@ -196,16 +197,111 @@ class _CuratorRunBag:
 # 查询 / revert
 # ─────────────────────────────────────────────────────────────────────────────
 
+def integration_scope(state):
+    """Bind a background receipt to its actual KB destination, including legacy worktrees."""
+    import hashlib
+
+    root = Path(state.project_worktree)
+    marker = root / ".research/workspace.json"
+    if marker.is_symlink() or marker.parent.is_symlink():
+        raise PermissionError("redirected workspace identity")
+    identity = [state.tenant_id, state.project_id, state.session_id, str(root.resolve())]
+    if marker.exists():
+        identity.append(hashlib.sha256(marker.read_bytes()).hexdigest())
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _runtime_receipt(state, path):
+    """Read only scoped, host-generated facts. A completed index job is not a review."""
+    from core.review_receipts import complete, scope_key
+
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        return
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(row, dict) or row.get("node_type") != "_curator"
+                or row.get("run_id") != path.parent.name or row.get("project_id") != state.project_id
+                or row.get("tenant_id") != state.tenant_id or row.get("session_id") != state.session_id):
+            return
+        view = {k: row.get(k) for k in ("run_id", "status", "mode")}
+        if row.get("background") is True and row.get("mode") == "integration":
+            if not state.project_worktree:
+                return
+            if row.get("integration_scope"):
+                if row["integration_scope"] != integration_scope(state):
+                    return
+            elif not path.resolve().is_relative_to(Path(state.project_worktree).resolve()):
+                return  # Prior summaries only have an identity in workspace-local runtimes.
+            results = row.get("results")
+            if not isinstance(results, dict):
+                return
+            statuses = [v.get("status") for v in results.values() if isinstance(v, dict)]
+            view.update(background=True, source="integration_receipt", review_complete=False,
+                        indexed=statuses.count("success"), skipped=statuses.count("skipped"),
+                        errors=statuses.count("error"), attempted=len(results))
+        elif row.get("review_scope") and row["review_scope"] == scope_key(state):
+            view.update(background=False, source="review_receipt", review_complete=complete(row))
+        else:
+            return
+        view["finished_at"] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+        return view
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def learning_status(state: State) -> dict:
+    """Summarize scoped work without disclosing private graph text, prompts or other users."""
+    from core.autonomous_learning import _actor
+    from core.research_learning import Notebook, digest
+
+    if not state.project_id:
+        return {}
+    try:
+        book = Notebook(state,read_only=True)
+        if not book.path.is_file():
+            return {}
+        with book.transaction() as db:
+            actor = _actor(book)
+            counts = db.execute(
+                """SELECT mode,status,count(*) AS n FROM jobs WHERE scope=?
+                    AND json_extract(payload,'$[0].actor')=? GROUP BY mode,status""",
+                (book.scope,actor),
+            )
+            jobs = {}
+            for mode,status,n in counts:
+                jobs.setdefault(mode,{})[status] = n
+            projections = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='science_heads'").fetchone():
+                projections = dict(db.execute(
+                    """SELECT origin,count(*) FROM science_heads WHERE owner=? AND retired=0
+                       AND origin IN ('projection','observation','curator') GROUP BY origin""",
+                    (digest([book.scope,book.actor]),),
+                ))
+            return dict(jobs=jobs, index_heads=projections,
+                        scope="actor_scoped_jobs_and_local_heads", review_complete=False,
+                        use="Operational counts only. Recheck evidence before use.")
+    except (sqlite3.Error, OSError, ValueError, KeyError):
+        return dict(status="unavailable")
+
+
 def list_curator_runs(state: State, limit: int = 50) -> list[dict]:
-    """最近 limit 个 curator run summary。"""
-    runs = _read_jsonl(_path(state, "kb_curator_runs.jsonl"))
-    return runs[-limit:]
+    """Merge existing audit records and runtime receipts. Never duplicate their writes."""
+    records = {r["run_id"]: r for r in _read_jsonl(_path(state, "kb_curator_runs.jsonl")) if r.get("run_id")}
+    if state.project_id:
+        for directory in sorted(state.root.parent.iterdir(), reverse=True):
+            if directory.name in records or not re.fullmatch(r"[0-9]+-[0-9a-f]{6}", directory.name):
+                continue
+            if receipt := _runtime_receipt(state, directory / "summary.json"):
+                records[directory.name] = receipt
+    return sorted(records.values(), key=lambda r: str(r.get("finished_at", "")))[-limit:]
 
 
 def get_curator_run(state: State, run_id: str) -> dict | None:
     for r in _read_jsonl(_path(state, "kb_curator_runs.jsonl")):
         if r.get("run_id") == run_id:
             return r
+    if state.project_id and re.fullmatch(r"[0-9]+-[0-9a-f]{6}", run_id):
+        return _runtime_receipt(state, state.root.parent / run_id / "summary.json")
     return None
 
 

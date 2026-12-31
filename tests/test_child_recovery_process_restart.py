@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 
+import pytest
 
 WORKER = r"""
 import asyncio, json, sys
@@ -20,6 +21,7 @@ from core.agent_loop import (
 from core.harness import NodeHarness
 from core.llm import LLMMessage, LLMResponse
 from core.state import State
+from core import tool_registry
 import core.executor as executor
 import core.loader as loader
 import core.llm as llm_module
@@ -36,6 +38,10 @@ async def main():
 
     async def child_loop(harness, state, messages, llm):
         if any(message.content == "physical effect already accepted" for message in messages):
+            receipt = await tool_registry.execute(
+                "write_file", state, path="observation.txt", content=state.run_id,
+            )
+            assert receipt["status"] == "success", receipt
             return LoopResult(
                 final_text="finished original child", turns=2, messages=messages, status="completed"
             )
@@ -63,6 +69,8 @@ async def main():
     )
     if mode == "start":
         parent = State.new("_orchestrator", root / "runs", session_id="s")
+        if sys.argv[3] == "continuous":
+            parent.hook_state.update(continuous_loop=True, autonomy_mode="continuous_research")
         messages = [LLMMessage(role="user", content="do this once")]
     else:
         identity = json.loads((root / "ready.json").read_text())
@@ -107,7 +115,8 @@ asyncio.run(main())
 """
 
 
-def test_a_killed_parent_rejoins_the_original_child_in_a_new_process(tmp_path, worker_root):
+@pytest.mark.parametrize("policy", ["standard", "continuous"])
+def test_a_killed_parent_rejoins_the_original_child_in_a_new_process(tmp_path, worker_root, policy):
     repository = worker_root
     script = tmp_path / "worker.py"
     script.write_text(WORKER)
@@ -117,7 +126,7 @@ def test_a_killed_parent_rejoins_the_original_child_in_a_new_process(tmp_path, w
         "HARNESS_FRAMEWORK_HOME": str(tmp_path / "home"),
     }
     worker = subprocess.Popen(
-        [sys.executable, str(script), str(tmp_path), "start"],
+        [sys.executable, str(script), str(tmp_path), "start", policy],
         cwd=repository,
         env=env,
         stdout=subprocess.PIPE,
@@ -149,3 +158,5 @@ def test_a_killed_parent_rejoins_the_original_child_in_a_new_process(tmp_path, w
     assert recovered.returncode == 0, recovered.stderr
     assert json.loads(recovered.stdout.splitlines()[-1]) == {"status": "completed", "runs": 2}
     assert (tmp_path / "physical-effects").read_text().splitlines() == [original["child"]]
+    observation, = tmp_path.rglob("observation.txt")
+    assert observation.read_text() == original["child"]

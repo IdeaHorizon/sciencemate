@@ -33,3 +33,11 @@ test("节点内部独白与工具调用是过程受众", () => {
     assert.equal(audienceOf(kind), "process", kind);
   }
 });
+
+test("联网授权的决定和资源获取回执归入过程，待授权请求仍进对话", () => {
+  assert.equal(audienceOf("permission.required"), "conversation");
+  for (const kind of ["network.decided", "resource.acquired", "resource.failed"]) {
+    assert.ok(ALL_KINDS.some((declared) => declared === kind), kind);
+    assert.equal(audienceOf(kind), "process", kind);
+  }
+});

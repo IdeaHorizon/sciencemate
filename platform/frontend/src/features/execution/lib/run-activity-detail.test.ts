@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseExecutionEvents, type ExecutionEvent, type ExecutionEventKind } from "./execution-event.ts";
 import { activityForSnapshot, projectRunActivity as projectRunActivityRaw } from "./run-activity-detail.ts";
+import { appendRunEventBatch } from "./run-activity-index.ts";
 import { projectExecution } from "./execution-projection.ts";
 
 // 下面的判据断言的是**英文**那一份文案，所以这里显式说英文 —— 默认语言已经
@@ -736,4 +737,33 @@ test("专用锚字段优先于 submissionId —— 它更精确", () => {
     }),
   ]);
   assert.equal(detail.said.find((s) => s.text === "答复")?.repliesToMessageId, "msg-1");
+});
+
+test("a live update does not read old tool payloads and branching cannot change history", () => {
+  let reads = 0;
+  const initial = Array.from({ length: 128 }, (_, i) => ({
+    ...event(i + 1, "tool.completed", {}),
+    get payload() {
+      reads++;
+      return { toolCallId: String(i), toolName: "read_file" };
+    },
+  }));
+  const before = activityForSnapshot(initial, false, "en");
+  assert.equal(before.toolCount, 128);
+  assert.ok(reads > 0);
+  const appended = appendRunEventBatch(initial, [event(129, "usage.updated", {})]);
+  reads = 0;
+  const after = activityForSnapshot(appended, false, "en");
+  assert.equal(reads, 0);
+  const fork = appendRunEventBatch(initial, [event(129, "run.cancelled", {})]);
+  assert.deepEqual(activityForSnapshot(fork, false, "en"), projectRunActivity(fork));
+  assert.deepEqual(after, projectRunActivity(appended));
+  assert.deepEqual(before, projectRunActivity(initial));
+});
+
+test("unscoped terminal events keep their sequence order on an unsorted snapshot", () => {
+  const end = { ...event(3, "session.completed", {}), runId: undefined };
+  const unsorted = [end, event(1, "run.started", {}), event(2, "usage.updated", {})];
+  assert.equal(activityForSnapshot(unsorted, false, "en").rootEnded, true);
+  assert.deepEqual(activityForSnapshot(unsorted, false, "en"), projectRunActivity(unsorted));
 });

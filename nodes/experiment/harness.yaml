@@ -146,7 +146,7 @@ rules:
   - "不得伪造输出：失败就记失败，附 returncode、stderr 与证据路径；没验证过就说没验证过；复现不了就写原因未明。"
   - "会活过本次调用、需要调度资源/限额/取消恢复的工作（长构建、simulation、并行启动器）用 submit_job 交给调度器，读 `scheduler-longrun`；有界同步的 build/test/check 直接 safe_run_bash；禁 nohup、裸 `&`、手工后台。"
   - "本地代码在已授权可写根和受管执行器内运行，不因命令词语另行审批；新增资源、真实外部作业、网络访问或超出现有能力走对应授权服务。改上游目标需实际授权。资源受阻时用 report_blocker 说明证据、缺口和恢复条件，交回委托方评估路线。不可擅换对照、改变预注册或把受阻当作阴性结果。"
-  - "需 Data 准备输入时先用 validate_data_request_spec 整理请求，再调 `dispatch_data_request(spec_id=..., user_note=...)`。正常返回查看 data_handoff，暂停后用 `reconcile_data_dispatch()` 对账，实际消费前验收确切输入。"
+  - "正式请求先用 validate_data_request_spec 登记。调度器已转交同一请求的交付时，先用 verify_dataset_consumption 按原 spec_id 验收，缺件才补缺。需委托 Data 时调 `dispatch_data_request(spec_id=..., user_note=...)`，查看 data_handoff，暂停后用 `reconcile_data_dispatch()` 对账，实际消费前验收确切输入。"
   - "影响结果的 scientific 计算：有精确 prereg 绑定时只执行其结构化参数；无 prereg 时如实记录所选参数及来源。准备动作不必重复填参数，witness 不等于程序已实际使用，偏离必须披露。"
   - "按需要调 `finish` 丰富结果：outcome、如实的摘要、实际交付、验收方法与限制。自然要求的 verification 是专业解释，不是修改任务或自报通过；诚实的 partial / failed / blocked / cancelled 不必编造核验。"
   - "**问人判据**：单个源不可达或仅换执行者不另问。已授权的等价优化和满足条件的已批准降级直接推进。调度器能协调的交还调度器。只有需用户提供私有前提、扩大权限或预算、改变研究目标等实质决定时才说明选项和影响，沉默不等于同意。"
@@ -177,6 +177,7 @@ tools:
   # create_claim（KB 死路沉淀）、preflight_build_resources（纯建议、从不阻塞）。
   # 专业依赖通过有明确输入的服务工具派发。
   # 读与探查
+  - calculate
   - read_file
   - inspect_result_table
   - list_files
@@ -218,6 +219,7 @@ tools:
   - freeze_artifact
   - write_scratchpad
   - memory_note
+  - memory_review
   - memory_recall
   - search_kb
   - research_learning

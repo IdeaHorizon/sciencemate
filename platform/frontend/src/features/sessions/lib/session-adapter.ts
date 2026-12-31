@@ -184,6 +184,14 @@ export function adaptExecutionView(raw: unknown): SessionExecutionView {
     error: (value.error && typeof value.error === "object")
       ? value.error as Record<string, unknown>
       : null,
+    networkReviews: Array.isArray(value.networkReviews) ? value.networkReviews.flatMap((raw) => {
+      if (!raw || typeof raw !== "object") return [];
+      const { eventId, blockerId, node, host, scope, target, reason, whatFor, prompt, ready } = raw;
+      if ([eventId, blockerId, node, host, target, prompt].some(field => typeof field !== "string" || !field.trim())
+          || (scope !== "run" && scope !== "descendants")) return [];
+      return [{ eventId, blockerId, node, host, scope, target, prompt, ready: ready === true,
+        reason: typeof reason === "string" ? reason : "", whatFor: typeof whatFor === "string" ? whatFor : "" }];
+    }) : [],
     completions: Array.isArray(value.completions) ? value.completions.flatMap((raw) => {
       if (!raw || typeof raw !== "object") return [];
       const item = raw as Record<string, unknown>;

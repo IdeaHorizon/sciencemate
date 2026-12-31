@@ -233,3 +233,39 @@ async def test_supported_frozen_choice_can_be_suggested(lab):
     )
     assert result["validation"]["status"] == "supported"
     assert result["suggested_pilot"] == 0
+
+
+def test_delayed_grant_and_correction_cannot_create_future_assay(lab):
+    _archive(lab)
+    donor, old = lab.measure("old", dict(pilot=True, final=True), share=False)
+    spec = _spec()
+    freeze(lab.target, **spec)
+    for n in old.values():
+        _grant(donor, lab.target, n)
+    assert followup(lab.target, **spec)["n"] == 0
+    lab.measure("old", dict(pilot=False, final=False), previous=old)
+    assert followup(lab.target, **spec)["n"] == 0
+    lab.measure("new", dict(pilot=False, final=False))
+    assert followup(lab.target, **spec)["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_host_selects_pilot_without_model_supplied_outcome(lab):
+    from core.side_effect_contract import declare_read_only
+    from core.tool_registry import execute
+
+    _archive(lab)
+    args = dict(tests=[Y], pilots=[X], conditions=CONTEXT)
+    state = lab.target.state
+
+    async def submit(operation="register_pilot", **overrides):
+        return await execute(
+            "research_learning", state, operation=operation, science=dict(args, **overrides)
+        )
+
+    assert (await submit(selected=0))["status"] == "error"
+    receipt = await submit()
+    assert receipt["commitment"] == freeze(lab.target, **_spec())
+    assert (await submit("calibrate"))["validation"]["status"] == "waiting"
+    declare_read_only(state)
+    assert (await submit())["reason"] == "read_only"

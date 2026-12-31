@@ -38,6 +38,8 @@ QUESTION_PROMPT = (
     """Independent review of a local research question. Return
 {"action":"question","finding":"lesson","boundary":"scope limit","check":"replication",
 "items":[...]}. No links. An old claim may be overturned. Preserve that uncertainty.
+Name the rival, challenged premise and cheapest check that would change course.
+Mark post-hoc selection. No invented counterfactuals.
 """
     + _SCHEMA
 )

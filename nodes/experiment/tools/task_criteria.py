@@ -29,6 +29,47 @@ _BYTES = re.compile(
 _SMALL = "zero one two three four five six seven eight nine ten eleven twelve".split()
 
 
+def mpi_condition(source):
+    """Only an explicit execution directive, never a resource request or example."""
+    text = (source or {}).get("text", "").strip()
+    if not text or "mpi" not in text.lower():
+        return None
+    # Scope negation/questions to the execution clause. An unrelated check
+    # such as "verify whether the output exists" must not erase a directive.
+    number = r"([1-9][0-9]{0,8})"
+    unit = r"\s*(?:个\s*)?MPI\s*(?:进程|秩|ranks?\b|process(?:es)?\b)"
+    clauses = re.split(r"[,，。;；\r\n]|\.(?=\s|$)", text)
+    targets = [i for i, part in enumerate(clauses) if re.search(number + unit, part, re.I)]
+    if len(targets) != 1:
+        return None
+    index = targets[0]
+    clause = clauses[index].strip()
+    if (len(clause) > 512 or len(re.findall(number + unit, clause, re.I)) != 1
+            or re.search(r"[?？]|是否|能否|可否|如果|若|否则|可改用|允许降|例如|比如|或者|或用|"
+                         r"\b(?:if|whether|unless|or|example|fallback|instead)\b", clause, re.I)
+            or (index and re.search(r"如果|若|例如|比如|假设|\b(?:if|example|unless)\b",
+                                    clauses[index - 1], re.I))):
+        return None
+    match = re.match(
+        r"^(?=(?:请|必须|使用|用|以|恰好|正好|严格|最多|至多|不超过|至少|不少于))"
+        r"(?:请\s*)?(?:必须\s*)?(?:(?:使用|用|以)\s*)?"
+        r"(恰好|正好|严格|最多|至多|不超过|至少|不少于)?\s*(?:使用|用|以)?\s*"
+        + number + unit + r"(?=$|\s|运行|执行|启动|进行|计算|模拟)", clause, re.I)
+    if not match:
+        match = re.match(r"^(?:please\s+)?(?:must\s+)?(?:use|(?:run|execute)\s+(?:[\w./-]+\s+)?(?:with|on|using))\s+"
+                         r"(exactly|at most|up to|at least)?\s*" + number + unit
+                         + r"(?:\s+(?P<suffix>at most|at least|exactly))?", clause, re.I)
+    if not match:
+        return None
+    suffix = match.groupdict().get("suffix")
+    if match[1] and suffix:
+        return None
+    qualifier = (match[1] or suffix or "").lower()
+    op = ("<=" if qualifier in {"最多", "至多", "不超过", "at most", "up to"} else
+          ">=" if qualifier in {"至少", "不少于", "at least"} else "==")
+    return {"quantity": "mpi_world_size", "operator": op, "value": int(match[2]), "clause": match[0].strip()}
+
+
 def _literal(text):
     """Only a single explicit assignment. Do not infer a missing unit or a value from a result."""
     statement = text.strip().removesuffix(".").removesuffix("。")

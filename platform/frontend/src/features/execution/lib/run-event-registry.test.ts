@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ExecutionEvent } from "./execution-event.ts";
+import { activityForSnapshot, projectRunActivity } from "./run-activity-detail.ts";
 import { ExecutionReadApiError, ExecutionReadContractError } from "./execution-read-client.ts";
 import {
   CanonicalRunEventRegistry,
@@ -394,5 +395,51 @@ test("batched stream keeps identity checks, publishes deltas and flushes before 
   assert.deepEqual(added, [0, 51, 1]);
   assert.equal(registry.hasRecentActivity(key), false);
   release();
+  registry.stopAll();
+});
+
+test("live append reuses unchanged tools and preserves old snapshots across late events", () => {
+  const registry = new CanonicalRunEventRegistry();
+  const key = "session-a:run-a";
+  let emit!: (item: ExecutionEvent) => void;
+  const tool = { toolCallId: "a", toolName: "read_file", stepId: "s" };
+  registry.acquire({
+    key, sessionId: "session-a", runId: "run-a",
+    initialEvents: [
+      event(1),
+      { ...event(2), kind: "tool.started", payload: tool },
+      { ...event(3), kind: "tool.completed", payload: tool },
+    ],
+    readStream(_cursor, _signal, onEvent) {
+      emit = onEvent;
+      return new Promise(() => {});
+    },
+    async readFallback() { return []; },
+    onEvents() {},
+    onTerminal() {},
+  }, () => {});
+  const current = () => registry.snapshot(key)!.events;
+  const original = current();
+  const first = activityForSnapshot(original, false, "en");
+  const check = () => {
+    const detail = activityForSnapshot(current(), false, "en");
+    assert.deepEqual(detail, projectRunActivity(current(), false, "en"));
+    return detail;
+  };
+  emit({ ...event(5), kind: "tool.started", payload: { ...tool, toolCallId: "b" } });
+  emit({ ...event(6), kind: "usage.updated" });
+  assert.equal(check().steps[0].tools[0], first.steps[0].tools[0]);
+  emit({ ...event(7), kind: "redaction.warning", payload: { sourceEventId: "event-2", codes: ["sensitive_value"] } });
+  assert.deepEqual(check().steps[0].tools[0].notices, ["Sensitive values redacted"]);
+  emit({ ...event(8), kind: "run.failed" });
+  assert.equal(check().steps[0].tools[1].status, "interrupted");
+  emit({ ...event(4), kind: "tool.started", payload: { ...tool, toolCallId: "c" } });
+  assert.equal(check().toolCount, 3);
+  for (const item of [event(9), { ...event(10), kind: "run.resumed" as const }]) {
+    emit(item);
+    check();
+  }
+  assert.deepEqual(first, projectRunActivity(original, false, "en"));
+  assert.deepEqual(activityForSnapshot(original, true, "zh"), projectRunActivity(original, true, "zh"));
   registry.stopAll();
 });

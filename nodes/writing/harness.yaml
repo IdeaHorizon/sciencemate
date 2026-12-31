@@ -48,6 +48,7 @@ guidelines:
 tools:
   - load_tool_group
   - read_artifact
+  - calculate
   - read_file
   - list_files
   - search_files
@@ -90,6 +91,8 @@ tools:
   - request_human_input
   - write_scratchpad
   - memory_note
+  - memory_review
+  - memory_recall
 
 # Projection only. These names must already be authorized by tools above.
 tool_groups:
@@ -101,7 +104,7 @@ tool_groups:
   sources:
     tools: [read_bibliography, write_bibliography, read_external_artifact, web_fetch, web_search, export_document_sources]
   planning:
-    tools: [write_brief, read_dossier, write_outline, memory_note]
+    tools: [write_brief, read_dossier, write_outline, memory_note, memory_review, memory_recall]
   review:
     tools: [referee_review, consult_other_model, consult_scientific_evidence, inspect_manuscript_structure]
     stages: [author_revision, final_repair]
@@ -129,6 +132,7 @@ expected_inputs:
   mode: reader_edition for a standalone or focused text delivery from existing results, with its assigned draft and evidence.
   task: "Short plain-language writing request; original human intake and project files remain available without reserializing them."
   research_question: "Original writing task, readers, scope and constraints."
+  required_questions: "Explicit questions shared with Literature. Keep each answer or evidence gap and its conditions in the requested genre, even after a format change."
   rewrite_spec: "Requested revisions; preserve the original task."
   writing_work: "For a complete manuscript, editing_mode can be copyedit, substantive, developmental or off according to the user’s editing scope. Optional style_samples are paths to authorized text samples already among material_paths, for voice only. Optional task details. Use scope standalone_document ONLY when the user or project target explicitly asks for a results brief, standalone report, summary, or handout; brief_source session_request also passes the verbatim original human request for standalone_document. For a whole research paper, full-research unspecified-genre whole-draft delivery, or its revision, select scope complete_manuscript (brief_source session_request) to keep one author through scientific review and final-page work — partial or negative results stay complete_manuscript with honest scope/limitations rather than downgrading to a checklist report. Any assignment can include material_paths and requested_outputs such as source and pdf without a scope. Set final_review_scope: full when a new whole-paper final assessment is explicitly required; otherwise review the revision and outstanding concerns after a native full-scope opinion."
   target_venue: "Specific journal/article type; scientific merit is not a formatting score."

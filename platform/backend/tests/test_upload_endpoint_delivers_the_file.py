@@ -260,7 +260,7 @@ async def test_material_receipts_and_expanded_tree_keep_session_permissions(runt
     options = {"sessionId": sid, "path": "sources", "view": "materials"}
     response = await client.get(path, params=options, headers=_headers(token))
     assert response.json()["entries"] == [{
-        "path": receipt["path"], "name": "notes.txt",
+        "path": receipt["path"], "name": "notes.txt", "sizeBytes": len(b"notes"),
         "sha256": receipt["sha256"], "missing": False,
     }]
     levels = {"sessionId": sid, "expanded": ["sources", "paper"]}

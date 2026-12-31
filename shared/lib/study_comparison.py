@@ -78,6 +78,10 @@ def bind_comparison(state, comparison):
     bound = {"source": {"artifact_id": record["id"], "version": record["version"],
                         "content_hash": record["content_hash"]},
              "decision_rule": rule.strip(), "scope_limit": limit.strip()}
+    if "direction_refs" in comparison:
+        from core.research_decisions import selected
+
+        bound["direction_refs"] = selected(state, comparison["direction_refs"])
     if "question_ids" in comparison:
         from core.planned_task_proposal import _strings
 

@@ -7,7 +7,7 @@ import pytest
 from core.state import State
 from core.tool_registry import execute
 from tests.test_planned_task_proposals import (
-    PLAN, PREREG, accept, project, publish, rows,  # noqa: F401
+    PLAN, PREREG, accept, project as project, publish, rows,
 )
 
 CONTRACT = {
@@ -418,3 +418,72 @@ async def test_unfinished_declaration_cannot_be_backdated_by_an_ordinary_freeze(
     pin(draft["id"])
     unresolved = await publish(author, refs, tasks=[{**rows()[0], "test_id": "retain"}])
     assert unresolved["reason_code"] == "test_registration_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_workspace_assignment_binds_the_original_request_and_detects_later_changes(project):
+    from core.formal_study import formal_binding
+    from core.planned_task_proposal import ProposalPending
+    from core.research_intake import record_human_input, record_intake
+    from core.study_feedback import goal_digest
+
+    parent, author = project
+    descriptor = parent.project_worktree / ".research/workspace.json"
+    descriptor.parent.mkdir(exist_ok=True)
+    descriptor.write_text(
+        json.dumps({"project_id": parent.project_id, "workspace_id": "study-a", "version": 1})
+    )
+    parent.session_id = author.session_id = "ongoing"
+    parent.hook_state["_conversation_workspace"] = "study-a"
+    record_human_input(parent, "Measure retained accuracy on a fresh split.")
+    # Dispatched Analysis workers inherit the exact reference, not the desktop's focus.
+    author.hook_state["human_intake_ref"] = dict(parent.hook_state["human_intake_ref"])
+    receipt = await make_formal(parent, author)
+    record_intake(
+        parent.project_root, "Other project work", session_id="ongoing", workspace="study-b"
+    )
+    assert formal_binding(author, receipt)["goal_sources"]["workspace"] == "study-a"
+    author.hook_state["_conversation_workspace"] = "study-b"
+    with pytest.raises(ProposalPending, match="cannot be verified"):
+        goal_digest(author)
+    author.hook_state.pop("_conversation_workspace")
+    record_human_input(parent, "Limit the evaluation to the original cohort.")
+    with pytest.raises(ProposalPending, match="scope changed"):
+        formal_binding(author, receipt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["question_ids", "hypothesis_ids"])
+async def test_exact_frozen_question_inventory_supports_registration_and_proposal(project, field):
+    parent, author = project
+    protocol = author.save_artifact(
+        "pre_registration", "alpha", "Protocol in native format", metadata={field: ["Q1"]}
+    )
+    author.mark_frozen(protocol["id"])
+    plan = author.save_artifact("research_plan", "plan", PLAN)
+    refs = protocol["id"], plan["id"]
+    assert (await declare(author, refs[0]))["status"] == "success"
+    task = {**rows()[0], "test_id": "retain"}
+    wrong = await publish(author, refs, tasks=[{**task, "question_ids": ["Q2"]}])
+    assert wrong["available_questions"] == ["Q1"]
+    empty = await publish(author, refs, tasks=[{**task, "question_ids": []}])
+    assert empty["available_questions"] == ["Q1"]
+    published = await publish(author, refs, tasks=[task])
+    assert published["status"] == "success", published
+    receipt = await accept(parent, published["reference"], "measurement")
+    assert receipt["planned_task"]["task"]["question_ids"] == ["Q1"]
+
+
+@pytest.mark.asyncio
+async def test_metadata_cannot_expand_a_structured_protocol_or_mint_questions_from_prose(project):
+    _, author = project
+    refs = sources(author, metadata={"question_ids": ["Q1", "Q2"]})
+    wrong = await publish(author, refs, tasks=[{**rows()[0], "question_ids": ["Q2"]}])
+    assert wrong["available_questions"] == ["Q1"]
+    prose = author.save_artifact(
+        "pre_registration", "beta", "Discuss Q1 and H2.", metadata={"question_ids": "Q1"}
+    )
+    author.mark_frozen(prose["id"])
+    result = await publish(author, (prose["id"], refs[1]), tasks=[rows()[0]])
+    assert result["available_questions"] == []
+    assert "Research Questions" in result["detail"]

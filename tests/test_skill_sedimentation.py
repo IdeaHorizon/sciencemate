@@ -231,3 +231,50 @@ def test_unreachable_tool_set_does_not_grow():
         f"{sorted(unreachable)}\n新注册工具要么加进某节点白名单，要么明确它是"
         f"内部/测试专用。"
     )
+
+
+@pytest.mark.asyncio
+async def test_skill_evidence_counts_entries_once_and_pins_the_matching_revision(
+    tmp_path, mem_worktree, monkeypatch,
+):
+    from shared.tools.library import proposals
+    from shared.tools.library.skill_tools import _propose_skill_from_memory
+
+    state = _st(tmp_path, mem_worktree)
+    text = "主题停滞时拆分检索范围并分别核对结果"
+    prefix = _note(state, text)
+    entry, = M.manual_entries(state)
+    captured = []
+
+    async def capture(state, **kwargs):
+        captured.append(kwargs["extra"])
+        return {"status": "success"}
+
+    monkeypatch.setattr(proposals, "_propose", capture)
+
+    async def propose(*refs):
+        return await _propose_skill_from_memory(
+            state, name="search_scope", description="拆分检索", body_markdown=_BODY,
+            source_entries=list(refs),
+        )
+
+    first = await propose(prefix, text[:7], entry.entry_id)
+    assert first["evidence_strength"] == "single"
+    assert captured[0]["source_entries"] == [f"{entry.entry_id}@1"]
+    assert captured[0]["recurrence_evidence"]["n_candidates"] == 1
+
+    M.append_manual(state, text=text, section=M.SECTION_METHOD, nodes=["literature"], run_id="r2")
+    current, = M.manual_entries(state)
+    assert current.revision > 1
+    stale = await propose(f"{entry.entry_id}@1", prefix)
+    assert stale["revision_conflicts"] == [entry.entry_id]
+    assert len(captured) == 1
+
+    repeated = await propose(prefix)
+    assert repeated["evidence_strength"] == "recurrent"
+    assert captured[-1]["source_entries"] == [f"{entry.entry_id}@{current.revision}"]
+    from core.memory_forget import retire_entries
+
+    assert retire_entries(state, [prefix])["revision_conflicts"] == [entry.entry_id]
+    assert (await propose("不存在"))["not_found"] == ["不存在"]
+    assert len(captured) == 2

@@ -264,6 +264,7 @@ def _disclose_overlapping_actions(state: Any, handle: ActionHandle, diff: dict[s
 
 def settle(state: Any, handle: ActionHandle | None, *, outcome: str, exit_code: Any = None,
            stderr_text: str = "", external_handle: dict[str, Any] | None = None,
+           mpi_world: dict[str, Any] | None = None,
            transfer: dict[str, Any] | None = None) -> dict[str, Any]:
     """拍后置快照、冻结身份、结算。幂等。
 
@@ -324,6 +325,7 @@ def settle(state: Any, handle: ActionHandle | None, *, outcome: str, exit_code: 
     try:
         _ledger.record(state, "action_settled", action_id=handle.action_id, state=outcome,
                        exit_code=exit_code, stderr_tail=str(stderr_text)[-400:],
+                       **({"mpi_world": mpi_world} if mpi_world else {}),
                        external_handle=external_handle, **({"transfer": transfer} if transfer else {}))
     except Exception as exc:
         problems.append(f"action_settled: {type(exc).__name__}: {exc}")

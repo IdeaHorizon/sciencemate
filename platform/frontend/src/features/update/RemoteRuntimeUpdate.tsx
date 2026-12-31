@@ -38,7 +38,7 @@ export function useRemoteRuntime(home: string, surface: "settings" | "live" = "l
     refetchInterval: query => query.state.data?.update_available
       && query.state.data.update_idle === false ? 30_000 : false,
     staleTime: surface === "settings" ? 30_000 : 0,
-    retry: false,
+    retry: surface === "settings" ? retryRemoteOperation : false,
   });
   // Keep an open busy confirmation mounted during the 30-second recheck.
   // A cached idle result must never start an update during a fresh check.

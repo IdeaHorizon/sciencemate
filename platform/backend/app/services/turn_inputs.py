@@ -39,8 +39,9 @@ def deadline_expired(deadline: dict | None) -> bool:
 
 
 class InputTarget(BaseModel):
-    mode: Literal["steer", "next", "after_stop", "continue"]
+    mode: Literal["steer", "next", "after_stop", "continue", "progress"]
     run_id: str = Field(min_length=1, max_length=128)
+    review_event_id: str | None = Field(None, min_length=1, max_length=64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +49,7 @@ class Admission:
     route: Literal["start", "queued", "interject", "unused", "recorded"]
     command: Command
     message: SessionMessage
+    reply: SessionMessage | None = None
 
     def receipt(self):
         result = self.command.result or {}
@@ -59,7 +61,9 @@ class Admission:
             "commandId": self.command.id,
             "messageId": self.message.id,
             "messageSequence": self.message.sequence,
-            "reply": "",
+            "reply": self.reply.content if self.reply else "",
+            **({"replyMessageId": self.reply.id, "replySequence": self.reply.sequence}
+               if self.reply else {}),
             "deliveredAt": result.get("itemId"),
             "occupancy": result.get("occupancy"),
         }
@@ -233,6 +237,30 @@ async def _claim_uploads(db, session, user, upload_ids, retry_of):
     return {"uploadIds": selected, **({"retryOf": claim.command_id} if claim else {})}
 
 
+async def _save_input(db: AsyncSession, command: Command, text: str) -> SessionMessage:
+    db.add(command)
+    await db.flush()
+    return await append_session_message(
+        db, session_id=command.session_id, role="user", content=text,
+        actor_user_id=command.actor_user_id, command_id=command.id,
+        run_id=command.run_id if command.kind == STEER else None,
+    )
+
+
+async def close_dialogue(
+    db: AsyncSession, command: Command, reply: str, status: str,
+) -> SessionMessage:
+    """Close an exchange with no assigned execution. Publish both messages atomically."""
+    message = await append_session_message(
+        db, session_id=command.session_id, command_id=command.id,
+        role="assistant", actor_user_id=None, content=reply,
+    )
+    command.kind = CLOSED
+    command.result = {"status": status, "dialogue_only": True}
+    await db.commit()
+    return message
+
+
 async def admit(
     db: AsyncSession,
     session: SessionProjection,
@@ -247,9 +275,19 @@ async def admit(
     steer_only: bool = False,
 ) -> Admission:
     """Persist destination and input together. The stop fence uses the same session lock."""
+    from app.services.user_interface import language_for, say
+
+    progress = target is not None and target.mode == "progress"
+    if progress and (target.review_event_id or upload_ids or retry_of or deadline or steer_only):
+        raise HTTPException(422, say({
+            "zh": "查询进度只接受文字问题和轮次，不能同时提交其他操作。",
+            "en": "Progress checks only accept a question and a run.",
+        }, language_for(user)))
     await lock_inputs(db, session)
+    if target and target.review_event_id and upload_ids is None:
+        upload_ids = []  # A review never claims unrelated staged files from a legacy client.
     key = f"input:{session.session_id}:{input_id or uuid4().hex}"
-    wanted = target.model_dump() if target else None
+    wanted = target.model_dump(exclude_none=True) if target else None
     previous = (
         await db.execute(
             _messages(session.session_id).where(
@@ -263,10 +301,43 @@ async def admit(
                 or command.payload.get("submittedUploadIds") != upload_ids
                 or command.payload.get("retryInputId") != retry_of):
             raise HTTPException(409, "This input ID already belongs to another submission")
+        if progress:
+            reply = (await db.scalars(select(SessionMessage).where(
+                SessionMessage.command_id == command.id, SessionMessage.role == "assistant",
+            ))).one()
+            await db.commit()
+            return Admission("recorded", command, message, reply)
         await db.commit()
         return stored_admission(command, message)
 
+    command = Command(
+        tenant_id=session.tenant_id, workspace_id=session.workspace_id,
+        project_id=session.project_id, session_id=session.session_id,
+        actor_user_id=user.id, idempotency_key=key,
+        payload={"target": wanted},
+    )
+    if upload_ids is not None:
+        command.payload["submittedUploadIds"] = upload_ids
+    if retry_of:
+        command.payload["retryInputId"] = retry_of
+    if progress:
+        from app.services.run_progress import progress_answer
+
+        # The addressed turn supplies evidence only. Do not claim any staged
+        # files, a queue position, a run identity or a worker inbox entry.
+        answer = await progress_answer(db, session, target.run_id, language_for(user))
+        command.kind = CLOSED
+        message = await _save_input(db, command, text)
+        reply = await close_dialogue(db, command, answer, "completed")
+        return Admission("recorded", command, message, reply)
+
     current = await _owner(db, session)
+    if target and target.review_event_id:
+        from app.services.network_reviews import require_pending
+
+        if upload_ids or retry_of or deadline:
+            raise HTTPException(422, "Review requires the original inputs and budget")
+        await require_pending(db, session, current, user, target, text, enqueue=True)
     occupied = runtime.is_occupied(session.project_id, session.session_id)
     stopped = bool(current and (
         current.status == "cancelled" or (current.summary or {}).get("interruptionRequestedAt")
@@ -293,8 +364,12 @@ async def admit(
             Command.idempotency_key == f"continuation:{current.id}",
             Command.result.is_(None), Command.error.is_(None),
         ).limit(1))
-        if pending or recovering or not await turn_settled(db, current):
+        if pending or recovering:
             route = "unused"
+        elif not await turn_settled(db, current):
+            # Only a request to review a settled child may wait behind the
+            # running parent. Never interject a decision into unrelated work.
+            route = "queued" if target.review_event_id else "unused"
         else:
             route = "queued" if occupied else "start"
     elif steer_only or mode == "steer":
@@ -326,7 +401,6 @@ async def admit(
     binding = await saved_binding(session)
     if mode == "continue" and route in {"start", "queued"}:
         from app.services.local_execution import _recorded_research_deadline
-        from app.services.user_interface import language_for, say
 
         # The existing command owns the budget even without a legacy goal.
         origin = await saved_origin(db, session, predecessor, user) if binding else None
@@ -341,51 +415,24 @@ async def admit(
             raise HTTPException(409, say({
                 "zh": "原研究时限已到，未追加预算。", "en": "The original research budget expired.",
             }, language_for(user)))
-    attachments = {}
-    if upload_ids is not None:
-        attachments["submittedUploadIds"] = upload_ids
-    if retry_of:
-        attachments["retryInputId"] = retry_of
     if (session.platform_context_snapshot or {}).get("automaticWorkspace"):
         if route != "unused":
-            attachments.update(await _claim_uploads(db, session, user, upload_ids, retry_of))
-            if route == "interject" and attachments["uploadIds"]:
+            command.payload.update(await _claim_uploads(db, session, user, upload_ids, retry_of))
+            if route == "interject" and command.payload["uploadIds"]:
                 raise HTTPException(409, "Queue this message to include the staged attachments")
     elif upload_ids or retry_of:
         raise HTTPException(409, "This conversation does not use staged attachments")
-    command = Command(
-        tenant_id=session.tenant_id,
-        workspace_id=session.workspace_id,
-        project_id=session.project_id,
-        session_id=session.session_id,
-        actor_user_id=user.id,
-        idempotency_key=key,
-        run_id=run_id,
-        kind={"interject": STEER, "unused": CLOSED}.get(route, PENDING),
-        payload={
-            "target": wanted,
-            **attachments,
-            "predecessor": predecessor,
-            **binding,
-            **({"researchDeadline": deadline} if deadline else {}),
-        },
-    )
+    command.kind = {"interject": STEER, "unused": CLOSED}.get(route, PENDING)
+    command.run_id = run_id
+    command.payload.update(predecessor=predecessor, **binding)
+    if deadline:
+        command.payload["researchDeadline"] = deadline
     if route == "unused":
         command.result = {"status": "unused"}
     elif route == "interject":
         # The server can exit between this commit and the worker RPC.
         command.result = {"status": "unconfirmed"}
-    db.add(command)
-    await db.flush()
-    message = await append_session_message(
-        db,
-        session_id=session.session_id,
-        role="user",
-        content=text,
-        actor_user_id=user.id,
-        command_id=command.id,
-        run_id=run_id if route == "interject" else None,
-    )
+    message = await _save_input(db, command, text)
     await db.commit()
     result = Admission(route, command, message)
     if route == "interject":
@@ -500,6 +547,8 @@ async def interject_queued(db, session, user, command_id, run_id):
     command = await _owned_input(db, session, user, command_id)
     if command.kind != PENDING:
         raise HTTPException(409, "This input is already being processed")
+    if (command.payload.get("target") or {}).get("review_event_id"):
+        raise HTTPException(409, "A network review must wait for the original turn to finish")
     if command.payload.get("uploadIds"):
         raise HTTPException(409, "Queued attachments require research selection")
     if command.payload.get("routeWaiting"):

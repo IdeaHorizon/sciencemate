@@ -44,10 +44,14 @@ def _grant(source, recipient, node, *, revoke=False):
 
 @pytest.fixture
 def lab(tmp_path, monkeypatch):
+    from core.bootstrap import bootstrap
+
     monkeypatch.setenv("HARNESS_LEARNING_REVIEW", "0")
     monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(tmp_path))
     monkeypatch.setenv("HARNESS_FRAMEWORK_PROJECTS_HOME", str(tmp_path / "projects"))
     monkeypatch.setenv("HARNESS_FRAMEWORK_USER_ID", "owner")
+    # The public tool must also resolve when this file runs alone in a clean worker.
+    bootstrap()
     projects = {}
 
     def project(name):
@@ -338,7 +342,7 @@ async def test_registry_read_only_calibration_matches_host(lab):
     )
     assert response["status"] == "success", response
     assert response["result"] == expected
-    assert response["suggested_pilot"] == 0
+    assert response["suggested_pilot"] is None and response["use"] == "review_only"
 
 
 def test_attested_same_batch_pairs_across_providers_but_never_counts_twice(lab):

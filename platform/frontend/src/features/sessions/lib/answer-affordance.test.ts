@@ -19,7 +19,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { canUseComposer, sessionInputPlan } from "./answer-affordance.ts";
+import { canUseComposer, sessionInputPlan, networkReviewTarget } from "./answer-affordance.ts";
 import { adaptExecutionView } from "./session-adapter.ts";
 import type { ResearchSession, SessionPendingApproval } from "../types";
 
@@ -215,4 +215,20 @@ test("高危审批的那条命令原样送到人面前", () => {
   assert.match(plan.pause.context ?? "", /lmp_serial/);
   assert.equal(plan.pause.kind, "permission");
   assert.deepEqual(plan.pause.options.map((o) => o.label), ["批准执行", "拒绝"]);
+});
+
+test("a current, settled network blocker can request review without answering the old pause", () => {
+  const evidence = { eventId: "event", blockerId: "old-child:1", host: "data.example.org", scope: "run",
+    node: "experiment", target: "local", reason: "weather", whatFor: "olr.nc", ready: true, prompt: "review" };
+  const ended = adaptExecutionView({ phase: "ended", outcome: "ok", answer: { via: "composer" },
+    runId: "parent", networkReviews: [evidence, { ...evidence, eventId: "", prompt: "" }] });
+  assert.equal(ended.networkReviews?.length, 1);
+  assert.deepEqual(networkReviewTarget(ended, "event"),
+    { mode: "continue", run_id: "parent", review_event_id: "event" });
+  assert.equal(networkReviewTarget(ended, "other"), undefined);
+  assert.equal(networkReviewTarget({ ...ended, phase: "alive" }, "event")?.mode, "continue");
+  assert.equal(networkReviewTarget({ ...ended, phase: "interrupted" }, "event"), undefined);
+  assert.equal(networkReviewTarget({ ...ended, outcome: "cancelled" }, "event"), undefined);
+  assert.equal(networkReviewTarget({ ...ended, waitingOn: { kind: "permission" } }, "event"), undefined);
+  assert.equal(networkReviewTarget({ ...ended, answer: { via: "none", reason: "read only" } }, "event"), undefined);
 });

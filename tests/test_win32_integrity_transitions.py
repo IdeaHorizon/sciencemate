@@ -303,3 +303,59 @@ except PermissionError:
     assert _git(root, "show", f"{after}:experiments/0") == "revised"
     assert _git(root, "diff", "--name-only", before, after).strip() == "experiments/0"
     assert marker.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["GetFileSecurityW", "CreateFileW", "SetFileSecurityW", None])
+def test_access_denial_keeps_the_failed_object_and_never_runs_payload(
+    tmp_path, monkeypatch, failure,
+):
+    """Use the real rules, checks and journal. Substitute only Windows API calls."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    kernel, security = Mock(), Mock()
+    work = tmp_path / "latex_build"
+    work.mkdir()
+    journal = tmp_path / "permissions.jsonl"
+    medium = bytes.fromhex("0100008000000000000000000000000000000000")
+    low = bytes.fromhex(
+        "010010880000000000000000140000000000000002001c0001000000"
+        "1103140001000000010100000000001000100000"
+    )
+
+    def read(path, label, buffer, _, size):
+        assert path == str(work) and label == 0x10
+        raw = low if security.SetFileSecurityW.called else medium
+        buffer[:len(raw)] = raw
+        size.value = len(raw)
+        return failure != "GetFileSecurityW"
+
+    security.GetFileSecurityW.side_effect = read
+    kernel.CreateFileW.return_value = launcher.V(-1).value if failure == "CreateFileW" else 42
+    security.SetFileSecurityW.return_value = failure != "SetFileSecurityW"
+    monkeypatch.setattr(launcher._Integrity, "descriptor", lambda *args: b"label")
+    monkeypatch.setattr(launcher, "_JOURNAL", None)
+    monkeypatch.setattr(launcher, "_win32", lambda: (kernel, security))
+    monkeypatch.setattr(launcher.ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(launcher.ctypes, "WinError", lambda _: PermissionError("拒绝访问"), raising=False)
+    monkeypatch.setattr(launcher, "_permission_labels", lambda *args: nullcontext())
+    monkeypatch.setattr(launcher, "_make_job", Mock(return_value=43))
+    payload = Mock(return_value=0)
+    monkeypatch.setattr(launcher, "_spawn_low_and_wait", payload)
+    spec = {"layers": [[str(work), "rw"]], "journal": str(journal)}
+    assert launcher.main(["launcher", "run", json.dumps(spec), "--", "latexmk"]) == (127 if failure else 0)
+    rows = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    receipt = next(row for row in rows if row["op"] == "integrity_preflight")
+    if failure:
+        payload.assert_not_called()
+        launcher._make_job.assert_not_called()
+        assert receipt["failure"] == {"operation": failure, "path": str(work), "winerror": 5}
+        assert receipt["changed"] == 0
+        if failure == "SetFileSecurityW":
+            kernel.CloseHandle.assert_called_once_with(42)
+        else:
+            security.SetFileSecurityW.assert_not_called()
+    else:
+        payload.assert_called_once()
+        assert "failure" not in receipt and receipt["changed"] == 1
+        assert security.GetFileSecurityW.call_count == 2

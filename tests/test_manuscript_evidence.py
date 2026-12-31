@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import continuous_research as research, manuscript_evidence as evidence, run_history
+from core import child_dispatch, continuous_research as research, manuscript_evidence as evidence, run_history
 from core.agent_loop import run_loop
 from core.llm import LLMMessage
 from core.loader import load_harness
@@ -62,7 +62,7 @@ async def test_continue_cannot_dispatch_a_draft_in_place_of_missing_research(own
 @pytest.mark.asyncio
 @pytest.mark.parametrize("variant", [
     "valid", "pivot", "stop", "superseded", "premature", "fresh",
-    "insufficient", "missing_source", "missing_case", "unaddressed",
+    "insufficient", "missing_source", "missing_case", "unaddressed", "direction_only",
 ])
 async def test_article_needs_a_current_case_and_actual_sources(owner, monkeypatch, variant):
     interrupted = attempt(owner)
@@ -74,11 +74,13 @@ async def test_article_needs_a_current_case_and_actual_sources(owner, monkeypatc
         for node in ("literature", "analysis"):
             result = dict(child_status="completed", child_run_id=node, child_node_type=node)
             if node == "analysis":
-                result["returned_assessment"] = dict(artifact_id="new_design", direction_choice=LEAD)
+                result["returned_assessment"] = dict(
+                    artifact_id="new_design", version=1, content_hash="a" * 64, direction_choice=LEAD
+                )
             research.note_child(owner, {"replan_stage": research.dispatch_stage(owner)}, result)
         assert "最小推导" in research.next_step(owner)
 
-    if variant in {"stop", "pivot", "superseded", "premature", "fresh"}:
+    if variant in {"stop", "pivot", "superseded", "premature", "fresh", "direction_only"}:
         owner.hook_state.update(autonomy_mode=research.MODE, continuous_loop=True)
     if variant == "premature":
         research.report_blocker(owner, "原假设失效", [], "")
@@ -105,6 +107,15 @@ async def test_article_needs_a_current_case_and_actual_sources(owner, monkeypatc
 
         async def chat(self, messages, **kwargs):
             if not self.reported:
+                dispatch, = child_dispatch.load(owner, "direction")
+                actual = dispatch["execution"]["node_inputs"]
+                assert actual["reconsider_direction"] is True and "manuscript_review" not in actual
+                if variant == "direction_only":
+                    assert "manuscript_evidence" not in dispatch and "review_protocol" not in dispatch
+                else:
+                    assert dispatch["requested_inputs"]["manuscript_review"] is True
+                    assert dispatch["review_protocol"] == 2
+                    assert "research_target_binding" in dispatch and "manuscript_evidence" in dispatch
                 if variant == "superseded":
                     redesign()
                 self.reported = True
@@ -119,14 +130,22 @@ async def test_article_needs_a_current_case_and_actual_sources(owner, monkeypatc
         async def chat(self, messages, **kwargs):
             if not self.called:
                 self.called = True
+                if variant == "direction_only":
+                    return response("run_node", {"node_type": "analysis", "task": "Design a better control.",
+                        "node_inputs": {"reconsider_direction": True}}, call_id="direction")
                 return response("run_node", {"node_type": "analysis",
-                    "node_inputs": {"reconsider_direction": True}}, call_id="direction")
+                    "node_inputs": {"manuscript_review": True}}, call_id="direction")
             return response(text="The matched calibration has been checked.")
 
     result = await run_loop(load_harness("_orchestrator"), owner,
                             [LLMMessage(role="user", content=QUESTION)], Coordinator())
     report = result.tool_calls[0]["result"]["returned_assessment"]
     meta = owner.read_artifact(report["artifact_id"])["metadata"]
+    if variant == "direction_only":
+        assert meta["question"] == "Design a better control."
+        assert meta["manuscript_case"] == case  # Even a volunteered, well-formed case cannot authorize writing.
+        assert evidence.before_manuscript(owner, dict(PAPER))["child_started"] is False
+        return
     assert interrupted in meta["question"] and "manuscript_case" in meta["question"]
     inputs = dict(PAPER)
     if variant in {"stop", "pivot"}:
@@ -158,3 +177,53 @@ def test_continuous_research_requires_review_even_for_inline_calculations(owner)
     owner.hook_state["autonomy_mode"] = "continuous_research"
     assert evidence.before_manuscript(owner, PAPER)["child_started"] is False
     assert evidence.before_manuscript(owner, {"task": "写初稿"})["child_started"] is False
+
+
+@pytest.mark.asyncio
+async def test_manuscript_review_requires_explicit_fresh_coordinator_assignment(owner, monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Conflicting or implicit review was sent to a child")
+
+    monkeypatch.setattr("shared.tools.run_node._run_child_dispatch", unexpected)
+    paper = {"manuscript_review": True}
+    held = await _run_node_tool(owner, "analysis", node_inputs=paper)
+    assert held["error_code"] == "no_research_review"
+    owner.hook_state["autonomy_mode"] = research.MODE
+    (owner.project_worktree / "stale.json").write_text(json.dumps(paper))
+    for request in [
+        {"node_inputs": {**paper, "reconsider_direction": True}},
+        {"node_inputs": {**paper, "mode": "reader_edition"}},
+        {"node_inputs": {**paper, "brief_source": "session_request", "return_artifact": "scientific_assessment",
+                         "material_paths": ["stale.json"]}},
+        {"node_inputs": {"manuscript_review": "true"}},
+        {"node_inputs": paper, "resume_run_id": "previous"},
+        {"node_inputs": paper, "read_only": True},
+        {"node_inputs_file": "stale.json"},
+        {"manuscript_review": True},
+    ]:
+        result = await _run_node_tool(owner, "analysis", **request)
+        assert result["error_code"] == "invalid_review_request" and result["child_started"] is False, result
+    result = await _run_node_tool(owner, "writing", node_inputs=paper)
+    assert result["error_code"] == "invalid_review_request" and result["child_started"] is False
+
+
+@pytest.mark.asyncio
+async def test_old_accepted_direction_review_reuses_exact_launch(owner, monkeypatch):
+    # Recovery must precede interpreting either the new flag or current evidence.
+    request = {"reconsider_direction": True}
+    launch = {
+        "node_type": "analysis",
+        "call_id": "old-call",
+        "requested_input_source": {"node_inputs": request, "task": None, "node_inputs_file": None},
+        "execution": {"node_inputs": {**request, "task": "Original manuscript commission."}},
+        "manuscript_evidence": [],
+    }
+    owner._recovering_child_call = "old-call"
+    monkeypatch.setattr(child_dispatch, "checkpoint", lambda _: {"child_dispatches": {"old": launch}})
+
+    async def resume(state, record):
+        assert record is launch
+        return {"resumed": True}
+
+    monkeypatch.setattr("shared.tools.run_node._resume_child_dispatch", resume)
+    assert await _run_node_tool(owner, "analysis", node_inputs=request) == {"resumed": True}

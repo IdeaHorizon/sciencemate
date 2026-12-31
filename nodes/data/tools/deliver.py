@@ -27,6 +27,7 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
     This is persistent publication, including when files name unchanged originals.
     Read-only queries should answer directly instead of calling this writer.
     """
+    from core.ledger import sha256_text
     from core.project_workspace import ProjectWorkspaceError, working_directory
     from core.secrets import is_sensitive_path
     from core.task_outcome import record_task_outcome
@@ -128,10 +129,11 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
     if not manifest.resolve(strict=False).is_relative_to(destination.resolve()):
         return {"status": "error", "error": "Delivery manifest escapes its directory"}
     require_writable_output(state, manifest)
-    manifest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    manifest.write_text(content + "\n", encoding="utf-8")
     artifact_type = "dataset" if materialized else "preprocessing_document"
     artifact = state.save_artifact(artifact_type, f"data_delivery_{state.run_id}",
-        json.dumps(payload, ensure_ascii=False, indent=2), metadata={
+        content, metadata={
             "format": "json", "record": "data_file_delivery", "schema_version": 1,
             "files": materialized, "manifest_path": str(manifest),
             "quality_status": "unverified",
@@ -174,6 +176,7 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
     state.append_transcript(
         "data_files_delivered",
         artifact_id=artifact["id"],
+        version=artifact["version"], content_hash=sha256_text(content),
         files=len(materialized),
         outcome=effective_outcome,
         delivery_kind=handoff_receipt["delivery_kind"],

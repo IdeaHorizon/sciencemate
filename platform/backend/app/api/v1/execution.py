@@ -64,6 +64,7 @@ from app.services.execution_observers import (
     wait_for_execution_events,
 )
 from app.services import run_failures, run_liveness
+from app.services.remote_relay import project_endpoint
 from app.services.sse import sse_response
 
 
@@ -928,13 +929,7 @@ async def _iter_remote_sse_frames(
     from urllib.parse import urlencode
     import httpx
 
-    from app.services import remote_servers, tunnels
-
-    record = remote_servers.get(server_id)
-    if record is None:
-        raise RuntimeError("Remote server connection is missing")
-    base = await tunnels.endpoint(record)
-    token = remote_servers.credentials_for(server_id)["api_token"]
+    base, token = await project_endpoint(server_id)
     query = urlencode({"runId": run_id, "afterSequence": max(0, int(after_sequence))})
     url = f"{base}/api/v1/sessions/{session_id}/events/stream?{query}"
     headers = {
@@ -1014,9 +1009,8 @@ async def stream_multiplexed_events(websocket: WebSocket) -> None:
         try:
             home = project_homes.where_this_project_lives(project_id) if project_id else ""
             if home.startswith(remote_servers.PREFIX):
-                server_id = home.removeprefix(remote_servers.PREFIX)
                 async for frame_type, data in _iter_remote_sse_frames(
-                    server_id,
+                    home,
                     project_id=project_id,
                     session_id=session_id,
                     run_id=run_id,

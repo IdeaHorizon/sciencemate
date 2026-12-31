@@ -35,14 +35,16 @@ def _progress_only(text):
 
 def user_scope(state):
     """A checkpoint revision for research instructions, independent of work summaries."""
-    from core.research_intake import _session_entries, _path as intake_path, load_intake
+    from core.research_intake import _path as intake_path
+    from core.research_intake import _session_entries, load_intake, request_scope
 
-    session = getattr(state, "session_id", None)
+    session, workspace = request_scope(state)
     root = getattr(state, "project_root", None)
     intake = load_intake(root)
     if session and root and intake_path(root).exists() and not isinstance(intake, dict):
         raise ProposalPending("goal_unavailable", "Restore the original instruction history before formal execution.")
-    entries = _session_entries(intake, session)
+    # Include later amendments from this workspace, even on an older child assignment.
+    entries = _session_entries(intake, session, workspace)
     ref = getattr(state, "hook_state", {}).get("human_intake_ref")
     if ref and not any(all(row[key] == ref.get(key) for key in ("session_id", "index", "text_sha256"))
                        for row in entries):
@@ -50,6 +52,8 @@ def user_scope(state):
     refs = [{key: row[key] for key in ("index", "source", "text_sha256")}
             for row in entries if not _progress_only(row["text"])]
     source = {"project_id": state.project_id, "session_id": session, "requests": refs}
+    if workspace:
+        source["workspace"] = workspace
     # Legacy amendments are relevant only while this execution actually owns
     # the saved mandate. An idle checkpoint cannot grant or withhold authority.
     from core.science_goal import active_mandate
@@ -82,6 +86,7 @@ def goal_sources(state):
     """Reference the exact host messages. Never store project instructions as a user grant."""
     scope = user_scope(state)
     return {"session_id": scope["session_id"], "requests": scope["requests"],
+            **({"workspace": scope["workspace"]} if "workspace" in scope else {}),
             "goal_id": scope.get("goal_id"), "goal_sha256": _digest(scope.get("goal")),
             "amendment_hashes": [_digest(item) for item in scope.get("amendments", [])],
             "followup_hashes": [_digest(item) for item in scope.get("followups", [])]}
@@ -166,22 +171,44 @@ def _decision(state, fact):
     return meta.get("study_action")
 
 
+def _links(fact):
+    return {k: fact[k] for k in ("direction_scope", "direction_pins") if k in fact}
+
+
+def _status(state, fact):
+    receipt = fact["receipt"]
+    valid = _pins_current(state, receipt)
+    action = _decision(state, fact)
+    invalidated = not valid and (action == "continue" or fact.get("diagnostic_was_current"))
+    return {
+        **receipt, **_links(fact), "parent_run_id": fact.get("parent_run_id"),
+        "action": action, "assessment": fact.get("assessment"),
+        "decision_history": fact.get("decision_history", []),
+        "reason": ("Evidence changed after Analysis review. Reassess the affected claim."
+                   if invalidated else receipt["reason"]),
+        "evidence_use": receipt["evidence_use"] if valid and action == "continue" else "diagnostic",
+        "sources_current": valid, "goal_digest": fact["goal_digest"],
+        "owed_by": "analysis" if not action or invalidated else None,
+    }
+
+
 def study_status(state):
     for fact in _all(state):
-        receipt = fact.get("receipt")
-        if not receipt:
+        if fact.get("receipt"):
+            yield _status(state, fact)
+
+
+def direction_rows(state, scope, decision_id):
+    """Avoid rechecking unrelated experiments when resolving a single handoff."""
+    for fact in _all(state):
+        if fact.get("direction_scope") != scope:
             continue
-        valid = _pins_current(state, receipt)
-        action = _decision(state, fact)
-        invalidated = not valid and (action == "continue" or fact.get("diagnostic_was_current"))
-        yield {**receipt, "parent_run_id": fact.get("parent_run_id"),
-               "action": action, "assessment": fact.get("assessment"),
-               "decision_history": fact.get("decision_history", []),
-               "reason": ("Evidence changed after Analysis review. Reassess the affected claim."
-                          if invalidated else receipt["reason"]),
-               "evidence_use": (receipt["evidence_use"] if valid and action == "continue" else "diagnostic"),
-               "sources_current": valid, "goal_digest": fact["goal_digest"],
-               "owed_by": "analysis" if not action or invalidated else None}
+        if decision_id and not any(pin["decision_id"] == decision_id for pin in fact["direction_pins"]):
+            continue
+        if fact.get("receipt"):
+            yield _status(state, fact)
+        else:
+            yield dict(dispatch_id=fact["dispatch_id"], **_links(fact))
 
 
 def pending_study_context(state, rows=None) -> str:
@@ -191,11 +218,20 @@ def pending_study_context(state, rows=None) -> str:
     if not rows:
         return ""
     scope = available_goal_digest(state)
+    from core.research_decisions import snapshot
+
+    choices = snapshot(state, limit=8, rows=rows) if any(row.get("direction_pins") for row in rows) else []
     for row in rows:
         item = {k: row[k] for k in ("dispatch_id", "child_run_id", "question_ids", "conformance",
                                     "reason", "sources_current", "comparison")}
         if not scope or row.get("goal_digest") != scope:
             item["scope"] = "Historical or unbound. Check the current request before reuse."
+        elif row.get("direction_pins"):
+            linked = [dict(decision_id=d["decision_id"], source=d["source"],
+                           prediction=d.get("prediction", "")[:350], status=d["status"])
+                      for d in choices if any(p["decision_id"] == d["decision_id"] for p in row["direction_pins"])]
+            if linked:
+                item["directions_for_review"] = linked
         if row.get("comparison_kind") == "diagnostic":
             item["comparison_kind"] = "diagnostic"
         else:
@@ -212,6 +248,8 @@ def pending_study_context(state, rows=None) -> str:
         "Cite study_dispatch_id in report_scientific_assessment. Include study_action for "
         "formal tests and omit it for diagnostics. Results marked inferred_after_return have "
         "no prior commitment. Diagnostics cannot confirm a claim or release another test.\n"
+        + ("If relevant, use direction_reviews to compare the original prediction to this result. "
+           "A prediction is not a scientific finding.\n" if choices else "")
         + json.dumps(pending, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
@@ -298,7 +336,10 @@ def reserve_dispatch(state, identity, dispatch, *, diagnostic=None):
             return old.get("receipt")
         fact = {"dispatch_id": dispatch, "parent_run_id": state.run_id,
                 "started_at": datetime.now(UTC).isoformat()}
+        from core.research_decisions import freeze
+
         if diagnostic is not None:
+            fact.update(freeze(state, diagnostic=diagnostic))
             _save(state, {**fact, "diagnostic": diagnostic, "node_type": identity["node_type"],
                           "task_contract_digest": identity.get("task_contract_digest"),
                           "task_instance_uuid": identity.get("task_instance_uuid"),
@@ -308,6 +349,7 @@ def reserve_dispatch(state, identity, dispatch, *, diagnostic=None):
         if not binding:
             raise ProposalPending("study_dispatch_missing", "The adopted study is unavailable")
         check_dispatch(state, binding, dispatch_id=dispatch)
+        fact.update(freeze(state, binding=binding))
         _save(state, {key: binding[key] for key in (
             "task_instance_uuid", "task_contract_digest", "test_id", "goal_digest", "proposal", "prereg",
             "workflow", "declaration")} | {

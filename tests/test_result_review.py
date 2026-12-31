@@ -19,11 +19,12 @@ project = test_planned_task_proposals.project
 ASSESSMENT_QUESTION = "Which claims can the available evidence support?"
 
 
-async def commission_assessment(parent, monkeypatch, analyst, *, repeat=False, yield_after_return=False):
+async def commission_assessment(parent, monkeypatch, analyst, *, repeat=False,
+                                yield_after_return=False, question=ASSESSMENT_QUESTION):
     """Exercise a real provider exchange, including the optional follow-up decision boundary."""
     offer, = result_review.offers(parent)
     ref = offer["assessment_ref"]
-    args = {"node_type": "analysis", "assessment_ref": ref, "task": ASSESSMENT_QUESTION}
+    args = {"node_type": "analysis", "assessment_ref": ref, "task": question}
 
     class Coordinator:
         calls = 0
@@ -315,3 +316,29 @@ def test_resource_assessment_requires_real_current_blocked_child(project):
     record_human_input(parent, "Stop the study.")
     with pytest.raises(ValueError):
         runtime_phase._validate_subject(parent, identity, node_type="analysis")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["coordinator", "user"])
+async def test_continuous_study_first_read_keeps_only_the_user_question(project, monkeypatch, origin):
+    from core.continuous_research import MODE
+
+    parent, _ = project
+    parent.session_id = "study"
+    parent.hook_state.update(autonomy_mode=MODE, continuous_loop=True, _callable_nodes=["analysis"])
+    user = "Assess the original prediction against the controls."
+    question = user if origin == "user" else "Prepare a paper about the diagnostic errors."
+    record_human_input(parent, user)
+    measured(parent)
+
+    class Reader(Analyst):
+        async def chat(self, messages, **kwargs):
+            if not self.calls:
+                launch, = child_dispatch.load(parent, "assess")
+                assert launch["requested_input_source"]["task"] == question
+                task = launch["execution"]["node_inputs"]["task"]
+                assert "Audit the main comparison" in task
+                assert (question in task) is (origin == "user")
+            return await super().chat(messages, **kwargs)
+
+    await commission_assessment(parent, monkeypatch, Reader(), yield_after_return=True, question=question)

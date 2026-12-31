@@ -182,6 +182,9 @@ class Settings(BaseSettings):
 
     # LLM providers
     harness_llm_max_concurrent: str | None = None
+    # The session worker performs paid reviews only with both explicit settings.
+    harness_learning_review: str = "0"
+    harness_learning_tokens_per_day: int = 0
     anthropic_api_key: str = ""
     openai_api_key: str = ""
     deepseek_api_key: str = ""

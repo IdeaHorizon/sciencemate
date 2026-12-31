@@ -102,6 +102,18 @@ export interface SessionExecutionView extends RunExecutionView {
     };
   };
   resourceNotice?: { kind: "experiment" | "pressure"; message: string };
+  networkReviews?: {
+    eventId: string;
+    blockerId: string;
+    node: string;
+    host: string;
+    scope: "run" | "descendants";
+    target: string;
+    reason: string;
+    whatFor: string;
+    prompt: string;
+    ready: boolean;
+  }[];
   completions?: { runId: string; notice: string | null; canResume: boolean; recoverable: boolean }[];
   pauseRecovery?: { id: string; message: string };
   answer: AnswerAffordance;

@@ -21,7 +21,7 @@ from app.main import _expected_alembic_heads, _tables_this_build_reads, readines
 
 
 def test_expected_alembic_heads_resolves_current_repository_head() -> None:
-    assert _expected_alembic_heads() == {"065_project_job_budget"}
+    assert _expected_alembic_heads() == {"066_session_event_indexes"}
 
 
 def test_published_marine_rss_revision_remains_in_migration_graph() -> None:

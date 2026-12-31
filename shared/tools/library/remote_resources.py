@@ -334,6 +334,8 @@ COMMAND = dict(
 register(
     "resource",
     "登记和使用项目计算资源。用户给 SSH 地址/账号/密码即调用 connect，"
+    "失败只适用于本次账号和连接方式。用户更换账号后核对同一目标的绑定，必要时用新账号重新 connect。"
+    "需要用户交互输入凭据时请其在项目资源中登记，不要用普通命令尝试远端连接。"
     "成功后自动出现在 Resources；"
     "省略密码使用已有密钥/SSH 配置。list 查已登记资源，probe 刷新硬件现状。"
     "SSH 资源可由 remote_exec、remote_file、remote_job 直接使用；"

@@ -791,6 +791,9 @@ async def _run_bash(state: State, cmd: str, timeout: int | None = None,
     if cwd:
         return {"status": "error", "error": "Workspace commands start in the staged project root. Use relative paths."}
 
+    from core.execution_context_facts import restricted_read_refusal
+    if refusal := restricted_read_refusal():
+        return {**refusal, "published": []}
     command_result = {}
 
     async def command(stage, readonly):
@@ -827,6 +830,7 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
     # 模型的 shell 关进写沙箱：只有本节点目录 + run-local + scratch 可写，
     # 别的节点目录在操作系统层面写不进去（core/sandbox.py，写时失败而非事后取证）。
     # 调度器（只读探查）一个可写根都没有，只剩随命令删掉的私有 scratch（#1187）。
+    from core.execution_context_facts import restricted_read_refusal, shell_boundary
     from core.sandbox import limits_for_profile, model_tool_wall
 
     launch_options = {}
@@ -851,10 +855,11 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
         from core.sandbox import research_read_grants
 
         if grants := research_read_grants(state):
+            if refusal := restricted_read_refusal():
+                return refusal
             launch_options.update(sandbox_read_grants=list(grants), sandbox_private_cache=True)
     from shared.lib.shell import posix_shell_argv
     shell_prefix = posix_shell_argv(cmd)[:-1]
-    from core.execution_context_facts import shell_boundary
     shell_facts = {"shell_boundary": shell_boundary(),
                    "shell_executable": shell_prefix[0], "shell_language": "posix-sh",
                    "shell_invocation": shell_prefix}
@@ -1458,13 +1463,13 @@ async def _request_network_access(state: State, host: str = "", reason: str = ""
                                   **_: Any) -> dict:
     # `**_`：工具注册表会扫这件事 —— 没有兜底的话，LLM 多传一个字段就是 TypeError，
     # 而那会把一次本来能成的授权变成一次工具崩溃。
-    from core.capability_grants import is_granted, request_network_grant
+    from core.capability_grants import covers_request, request_network_grant
 
     host = str(host or "").strip()
     if not host:
         return {"status": "error",
                 "error": "request_network_access 需要 host（或一整条 URL）"}
-    if scope == "run" and is_granted(state, host):
+    if covers_request(state, host, scope):
         return {
             "status": "success",
             "already_granted": True,
@@ -2108,9 +2113,9 @@ register_tool(
 # ── write_file ───────────────────────────────────────────────────────────────
 
 def _research_file_versions(state, path):
-    """Per-worker read witnesses for automatic, potentially shared workspaces."""
+    """Per-worker witnesses for collaborative workspaces and manuscript edits."""
     hooks = getattr(state, "hook_state", None)
-    if not hooks or not hooks.get("_conversation_workspace"):
+    if hooks is None or not (hooks.get("_conversation_workspace") or getattr(state, "node_type", None) == "writing"):
         return None
     project = getattr(state, "project_worktree", None)
     if not project or not path.is_relative_to(Path(project).resolve()):
@@ -2118,26 +2123,33 @@ def _research_file_versions(state, path):
     return hooks.setdefault("_research_file_versions", {})
 
 
-def _write_observed_file(state, path, data, *, editing=False):
-    # The tool registry holds workspace_runtime.mutation for the check and write.
-    # A full replacement of an existing document needs the current bytes. For
-    # an exact edit, old_string is already a precondition when no read occurred.
+def _write_observed_file(state, path, data, *, base_sha256=None):
+    """Publish a replacement under the registry write lease.
+
+    An exact edit is computed on one byte revision. A prior read or a focused
+    excerpt may constrain that revision further, but never grants write access.
+    """
     import hashlib
 
     versions = _research_file_versions(state, path)
-    if versions is None:
-        return _write_file_content(state, path, data)
     key = str(path)
-    expected = versions.get(key)
-    if expected is not None or (path.exists() and not editing):
-        if expected is None:
+    expected = versions.get(key) if versions is not None else None
+    focus = (getattr(state, "hook_state", None) or {}).get("_edit_file_focus") or {}
+    is_target = focus.get("path") == key
+    focused = focus.get("sha256") if is_target else None
+    # A local excerpt can pin a literal edit. Replacing its entire source
+    # requires a read of that file, including when the excerpt was ambiguous.
+    if versions is not None and base_sha256 is None and expected is None:
+        if is_target or (state.hook_state.get("_conversation_workspace") and path.exists()):
             raise ValueError("Read the existing project file with read_file before replacing it.")
-        if not path.is_file():
-            raise ValueError("Workspace version conflict: file removed; check the current plan.")
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-                raise ValueError("Workspace version conflict: read_file again and merge the changes.")
-    result = _write_file_content(state, path, data)
+    revisions = {r for r in (expected, focused, base_sha256) if r is not None}
+    if len(revisions) > 1:
+        raise ValueError("Workspace version conflict: read_file again and merge the changes.")
+    result = _write_file_content(state, path, data, expected_sha256=next(iter(revisions), None))
+    if is_target:
+        state.hook_state.pop("_edit_file_focus", None)
+    if versions is None:
+        return result
     versions[key] = hashlib.sha256(data).hexdigest()
     if (getattr(state, "node_type", None) == "_orchestrator"
             and state.hook_state.get("human_intake_ref")):
@@ -2146,16 +2158,20 @@ def _write_observed_file(state, path, data, *, editing=False):
     return result
 
 
-def _write_file_content(state: State, path: Path, data: bytes) -> int:
+def _write_file_content(state: State, path: Path, data: bytes, *, expected_sha256=None) -> int:
+    import hashlib
     from tempfile import NamedTemporaryFile
     from stat import S_IMODE
     from core.side_effect_contract import requires_new_evidence
 
     if requires_new_evidence(state, path):
+        if expected_sha256 is not None:
+            raise ValueError("Workspace version conflict: only new evidence can be created.")
         with path.open("xb") as stream:
             return stream.write(data)
     project = getattr(state, "project_worktree", None)
-    if project is None or path.parent != Path(project).resolve():
+    root_delivery = project is not None and path.parent == Path(project).resolve()
+    if expected_sha256 is None and not root_delivery:
         return path.write_bytes(data)
     # Replacing the directory entry never truncates a different file through
     # a link introduced between resolving the target and writing the bytes.
@@ -2172,11 +2188,21 @@ def _write_file_content(state: State, path: Path, data: bytes) -> int:
             stream.write(data)
         if mode is not None:
             temporary.chmod(mode & 0o777)
+        if expected_sha256 is not None:
+            # Recheck immediately before publishing, including changes outside
+            # the matched substring while the replacement was being prepared.
+            from shared.lib.filesystem import open_regular_input
+            if not path.is_file():
+                raise ValueError("Workspace version conflict: file removed; check the current plan.")
+            with os.fdopen(open_regular_input(path), "rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha256:
+                    raise ValueError("Workspace version conflict: read_file again and merge the changes.")
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-    from core.project_workspace import record_root_delivery
-    record_root_delivery(state, path, data)
+    if root_delivery:
+        from core.project_workspace import record_root_delivery
+        record_root_delivery(state, path, data)
     return len(data)
 
 
@@ -2247,7 +2273,11 @@ async def _edit_file(state: State, path: str, old_string: str, new_string: str,
     try:
         # A text edit must never convert undecodable research data to U+FFFD
         # or reformat untouched lines with the host platform's line separator.
-        raw = abs_path.read_bytes().decode("utf-8")
+        import hashlib
+        before = abs_path.read_bytes()
+        raw = before.decode("utf-8")
+        base_sha256 = hashlib.sha256(before).hexdigest()
+        del before
     except Exception as e:
         return {"status": "error", "error": f"读文件失败：{e}"}
 
@@ -2273,7 +2303,7 @@ async def _edit_file(state: State, path: str, old_string: str, new_string: str,
 
     new_raw = raw.replace(old_string, new_string) if replace_all else raw.replace(old_string, new_string, 1)
     try:
-        _write_observed_file(state, abs_path, new_raw.encode("utf-8"), editing=True)
+        _write_observed_file(state, abs_path, new_raw.encode("utf-8"), base_sha256=base_sha256)
     except Exception as e:
         return {"status": "error", "error": f"写文件失败：{e}"}
 

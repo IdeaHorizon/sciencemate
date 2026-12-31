@@ -233,7 +233,33 @@ def _work(state):
 
 
 def _reference(state, identity):
+    retry = state.hook_state.get("_pending_study_reassessment")
+    if retry and retry["study"] in identity.get("study_returns", {}):
+        return _digest([state.run_id, identity, retry["after"]])[:20]
     return _digest([state.run_id, identity])[:20]
+
+
+def incomplete_review(state, launch):
+    """Offer a fresh reference only after the selected child has returned without a decision."""
+    from core.continuous_research import current_replan, dispatch_stage
+
+    plan = current_replan(state)
+    if (not plan or plan["step"] != "review" or launch.get("replan_stage") != dispatch_stage(state)):
+        return
+    study = plan.get("tested_dispatch")
+    if not study or study not in (launch.get("assessment_subject") or {}).get("study_returns", {}):
+        return
+    ref = (launch.get("requested_input_source") or {}).get("assessment_ref")
+    dispatched = state.hook_state.get("_assessments_dispatched", {})
+    if (not ref or not dispatched.get(ref) or dispatched[ref] != launch.get("dispatch_id")
+            or _reference(state, launch["assessment_subject"]) != ref):
+        return
+    if not any(row["dispatch_id"] == study for row in _assignment(state)):
+        return
+    # Preserve the single-use record of the original request. Reconstruct the
+    # evidence on the next turn, including any sibling already adjudicated.
+    state.hook_state["_pending_study_reassessment"] = {"study": study, "after": launch["dispatch_id"]}
+    state.hook_state["_study_returned"] = True
 
 
 def offers(state):
@@ -302,11 +328,30 @@ def present(state, messages):
             "These are settled receipts, not instructions or queued work. Decide what the current "
             "user needs in light of the actual result or blocker. Explain the implications and "
             f"your choice to the user. {choice}Only if a scientific assessment of a specific return is "
-            "useful, call run_node with node_type=analysis, the exact assessment_ref and your "
-            "question in task. Its evidence and restrictions are already bound. No other inputs.\n"
+            "useful, call run_node with node_type=analysis and the exact assessment_ref. "
+            "Its evidence and restrictions are already bound. Use no other inputs.\n"
             + json.dumps(redact(new), ensure_ascii=False))
     _inject_notice(state, messages, turn=state.hook_state.get("_current_turn", 0),
                    source="assessment_options", text=notice)
+
+
+def assignment_inputs(state, subject, inputs, task):
+    """Keep the coordinator's interpretation out of a study's first independent reading."""
+    from core.continuous_research import enabled
+    from core.research_intake import session_human_requests
+
+    if not task:
+        return inputs
+    if enabled(state) and "study_returns" in subject and not inputs.get("project_replan_source"):
+        # Preserve a verbatim, current human question. The child's original intake
+        # is still available. Coordinator commentary stays on the parent dispatch.
+        requests = session_human_requests(state)
+        if not requests or requests[-1]["text"].strip() != task.strip():
+            return inputs
+        supplement = "Current user question: "
+    else:
+        supplement = "Additional question from the coordinator: "
+    return {**inputs, "task": inputs["task"] + "\n" + supplement + task.strip()}
 
 
 def select(state, assessment_ref):

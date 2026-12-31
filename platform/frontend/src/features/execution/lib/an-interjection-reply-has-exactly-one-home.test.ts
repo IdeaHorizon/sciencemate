@@ -16,7 +16,7 @@ import {
   withoutReplyEcho,
 } from "./run-activity-timeline.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
-import { reconcileInterjection, messageRunSegments } from "../../chat/lib/message-run.ts";
+import { reconcileInputReceipt, messageRunSegments } from "../../chat/lib/message-run.ts";
 
 /**
  * 插话的答复必须恰好有一个家（#766）。
@@ -85,7 +85,7 @@ test("不相干的消息 id 一无所获 —— 判据是精确匹配，不是�
 
 test("a live receipt connects the optimistic bubble to its already persisted answer", () => {
   const activity = projectRunActivity(realEvents());
-  const messages = reconcileInterjection([
+  const messages = reconcileInputReceipt([
     { id: "start", role: "assistant", text: "Running", runId: ROOT, sequence: 1400 },
     { id: "temporary-browser-id", role: "user", text: "插一句" },
     { id: "empty", role: "assistant", text: "" },

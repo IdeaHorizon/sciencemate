@@ -87,15 +87,44 @@ def content_key(record) -> str:
     The compound key is private to matching and storage. Keep the supplied DOI
     unchanged for bibliographies, remote lookups and historical DOI receipts.
     """
+    ref = arxiv_reference(record)
+    if ref.error:
+        return ""
     doi = normalize_doi(_get(record, "doi"))
     if doi and not doi.startswith(ARXIV_DOI):
-        # An unversioned repository link can accompany the journal record
-        # in a normal cross-source search. Preserve that DOI-based merge.
-        ref = arxiv_reference(record)
-        if ref.version:
+        if ref.number:
             return f"doi:{doi}|arxiv:{ref.identifier}"
         return doi
-    return publication_id(record)
+    return ARXIV_DOI + ref.identifier if ref.number else ""
+
+
+def metadata_key_for(records):
+    """Allow journal-only hits to contribute to one unambiguous preprint.
+
+    Inspect the whole search before merging. Otherwise a journal-only hit can
+    connect two different arXiv numbers in arrival order. An explicit version
+    always identifies a separate text. Never use these aliases for file reads.
+    """
+    preprints = {}
+    for record in records:
+        doi = normalize_doi(_get(record, "doi"))
+        if not doi or doi.startswith(ARXIV_DOI):
+            continue
+        ref = arxiv_reference(record)
+        if ref.number:
+            preprints.setdefault(doi, set()).add((ref.version, content_key(record)))
+    aliases = {}
+    for doi, candidates in preprints.items():
+        if len(candidates) == 1:
+            version, identity = next(iter(candidates))
+            if not version:
+                aliases[doi] = identity
+
+    def key(record):
+        identity = content_key(record)
+        return aliases.get(identity, identity)
+
+    return key
 
 
 def paper_identity(record) -> str:
@@ -104,33 +133,41 @@ def paper_identity(record) -> str:
     return doi or ("title:" + title if title else "")
 
 
+def record_identity(record) -> str:
+    """Key for indexing and reusing a specific candidate's text, never for citation."""
+    if arxiv_reference(record).error:
+        return ""
+    return content_key(record) or paper_identity(record)
+
+
 class PublicationIdentityIndex:
     """Match DOI first; title/year only if it identifies one compatible record.
 
     Two explicit different DOIs are never merged just because titles agree.
     Ambiguous title-only hits stay separate rather than choosing an arbitrary DOI.
     """
-    def __init__(self):
+    def __init__(self, *, candidates=()):
+        self._key = metadata_key_for(candidates)
         self.dois = {}
         self.titles = {}
 
     def find(self, record):
         if arxiv_reference(record).error:
             return None
-        doi = content_key(record)
+        doi = self._key(record)
         if doi and doi in self.dois:
             return self.dois[doi]
         title = normalize_title(_get(record, "title"))
         key = (title, str(_get(record, "year") or ""))
         matches = [p for p in self.titles.get(key, [])
-                   if not doi or not content_key(p) or content_key(p) == doi]
+                   if not doi or self._key(p) in ("", doi)]
         return matches[0] if title and len(matches) == 1 else None
 
     def remember(self, record, *, alias=None):
         for value in (record, alias):
             if value is None or arxiv_reference(value).error:
                 continue
-            doi = content_key(value)
+            doi = self._key(value)
             if doi:
                 self.dois[doi] = record
             title = normalize_title(_get(value, "title"))

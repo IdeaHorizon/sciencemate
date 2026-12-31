@@ -8,7 +8,7 @@ GROUPS = {
     "sources": {"web_fetch", "list_artifacts", "read_artifact", "import_artifact", "save_artifact", "freeze_artifact"},
     "project": {"query_project_status", "task", "write_scratchpad", "concede_obligation", "run_nodes_parallel"},
     "knowledge": {"search_kb", "research_learning", "propose_org_correction", "list_proposals", "resolve_proposal", "curator_audit"},
-    "memory": {"load_skill", "memory_write", "memory_note", "memory_recall", "read_profile", "propose_profile_update"},
+    "memory": {"load_skill", "memory_write", "memory_note", "memory_review", "memory_recall", "read_profile", "propose_profile_update"},
     "consult": {"consult_other_model"},
     "connections": {"resource"},
 }
@@ -31,6 +31,7 @@ def _brief_inputs(fields):
         "description": "Optional specialist inputs. The original request reaches the author directly.",
         "properties": {
             "reconsider_direction": fields["reconsider_direction"],
+            "manuscript_review": fields["manuscript_review"],
             "study_comparison": fields["study_comparison"],
             "complete_manuscript": {"type": "boolean", "description": "Writing owns the whole article and revisions."},
             "writing_work": {"type": "object", "properties": {
@@ -61,7 +62,8 @@ def describe_delegations(schemas, state, *, compact):
 
     descriptions = []
     curation = False
-    for name in callee_policy.available(state):
+    callees = callee_policy.available(state)
+    for name in callees:
         try:
             child = load_harness(name)
             brief = child.delegation_summary
@@ -95,6 +97,8 @@ def describe_delegations(schemas, state, *, compact):
         props["node_type"]["description"] = guide
         if compact:
             props["node_inputs"] = _brief_inputs(props["node_inputs"]["properties"])
+        if state.node_type != "_orchestrator" or "analysis" not in callees:
+            props["node_inputs"]["properties"].pop("manuscript_review", None)
         if curation:
             props["curate_artifact_ids"] = {
                 "type": "array", "items": {"type": "string"},
@@ -107,7 +111,38 @@ def describe_delegations(schemas, state, *, compact):
                 "description": "Use true for non-blocking _curator evidence integration. Other shared workspace jobs remain serial."}
 
 
-def mounted(schemas, groups, resources):
+def _target_choices(function, state):
+    """Project IDs into this request only. Free-form research text stays out of tools."""
+    from copy import deepcopy
+
+    from core.research_target import choices
+
+    params = function["parameters"]
+    props = params["properties"]
+    if "target" not in props or "bind_research_target" not in props["action"].get("enum", ()):
+        return function
+    options = choices(state)
+    if not options:
+        return function
+    target = deepcopy(props["target"])
+    fields = target["properties"]
+    for key, value in options["source"].items():
+        fields["source"]["properties"][key]["enum"] = [value]
+    if options.get("previous_binding"):
+        fields["previous_binding"]["enum"] = [options["previous_binding"]]
+    for field, records in (("required_all", "hypotheses"), ("required_issues", "critical_issues")):
+        ids = [r["id"] for r in options[records]]
+        # A large registry must not silently restrict selection to its first page.
+        if 0 < len(ids) <= 32:
+            fields[field]["items"] = {**fields[field]["items"], "enum": ids}
+        elif not ids and field == "required_issues":
+            fields[field].update(maxItems=0, description="本版没有 critical 缺口。省略此项。")
+        elif not ids:
+            fields[field]["description"] = "当前无可选命题。先委托 Analysis 登记待检验的核心假设。"
+    return {**function, "parameters": {**params, "properties": {**props, "target": target}}}
+
+
+def mounted(schemas, groups, resources, *, state=None):
     names = CORE.copy()
     for group in groups:
         names.update(GROUPS.get(group, ()))
@@ -119,6 +154,8 @@ def mounted(schemas, groups, resources):
         name = function["name"]
         if name not in names:
             continue
+        if name == "runtime_control" and state is not None:
+            function = _target_choices(function, state)
         if name == "run_bash":
             function = {**function, "description": (
                 "Run a local foreground shell command for ordinary tasks or a spot check. "

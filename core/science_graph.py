@@ -27,6 +27,8 @@ _SCHEMA = (
  anchor TEXT NOT NULL, rev INTEGER NOT NULL, hash TEXT NOT NULL, body TEXT NOT NULL,
  retired INTEGER NOT NULL, stamp INTEGER NOT NULL, UNIQUE(owner,origin,anchor))""",
     "CREATE INDEX IF NOT EXISTS science_local ON science_heads(owner,retired,kind,stamp)",
+    """CREATE INDEX IF NOT EXISTS science_observation_version ON science_heads(owner,hash)
+       WHERE origin='observation' AND retired=0""",
     """CREATE TABLE IF NOT EXISTS science_terms (
  term TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(term,id))""",
     "CREATE INDEX IF NOT EXISTS science_words ON science_terms(id)",
@@ -261,7 +263,21 @@ class Graph:
             (self.owner, obj, self.owner),
         ).fetchone()
         if not row:
-            from .science_projection import imports
+            from .science_projection import calculation, imports
+
+            # The observation's version hash doubles as a project-local method
+            # handle. No second head, authority, or independent evidence count.
+            source = db.execute(
+                """SELECT id FROM science_heads WHERE owner=? AND hash=?
+                   AND origin='observation' AND retired=0""",
+                (self.owner, obj),
+            ).fetchone()
+            if source:
+                evidence = self._read(
+                    db, source["id"], stack=(*stack, obj), cache=cache, observe=observe
+                )
+                cache[obj] = calculation(evidence)
+                return cache[obj]
 
             return next(imports(self, db, key=obj), None)
         if row["expires"] is not None and time.time() >= row["expires"]:
@@ -510,7 +526,7 @@ class Graph:
                 return next(imports(self, db, key=_id(node_id)), None)
             return self._read(db, _id(node_id))
 
-    def decision_version(self, node_id, *, observe=None):
+    def decision_version(self, node_id, *, observe=None, expected=None):
         """A handoff depends on current evidence and enabled procedures as well as text."""
         from .science_curator import skills
         from .science_inference import evaluate
@@ -527,7 +543,13 @@ class Graph:
                 from .science_projection import imports
 
                 node = next(imports(self, db, key=_id(node_id)), None)
-            if not node:
+            if not node or (
+                expected is not None
+                and (
+                    node["digest"] != expected["digest"]
+                    or node.get("grant") != expected.get("grant")
+                )
+            ):
                 return None
             for k, dep in sorted(cache.items()):
                 if dep.get("predicate"):
@@ -588,14 +610,23 @@ class Graph:
             )
             args.extend(terms)
             score = "sum(CASE WHEN substr(t.term,1,1)='=' THEN 100 ELSE 1 END)"
-        sql = f"""SELECT h.id,{score} AS weight FROM science_heads h {join}
+        sql = f"""SELECT h.id AS id,{score} AS weight,h.stamp AS stamp FROM science_heads h {join}
            LEFT JOIN science_grants g ON g.id=h.id AND g.recipient=? AND g.hash=h.hash
            WHERE h.retired=0 AND (h.owner=? OR g.id IS NOT NULL)"""
         args.extend((self.owner, self.owner))
         if kind:
             sql += " AND h.kind=?"
             args.append(kind)
-        sql += " GROUP BY h.id ORDER BY weight DESC,h.stamp DESC,h.id"
+        sql += " GROUP BY h.id"
+        if kind == "method" or (kind is None and query.strip()):
+            from .science_projection import method_weight
+
+            weight = method_weight(query)
+            if weight is not None:
+                sql += """ UNION ALL SELECT hash,?,stamp FROM science_heads
+                           WHERE owner=? AND origin='observation' AND retired=0"""
+                args.extend((weight, self.owner))
+        sql += " ORDER BY weight DESC,stamp DESC,id"
         results = []
         cache = {}
         for row in db.execute(sql, args):

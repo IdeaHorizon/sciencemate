@@ -517,6 +517,15 @@ class ExecutionEvent(Base):
             "ix_events_source_position", "tenant_id", "session_id", "byte_offset", "file_identity",
         ),
         Index("ix_events_session_sequence", "tenant_id", "session_id", "sequence"),
+        Index(
+            "ix_events_session_kind_time", "tenant_id", "session_id", "kind", "occurred_at", "sequence",
+        ),
+        # Only checkpoint events are replayed in sequence during live observation.
+        Index(
+            "ix_events_session_checkpoint", "tenant_id", "session_id", "kind", "sequence",
+            sqlite_where=kind == "research.checkpoint",
+            postgresql_where=kind == "research.checkpoint",
+        ),
         Index("ix_events_tenant_run", "tenant_id", "run_id"),
     )
 

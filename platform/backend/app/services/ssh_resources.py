@@ -23,7 +23,7 @@ from app.models.resource import ProjectResource
 from app.models.user import User
 from app.services.harness_imports import harness_module
 from app.services.sessions import require_capability
-from app.services.user_interface import Language, language_for, said_of
+from app.services.user_interface import Language, language_for, said_of, say
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +84,55 @@ def _transport(resource, user):
     )
 
 
+def _probe_failure(stage, *, password_supplied, lang):
+    """Only report facts known at this attempt. Never echo server output or credentials."""
+    if stage == "client":
+        return say({
+            "zh": "本机未能启动 OpenSSH。请检查执行端的 ssh "
+                  "客户端和启动权限，再重新登记。",
+            "en": "Could not start OpenSSH. Check the SSH client and execution "
+                  "permissions on this machine, then reconnect.",
+        }, lang)
+    if stage == "helper":
+        return say({
+            "zh": "Windows "
+                  "密码助手未能启动。请修复客户端安装或使用已配置的密钥重新登记。",
+            "en": "The Windows password helper is unavailable. Repair the client "
+                  "installation or reconnect using a configured key.",
+        }, lang)
+    if stage == "timeout":
+        return say({
+            "zh": "等待 SSH "
+                  "探测回执超时。请确认地址、端口和远端启动环境后重新登记。",
+            "en": "The SSH probe timed out. Check the address, port and remote startup "
+                  "environment, then reconnect.",
+        }, lang)
+    if stage == "transport":
+        if password_supplied:
+            return say({
+                "zh": "本次已提供密码，SSH "
+                      "连接未确认。请核对地址、端口、主机密钥和账号的登录方式。更换账号后请在项目资源中重新登记。",
+                "en": "A password was supplied but SSH could not confirm the connection. "
+                      "Check the address, port, host key and sign-in method. Register a "
+                      "different account in project resources.",
+            }, lang)
+        return say({
+            "zh": "本次未提供密码，SSH "
+                  "非交互连接未确认。请核对地址、端口、主机密钥和本机密钥配置。需要密码或更换账号时请在项目资源中重新登记。",
+            "en": "No password was supplied and non-interactive SSH could not confirm the"
+                  " connection. Check the address, port, host key and local key "
+                  "configuration. Reconnect in project resources to use a password or "
+                  "another account.",
+        }, lang)
+    return say({
+        "zh": "未收到有效的 SSH 探测结果。请检查远端账号能否非交互启动 "
+              "Python 3，并确认登录脚本没有额外输出。",
+        "en": "No valid SSH probe result. Check that the remote account can start "
+              "Python 3 non-interactively and that login scripts produce no extra "
+              "output.",
+    }, lang)
+
+
 async def connect(
     db,
     user,
@@ -119,17 +168,9 @@ async def connect(
     try:
         observed = await asyncio.to_thread(transport.call, {"action": "probe"})
     except ssh.SSHError as exc:
-        log.warning("SSH connection probe failed", exc_info=True)
+        log.warning("SSH connection probe failed at stage %s", exc.stage)
         raise HTTPException(
-            502,
-            said_of(
-                exc,
-                lang,
-                otherwise={
-                    "zh": "SSH 连接失败，请检查地址、登录信息和服务器主机密钥。",
-                    "en": "SSH connection failed. Check the address, sign-in details and server host key.",
-                },
-            ),
+            502, _probe_failure(exc.stage, password_supplied=password is not None, lang=lang)
         ) from exc
     resource_name = (name or host).strip()
     if not resource_name or len(resource_name) > 200:

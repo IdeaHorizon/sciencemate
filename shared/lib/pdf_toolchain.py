@@ -491,14 +491,19 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
     return record
 
 
-async def ensure_measured(state: Any | None = None, *, timeout: int = 900) -> dict[str, Any]:
-    """记录编过、且工具身份没变，就用它；否则重新实测（编不过的也重测：也许已经修好了）。"""
-    record = read_record()
-    current = identity()
+def _current_record(current: dict[str, Any]) -> dict[str, Any] | None:
     # WSL tool paths are measured inside the managed target; host file stats
     # cannot prove that a previously measured compiler is still the same.
-    if (record and record.get("works") and not current.get("execution_target")
-            and record.get("identity") == current):
+    if current.get("execution_target"):
+        return None
+    record = read_record()
+    return record if record and record.get("identity") == current else None
+
+
+async def ensure_measured(state: Any | None = None, *, timeout: int = 900) -> dict[str, Any]:
+    """记录编过、且工具身份没变，就用它；否则重新实测（编不过的也重测：也许已经修好了）。"""
+    record = _current_record(identity())
+    if record and record.get("works"):
         return record
     return await measure(state, timeout=timeout)
 
@@ -526,14 +531,75 @@ def describe(record: dict[str, Any] | None) -> str:
 
 
 def describe_for_prompt() -> str:
-    return describe(read_record())
+    """Inspect the worker's real search path, without running TeX or downloading packages."""
+    from shared.tools.library import latex
+
+    current = identity()
+    if target := current.get("execution_target"):
+        return f"{WHAT}：需在执行目标 {target} 内核验。宿主机的安装情况和历史实测无法确认当前环境。"
+    if record := _current_record(current):
+        return describe(record)
+    programs = latex._host_tex_programs()
+    programs.update(bibtex=current["bibtex"], biber=current["biber"])
+    missing = [name for name, path in programs.items() if not path]
+    inventory = "运行环境未找到 " + "、".join(missing) + "。" if missing else ""
+    return describe(None) + inventory
+
+
+def failure_observation(result: dict[str, Any]) -> dict[str, Any]:
+    """Keep only public build facts. Compiler logs and source excerpts remain private."""
+    from core import tool_errors
+    from shared.tools.library import latex
+
+    facts = {"engine": result.get("engine")}
+    if result.get("status") == "timeout":
+        return dict(facts, kind="timeout")
+    if result.get("error_code") == tool_errors.TOOLCHAIN_MISSING:
+        if missing := result.get("missing_dependencies"):
+            names = [Path(item["file"]).name for item in missing]
+            return dict(facts, kind="dependencies", missing=[
+                name for name in names if name in latex._STANDARD_RESOURCES][:5])
+        if result.get("toolchain"):
+            return dict(facts, kind="failed_probe")
+        return dict(facts, kind="program", program=result.get("missing_program"))
+    if result.get("blocker_owner") == "environment":
+        return dict(facts, kind="launch")
+    return dict(facts, kind="compile")
+
+
+def describe_failure(observation: Any) -> str:
+    """Describe the last attempt for this project, never claim the new revision was built."""
+    from shared.tools.library import latex
+
+    if not isinstance(observation, dict):
+        return ""
+    program = observation.get("program") or observation.get("engine")
+    if program not in (*latex._TEX_ENGINES, *latex._COMPILERS, "bibtex", "biber"):
+        program = "TeX"
+    missing = observation.get("missing")
+    names = "、".join(name for name in missing[:5] if isinstance(name, str)
+                     and name in latex._STANDARD_RESOURCES) if isinstance(missing, list) else ""
+    reasons = {
+        "program": (f"运行环境未找到所需的 {program} 工具链。"
+                    "请在运行服务的机器上配置完整的 TeX Live 和服务的 PATH。"),
+        "dependencies": f"缺少排版依赖{' ' + names if names else ''}。请核对工程附件及 TeX 安装。",
+        "failed_probe": "同一环境中的标准样稿也未能编译。请检查 TeX 安装、字体及宏包。",
+        "launch": "未能启动编译器。请检查运行服务的隔离环境和执行权限。",
+        "timeout": "编译超时。请检查编译日志和运行时限。",
+        "compile": "编译失败。请根据编译日志检查源码及依赖。",
+    }
+    kind = observation.get("kind")
+    if not isinstance(kind, str) or kind not in reasons:
+        return ""
+    return ("正式 PDF 尚未交付。该工程最近一次编译时，" + reasons[kind]
+            + "修复后可用原论文工程重编并核验。")
 
 
 def main(argv: list[str]) -> int:
     """``python -m shared.lib.pdf_toolchain {ensure|measure|show}`` —— 打印记录（JSON）。
 
     给人在命令行上查 / 重测用。平台自己**不在启动时**实测：个人版刚装好不该在用户开口
-    之前联网（RFC X8），第一次实测在用户要 PDF 的时候（write_brief）。编过返回 0，编不过返回 2。
+    之前联网（RFC X8）。编过返回 0，编不过返回 2。
     """
     action = argv[1] if len(argv) > 1 else "show"
     if action == "show":

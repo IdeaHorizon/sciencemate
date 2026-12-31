@@ -42,6 +42,7 @@ async def test_tab_receipts_and_idempotency(project_chat, monkeypatch):
     other = (await new())["id"]
     first, second = [await upload(project_chat, sid, content) for content in (b"one", b"two")]
     assert first != second
+    assert [entry["sizeBytes"] for entry in await materials(project_chat, sid)] == [3, 3]
     assert (await send(other, "other session", "foreign", upload_ids=[first])).status_code == 409
     assert (await send(sid, "dup", "dup", upload_ids=[first, first])).status_code == 409
     assert (await send(sid, "ambiguous", "both", upload_ids=[first, second])).status_code == 409

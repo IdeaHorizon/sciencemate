@@ -4,8 +4,60 @@ from __future__ import annotations
 
 import json
 
+from . import scientific_verification
 from .research_learning import digest, encode
 from .science_graph import Graph, norm, words
+
+_PAIRED_VERIFIER = "csv-contrast-v1"
+_METHOD_TITLE = "Paired mean difference"
+_METHOD_ALIASES = ["paired_mean_difference", "配对均值差", "配对差值均值", "配对比较"]
+
+
+def method_weight(query):
+    """Only index the public calculation vocabulary, never source headers or values."""
+    if not query.strip():
+        return 0
+    names = [_METHOD_TITLE, *_METHOD_ALIASES]
+    if norm(query) in {norm(name) for name in names}:
+        return 100
+    return len(words(query) & words(" ".join(names))) or None
+
+
+def calculation(source):
+    """A local view of a live observation. Only the arithmetic was checked."""
+    if not source or not source["local"] or source["origin"] != "observation":
+        return None
+    # This verifier recomputes exactly one statistic, even for legacy single
+    # pairs. New verifiers must explicitly define what they certify.
+    if scientific_verification.VERSION != _PAIRED_VERIFIER:
+        return None
+    direction = source["direction"]
+    method = _doc(
+        "method",
+        _METHOD_TITLE,
+        f"Recomputed arithmetic {direction} the original inequality on those data. "
+        "Study design, independence and uncertainty still need review.",
+        source["conditions"],
+        origin="calculation",
+        local=True,
+        status="recomputed_arithmetic",
+        id=source["digest"],
+        revision=source["revision"],
+        observation=source["id"],
+        claim_direction=direction,
+        recipe=dict(
+            verifier=_PAIRED_VERIFIER,
+            operation="paired_mean_difference",
+            input="whole UTF-8 CSV",
+            roles=["pair identifier", "arm", "numeric outcome"],
+            pairing="One left and one right row per pair. Reject missing or duplicate arms.",
+            within_pair="left - right",
+            aggregate="arithmetic_mean",
+            test="Define arm order, strict inequality and threshold before recomputing.",
+        ),
+    )
+    method["aliases"] = _METHOD_ALIASES.copy()
+    return dict(method, digest=digest(method))
 
 
 def _claim(state, claim_id, context):

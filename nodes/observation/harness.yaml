@@ -62,6 +62,7 @@ tools:
 - task
 - request_human_input
 - memory_note
+- memory_review
 - memory_recall
 loop_hooks:
 - project_orientation

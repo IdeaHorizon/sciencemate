@@ -149,7 +149,7 @@ async def test_whole_draft_needs_exact_issue_even_after_successful_later_derivat
                 self.called = True
                 return response(
                     "run_node",
-                    {"node_type": "analysis", "node_inputs": {"reconsider_direction": True}},
+                    {"node_type": "analysis", "node_inputs": {"manuscript_review": True}},
                     call_id="review",
                 )
             return response(text=CLAIM)

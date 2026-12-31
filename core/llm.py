@@ -449,7 +449,7 @@ def framework_notice(content: str) -> LLMMessage:
 
 def is_primary_input(message: LLMMessage) -> bool:
     """Local authorship is independent of provider role (including human receipts)."""
-    return message.origin in {"caller", "delegation", "legacy_unknown"}
+    return message.origin in {"caller", "delegation", "forwarded_user", "legacy_unknown"}
 
 
 def is_framework_notice(msg: LLMMessage) -> bool:

@@ -65,6 +65,51 @@ def test_preprint_links_and_bare_id_share_a_versioned_record(tmp_path):
     assert academic_tool.first_page(State.new("literature", tmp_path), "q", papers, {}, 4)["candidate_count"] == 1
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_distinct_preprints_are_not_joined_through_a_journal_doi(tmp_path, reverse):
+    from shared.contrib.literature_federation import merge_channels
+
+    doi = "10.1000/published"
+    first = paper(doi=doi, abstract="A")
+    second = paper("2501.90002", doi=doi, abstract="Longer text from B")
+    if reverse:
+        first, second = second, first
+    journal = {"doi": doi, "source": "crossref", "title": first["title"], "year": 2025}
+    index = PublicationIdentityIndex()
+    index.remember(first)
+    assert index.find(second) is None
+    assert archive._article_dir_name(first) != archive._article_dir_name(second)
+    assert academic_tool.delivery_key(first) != academic_tool.delivery_key(second)
+    for batch in ([first, second], [first, journal, second], [journal, first, second]):
+        rows = academic_tool.first_page(State.new("literature", tmp_path), "q", batch, {}, 4)
+        for papers in (rows["papers"], merge_channels(batch)):
+            explicit = [(row["arxiv_id"], row["abstract"]) for row in papers if row.get("arxiv_id")]
+            assert explicit == [(row["arxiv_id"], row["abstract"]) for row in (first, second)]
+    # A single unambiguous preprint still contributes its metadata to the journal hit.
+    for pair in ([first, journal], [journal, first]):
+        rows = academic_tool.first_page(State.new("literature", tmp_path), "q", pair, {}, 4)
+        assert rows["candidate_count"] == 1
+        assert rows["papers"][0]["arxiv_id"] == first["arxiv_id"]
+        merged, = merge_channels(pair)
+        assert merged["arxiv_id"] == first["arxiv_id"]
+
+
+def test_journal_doi_does_not_share_catalog_assets_between_unversioned_preprints(tmp_path):
+    import sqlite3
+
+    from nodes.literature.tools import literature_catalog as catalog
+
+    doi = "10.1000/published"
+    first = paper(doi=doi, pdf_path="a.pdf")
+    second = paper("2501.90002", doi=doi, pdf_path="b.pdf")
+    catalog.upsert_paper(tmp_path, first)
+    catalog.upsert_papers(tmp_path, [second, first])
+    with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+        rows = db.execute("SELECT metadata_json, pdf_path FROM papers").fetchall()
+    assert {(json.loads(meta)["arxiv_id"], path) for meta, path in rows} == {
+        ("2501.90001", "a.pdf"), ("2501.90002", "b.pdf")}
+
+
 @pytest.fixture
 def storage(tmp_path, monkeypatch):
     for mod in (archive, fetch):
@@ -72,6 +117,35 @@ def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(archive, "fetch_paper_image_url", lambda *a, **kw: {})
     monkeypatch.setattr(archive, "extract_paper_image", lambda *a, **kw: {"status": "not_requested"})
     return State.new("literature", tmp_path / "runs")
+
+
+@pytest.mark.asyncio
+async def test_shared_journal_doi_keeps_each_archived_document_readable(storage, monkeypatch):
+    from nodes.literature.tests.test_public_reading import pdf_bytes
+
+    doi = "10.1000/published"
+    identifiers = ("2501.90001", "2501.90002", "2501.90002v1")
+    records = [paper(identifier, doi=doi) for identifier in identifiers]
+    calls = []
+
+    def obtain(identifier, dest):
+        calls.append(identifier)
+        path = Path(dest) / "download.pdf"
+        path.write_bytes(pdf_bytes("Wetting fronts", f"arXiv:{identifier}\n{doi}"))
+        return str(path)
+
+    monkeypatch.setattr(fetch, "fetch_arxiv_pdf", obtain)
+    monkeypatch.setattr(fetch, "legacy_paper_path", lambda *_: "")
+    monkeypatch.setattr(fetch.httpx.Client, "get",
+                        lambda *_a, **_kw: pytest.fail("unexpected network call"))
+    for batch in (records, records[::-1]):
+        out = await archive._archive_papers(storage, json.dumps(batch), "test")
+        rows = reading._manifest(storage, out["artifact_id"])["papers"]
+        assert len({row["pdf_path"] for row in rows}) == len(records)
+        for row in rows:
+            assert row["doi"] == doi
+            assert "arXiv:" + row["arxiv_id"] in reading._page(row, 1)[0].splitlines()
+    assert calls == [row["arxiv_id"] for row in records]
 
 
 @pytest.mark.asyncio
@@ -132,9 +206,10 @@ async def test_archived_pdf_must_not_contradict_explicit_preprint(storage, monke
         assert row["reading_state"] == "metadata_only"
 
 
-def test_legacy_preprint_must_match_its_record_on_disk(storage, tmp_path):
-    row = paper()
-    legacy = tmp_path / archive._article_dir_name({"title": row["title"]})
+@pytest.mark.parametrize("doi", ["", "10.1000/published"])
+def test_legacy_preprint_must_match_its_record_on_disk(storage, tmp_path, doi):
+    row = paper(doi=doi)
+    legacy = tmp_path / archive._article_dir_name({"title": row["title"], "doi": doi})
     path = legacy / "paper" / "saved.pdf"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"old")
@@ -148,6 +223,51 @@ def test_legacy_preprint_must_match_its_record_on_disk(storage, tmp_path):
         with pytest.raises(ValueError, match="identity"):
             reading._pdf_path(row)
     assert path.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("doi", ["", "10.1000/published"])
+def test_new_metadata_cannot_rewrite_an_old_preprint_directory(storage, tmp_path, doi):
+    incoming = {"title": "Wetting fronts", "doi": doi, "abstract": "Journal"}
+    legacy = tmp_path / archive._article_dir_name(incoming)
+    pdf = legacy / "paper" / "preprint.pdf"
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"old preprint")
+    index = legacy / "index" / "index.json"
+    index.parent.mkdir()
+    old = paper(doi=doi, abstract="Original preprint", fulltext_status="downloaded",
+                pdf_path=str(pdf))
+    index.write_text(json.dumps(old))
+    for _ in range(2):
+        new, = archive.archive_indexes_only([incoming], str(tmp_path))
+        assert new["abstract"] == "Journal"
+        assert not new.get("arxiv_id") and not new.get("pdf_path")
+        assert Path(new["article_dir"]) != legacy
+        assert json.loads(index.read_text()) == old
+        assert reading._pdf_path(old) == pdf
+        with pytest.raises(ValueError):
+            reading._pdf_path(dict(incoming, fulltext_status="downloaded", pdf_path=str(pdf)))
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_journal_refresh_preserves_legacy_catalog_preprint_without_inheriting_it(tmp_path, batch):
+    import sqlite3
+
+    from nodes.literature.tools import literature_catalog as catalog
+
+    doi = "10.1000/published"
+    fresh = {"title": "Wetting fronts", "doi": doi}
+    old = paper(doi=doi, pdf_path="preprint.pdf")
+    catalog.upsert_paper(tmp_path, old)
+    with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+        db.execute("UPDATE papers SET doi=?", (doi,))
+    if batch:
+        catalog.upsert_papers(tmp_path, [fresh])
+    else:
+        catalog.upsert_paper(tmp_path, fresh)
+    with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+        rows = db.execute("SELECT doi, metadata_json, pdf_path FROM papers").fetchall()
+    assert {key: (json.loads(meta), path) for key, meta, path in rows} == {
+        doi: (fresh, ""), catalog.catalog_key(old): (old, "preprint.pdf")}
 
 
 @pytest.mark.asyncio
@@ -254,3 +374,48 @@ def test_bare_preprint_cannot_inherit_a_quote_from_another_observed_version():
     index.remember(source)
     assert _reading_match(paper("2501.90001v2"), index, [source]) is None
     assert _reading_match(paper("2501.90001v1"), index, [source]) is source
+
+
+@pytest.mark.parametrize("order", ["journal-first", "arxiv-first", "batch", "legacy"])
+def test_version_key_resolves_both_standalone_and_published_metadata(tmp_path, order):
+    """Metadata for a journal article must not erase an explicit arXiv-only result."""
+    import sqlite3
+    from nodes.literature.tools import literature_catalog as catalog
+
+    published = paper("2501.90001v2", doi="10.1000/published", pdf_path="linked.pdf")
+    standalone = paper("2501.90001v2", pdf_path="standalone.pdf")
+    journal = {"doi": published["doi"], "title": published["title"], "pdf_path": "journal.pdf"}
+    if order == "batch":
+        catalog.upsert_papers(tmp_path, [published, standalone])
+    else:
+        if order == "arxiv-first":
+            catalog.upsert_paper(tmp_path, standalone)
+        catalog.upsert_paper(tmp_path, published)
+        if order == "legacy":
+            with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+                db.execute("UPDATE papers SET doi=?", (journal["doi"],))
+        if order != "arxiv-first":
+            catalog.upsert_paper(tmp_path, standalone)
+    catalog.upsert_paper(tmp_path, journal)
+    for attempt in range(2):
+        with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+            rows = db.execute("SELECT doi, metadata_json, pdf_path FROM papers").fetchall()
+        assert {key: (json.loads(meta), path) for key, meta, path in rows} == {
+            catalog.content_key(item): (item, item["pdf_path"]) for item in (published, standalone, journal)}
+        catalog.upsert_papers(tmp_path, [standalone, published, journal])
+
+
+def test_reimported_legacy_alias_cannot_overwrite_the_canonical_asset(tmp_path):
+    import sqlite3
+    from nodes.literature.tools import literature_catalog as catalog
+
+    linked = paper(doi="10.1000/published", pdf_path="current.pdf")
+    catalog.upsert_paper(tmp_path, linked)
+    with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+        old = dict(linked, pdf_path="previous.pdf")
+        db.execute("INSERT INTO papers(doi, article_dir, index_path, metadata_json, pdf_path, updated_at) "
+                   "VALUES(?, '', '', ?, ?, 1)", (linked["doi"], json.dumps(old), old["pdf_path"]))
+    catalog.upsert_papers(tmp_path, [{"title": "Journal edition", "doi": linked["doi"]}])
+    with sqlite3.connect(catalog.catalog_path(tmp_path)) as db:
+        paths = dict(db.execute("SELECT doi, pdf_path FROM papers"))
+    assert paths == {catalog.content_key(linked): "current.pdf", linked["doi"]: ""}

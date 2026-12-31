@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
 from typing import Any
 
 # ── 1. 敏感路径 ────────────────────────────────────────────────────────────
@@ -136,6 +135,10 @@ def redact(obj: Any, *, secrets: dict[str, str] | None = None) -> Any:
     return _walk(obj, secrets)
 
 
+def is_password_key(key: object) -> bool:
+    return str(key).lower() in ("password", "passwd")
+
+
 def _walk(obj: Any, secrets: dict[str, str]) -> Any:
     if isinstance(obj, str):
         # Function-call arguments are serialized JSON inside a transcript.
@@ -153,7 +156,7 @@ def _walk(obj: Any, secrets: dict[str, str]) -> Any:
                 out = out.replace(value, _MASK.format(name=name))
         return out
     if isinstance(obj, dict):
-        return {k: '«REDACTED:PASSWORD»' if str(k).lower() in ('password', 'passwd') and v
+        return {k: '«REDACTED:PASSWORD»' if is_password_key(k) and v
                 else _walk(v, secrets) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
         walked = [_walk(v, secrets) for v in obj]

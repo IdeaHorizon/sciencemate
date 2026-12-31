@@ -192,12 +192,14 @@ def _worktree_dir_name(identifier: str) -> str:
     255 > 248。同一个数据根里最深的文件已经 258。病根是**同一对 id 在这条路径里
     各出现两次**，光目录名就吃掉 226 字符里的 145。
 
-    砍哪一段是量出来的、不是估的：run 目录下最深的尾巴只有 24
+    当时测得 run 目录下最深的尾巴有 24
     （`messages_checkpoint.json`），工作树根下最深 ~92
     （`experiments/execution_envelope__sha256_<hex>.json`）。把工作树那
     两级从 36 砍到 12 就够（−48）：255→207、258→210，两头都留出余量。
     因此**不动** `orchestrator__<p>__session__<s>`（那是 run 的身份，改它要迁移
-    存量），也不动仓库树。
+    存量），也不动仓库树。新增的连续研究快照、工具回执和写入时的暂存文件
+    还要经过 contexts/<64hex>/，由 conversation_store 在 I/O 入口统一使用
+    Windows 扩展路径，不再依赖这里省下的长度。
 
     ## 为什么 POSIX 原样
 
@@ -1584,14 +1586,15 @@ class GitProjectRepository:
         materials = _materials_if_available()
         references = materials.inventory(root) if materials is not None and root else ()
         rows = [
-            {"path": ref.path, "name": ref.name, "sha256": ref.sha256, "missing": not ref.present}
+            {"path": ref.path, "name": ref.name, "sizeBytes": ref.size_bytes,
+             "sha256": ref.sha256, "missing": not ref.present}
             for ref in references
         ]
         for key, ref in pending.items():
             name = ref.get("name", key)  # Legacy entries were keyed by filename.
             rows.append({"path": f"sources/{name}", "name": name, "sha256": ref["sha256"],
                          "missing": False, "staged": True, "uploadId": ref["id"],
-                         "uploadedBy": ref["uploaded_by"]})
+                         "uploadedBy": ref["uploaded_by"], "sizeBytes": ref.get("size_bytes")})
         return {"entries": sorted(rows, key=_listing_order)}
 
     def file_tree(

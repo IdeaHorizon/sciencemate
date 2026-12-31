@@ -1496,3 +1496,25 @@ def test_redirect_chain_spends_only_one_acquisition_window(tmp_path, monkeypatch
         assert state.hook_state["blockers"][0]["kind"] == "acquisition_timeout"
     else:
         assert not state.hook_state.get("blockers")
+
+
+@pytest.mark.parametrize("kind", ["file", "git"])
+def test_unavailable_read_boundary_precedes_network_approval_and_transfer(tmp_path, monkeypatch, kind):
+    from core import isolation
+    from core.isolation.win32 import Win32Backend
+
+    state = _state(tmp_path)
+    native = Win32Backend()
+    native._caps = frozenset({isolation.Invariant.WRITE_BOUNDARY})
+    monkeypatch.setattr(isolation, "select_backend", lambda: native)
+    monkeypatch.setattr(fetch, "spawn_and_wait", lambda *_a, **_k: pytest.fail("download started"))
+    monkeypatch.setenv("HARNESS_SANDBOX_EGRESS_ALLOWLIST", "mirror.example.org")
+    capabilities = asyncio.run(fetch._describe_acquisition_capabilities(state))
+    assert capabilities["supported_kinds"] == []
+    assert capabilities["egress"]["entries"] == ["mirror.example.org"]
+    for host in ("other.example.org", "mirror.example.org"):
+        outcome = _run(state, kind=kind, url=f"https://{host}/asset")
+        assert outcome["error_code"] == "restricted_reads_unavailable"
+        assert outcome["error"] == capabilities["execution_block"]["error"]
+        assert "request_network_access" not in outcome and not outcome["safe_to_retry"]
+        assert outcome["http_attempts" if kind == "file" else "git_network_invocations"] == 0

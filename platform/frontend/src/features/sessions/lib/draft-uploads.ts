@@ -1,8 +1,10 @@
+import { formatBytes } from "../../../shared/format/numbers.ts";
 import type { SubmissionFiles } from "../../chat/lib/answer.ts";
 
 export type DraftUpload = {
   name: string;
   sha256?: string;
+  sizeBytes?: number;
   staged?: boolean;
   uploadId?: string;
   retryOf?: string;
@@ -22,7 +24,8 @@ export function uploadGroups(rows: DraftUpload[]): UploadGroup[] {
   for (const row of rows) {
     if (!row.staged || (!row.uploadId && !row.retryOf)) continue;
     const key = row.retryOf ? "retry:" + row.retryOf : "upload:" + row.uploadId;
-    const label = row.name + (row.sha256 ? " · " + row.sha256.slice(0, 8) : "");
+    const label = row.name + (typeof row.sizeBytes === "number" ? " · " + formatBytes(row.sizeBytes) : "")
+      + (row.sha256 ? " · " + row.sha256.slice(0, 8) : "");
     const previous = groups.get(key);
     if (previous) {
       previous.names.push(row.name);

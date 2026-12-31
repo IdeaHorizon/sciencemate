@@ -387,8 +387,9 @@ def enforcement_record(backend: Backend) -> EnforcementRecord:
             "net_scope": net_scope,
             "write_boundary_scope": write_scope,
             "gpu_device_scope": getattr(backend, "gpu_device_scope", None),
-            # Only staged commands and acquisitions use this policy. Do not
-            # claim a global READ_BOUNDARY for ordinary host-tool invocations.
+            # An action can require a narrow read domain even when an
+            # ordinary offline program needs only the write boundary.
+            "restricted_read_reason": getattr(backend, "restricted_read_reason", None),
             "restricted_read_mechanism": getattr(backend, "restricted_read_mechanism", "none"),
             "job_loopback": job_loopback,
             # 这台机器的 PID 1 会不会收割孤儿僵尸（#1085 B）。受管作业的

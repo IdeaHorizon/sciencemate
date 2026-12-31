@@ -4,10 +4,13 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
+from sqlalchemy import JSON, create_engine
 
+from alembic import command
 from app.config import settings
 
 
@@ -21,8 +24,8 @@ async def test_personal_sqlite_upgrades_cnki_results_without_alembic(
     from sqlalchemy import inspect, text
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    from app import database
     import app.models  # noqa: F401
+    from app import database
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'personal.sqlite'}")
     monkeypatch.setattr(database, "get_engine", lambda: engine)
@@ -74,63 +77,76 @@ async def test_personal_sqlite_upgrades_cnki_results_without_alembic(
         await engine.dispose()
 
 
-@pytest.mark.parametrize("installed", [
-    "053_merge_cnki_execution_heads", "054_cnki_incremental_results",
-])
+@pytest.mark.parametrize(
+    "installed",
+    [
+        "053_merge_cnki_execution_heads",
+        "054_cnki_incremental_results",
+    ],
+)
 def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, installed):
     database = tmp_path / "existing.sqlite3"
     metadata = json.dumps({"title": "已采集文献", "abstract": "已缓存摘要"})
-    with sqlite3.connect(database) as connection:
-        # Other tables already exist at these historical revisions. Keep their
-        # minimal pre-upgrade shape while exercising CNKI's data preservation.
-        connection.execute("CREATE TABLE projects (id TEXT PRIMARY KEY)")
-        # 001 created project_configs and 052 added per-project targets. Keep a
-        # bound project so the head upgrade also proves 065 preserves its choice.
-        connection.execute("INSERT INTO projects VALUES ('research')")
-        connection.execute(
-            "CREATE TABLE project_configs (id TEXT PRIMARY KEY, project_id TEXT UNIQUE NOT NULL "
-            "REFERENCES projects(id), execution_target VARCHAR(80))"
-        )
-        connection.execute(
-            "INSERT INTO project_configs VALUES ('config', 'research', 'wsl:Ubuntu-24.04')"
-        )
-        # 064 adds a replay cursor and a source-position index to these existing tables.
-        connection.execute("CREATE TABLE runs (id TEXT PRIMARY KEY)")
-        connection.execute(
-            "CREATE TABLE execution_events (tenant_id TEXT, session_id TEXT, "
-            "byte_offset INTEGER, file_identity TEXT)"
-        )
-        connection.execute(
-            "CREATE TABLE model_backend_configs "
-            "(id TEXT PRIMARY KEY, context_window_tokens INTEGER)"
-        )
-        connection.execute(
-            "INSERT INTO model_backend_configs VALUES ('registered', 150000), ('unknown', NULL)"
-        )
-        connection.execute(
-            "CREATE TABLE feed_engagements (id TEXT PRIMARY KEY, user_id TEXT, "
-            "item_id TEXT, action TEXT, created_at DATETIME)"
-        )
-        connection.execute("CREATE TABLE cnki_papers (id TEXT PRIMARY KEY, user_id TEXT, "
-                           "metadata_json TEXT, observed_at DATETIME)")
-        connection.execute("INSERT INTO cnki_papers VALUES (?, ?, ?, ?)",
-                           ("paper", "owner", metadata, "2026-11-09 10:00:00"))
-        if installed == "054_cnki_incremental_results":
-            connection.execute("ALTER TABLE cnki_papers ADD COLUMN updated_at DATETIME")
-            connection.execute("UPDATE cnki_papers SET updated_at = observed_at")
-            connection.execute("CREATE INDEX ix_cnki_papers_updates ON cnki_papers (user_id, updated_at, id)")
     monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database}")
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
-    # Readiness pins the reviewed release head. Here, prove each historical
-    # installation converges on that single head while preserving its rows.
-    head = ScriptDirectory.from_config(config).get_current_head()
+    scripts = ScriptDirectory.from_config(config)
+    head = scripts.get_current_head()
     assert head
-    command.stamp(config, installed)
+
+    # Early migrations target PostgreSQL. Reuse the original projection DDL
+    # with SQLite's JSON type, so later indexes see its actual event columns.
+    projection = scripts.get_revision("008_execution_projection").module
+    with create_engine(f"sqlite:///{database}").begin() as db:
+        with Operations.context(MigrationContext.configure(db)), monkeypatch.context() as dialect:
+            dialect.setattr(projection, "JSONB", JSON)
+            projection.upgrade()
+        db.exec_driver_sql("CREATE TABLE users (id TEXT PRIMARY KEY)")
+        db.exec_driver_sql("INSERT INTO users VALUES ('owner')")
+        db.exec_driver_sql("CREATE TABLE projects (id TEXT PRIMARY KEY)")
+        db.exec_driver_sql("INSERT INTO projects VALUES ('research')")
+        db.exec_driver_sql(
+            "CREATE TABLE project_configs (id TEXT PRIMARY KEY, project_id TEXT UNIQUE NOT NULL "
+            "REFERENCES projects(id))"
+        )
+        db.exec_driver_sql(
+            "CREATE TABLE model_backend_configs "
+            "(id TEXT PRIMARY KEY, context_window_tokens INTEGER)"
+        )
+        db.exec_driver_sql(
+            "INSERT INTO model_backend_configs VALUES ('registered', 150000), ('unknown', NULL)"
+        )
+        db.exec_driver_sql(
+            "CREATE TABLE feed_engagements (id TEXT PRIMARY KEY, user_id TEXT, "
+            "item_id TEXT, action TEXT, created_at DATETIME)"
+        )
+
+    # Insert an actual pre-incremental row, then follow each historical fork.
+    # Stamping the final fork would skip the very schema differences under test.
+    command.stamp(config, "051_project_two_states")
+    command.upgrade(config, "052_cnki_local_collector")
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO cnki_papers (id, user_id, identity, metadata_json, observed_at) "
+            "VALUES ('paper', 'owner', 'legacy', ?, '2026-11-09 10:00:00')",
+            (metadata,),
+        )
+    command.upgrade(config, installed)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (installed,)
+        ]
+        connection.execute(
+            "INSERT INTO project_configs (id, project_id, execution_target) "
+            "VALUES ('config', 'research', 'wsl:Ubuntu-24.04')"
+        )
+
     command.upgrade(config, "head")
     with sqlite3.connect(database) as connection:
         versions = connection.execute("SELECT version_num FROM alembic_version").fetchall()
         assert versions == [(head,)]
+        indexes = {row[1] for row in connection.execute("PRAGMA index_list(execution_events)")}
+        assert {"ix_events_session_kind_time", "ix_events_session_checkpoint"} <= indexes
         assert connection.execute(
             "SELECT project_id, execution_target, resource_budget FROM project_configs"
         ).fetchall() == [("research", "wsl:Ubuntu-24.04", None)]
@@ -138,5 +154,6 @@ def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, install
             "SELECT id, context_window_tokens, catalog_window_tokens "
             "FROM model_backend_configs ORDER BY id"
         ).fetchall() == [("registered", 150000, None), ("unknown", None, None)]
-        assert connection.execute("SELECT metadata_json, updated_at FROM cnki_papers").fetchone() == (
-            metadata, "2026-11-09 10:00:00")
+        assert connection.execute(
+            "SELECT metadata_json, updated_at FROM cnki_papers"
+        ).fetchone() == (metadata, "2026-11-09 10:00:00")

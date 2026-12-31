@@ -211,7 +211,7 @@ def _memory_id(book, principal):
     return digest(["project-v1", book.scope, principal])
 
 
-def write_project(state, *, text, reason, next_step, expected_revision, science_id=None):
+def write_project(state, *, text, reason, next_step, expected_revision, science_id=None, decision_id=None):
     """Replace one bounded plan by compare-and-swap. No archived copies of free text."""
     from .memory_intent import check_proposal
 
@@ -245,6 +245,13 @@ def write_project(state, *, text, reason, next_step, expected_revision, science_
         authority=_policy(state),
         science_version=version,
     )
+    if decision_id is not None:
+        from .research_decisions import dependency
+
+        current_decision = dependency(state, decision_id)
+        if not current_decision:
+            raise ValueError("direction_reference_unavailable")
+        note.update(decision_id=decision_id, decision_version=current_decision)
     mid = _memory_id(book, principal)
     with book.transaction(write=True) as db:
         _init(db)
@@ -299,9 +306,21 @@ def _plan(state, book, principal, revision, body):
         return view
     if body.get("authority") != _policy(state):
         return dict(view, stale="instructions_changed")
+    if "decision_id" in body:
+        from .research_decisions import dependency
+
+        current = dependency(state, body["decision_id"])
+        if not current or current != body.get("decision_version"):
+            return dict(view, stale="direction_review_required")
+        view["decision_id"] = body["decision_id"]
     version, review = _science_context(state, body["science_id"])
     if body["science_id"] and (not version or version != body["science_version"]):
-        return dict(view, stale="science_reference_unavailable")
+        # The old decision is no longer usable. New counterevidence can still
+        # matter immediately if this principal can read the current source.
+        stale = dict(view, stale="science_reference_unavailable")
+        if version and review.get("text_withheld"):
+            stale.update(science_id=body["science_id"], **review)
+        return stale
     return dict(
         view,
         effective=True,
@@ -325,7 +344,6 @@ def finish_run(state, status):
             setattr(state, _BOARD, None)
         if (
             state.node_type == "_curator"
-            or getattr(state, "background_curation", False)
             or not (
                 getattr(state, "project_worktree", None) or getattr(state, "_checked_run", None)
             )
@@ -607,6 +625,7 @@ def _numerical_brief(plan):
         "science_id": plan["science_id"],
         "status": check["status"],
         "predicate": check["predicate"],
+        "conditions": check["conditions"],
         "independent": check["independent"],
         "readings": [
             {k: r[k] for k in ("local", "n", "estimate", "direction")}
@@ -621,12 +640,14 @@ def _numerical_brief(plan):
             signals = candidate
     details = encode(signals)
     if len(details.encode()) > 680:
-        details = encode(dict(science_id=plan["science_id"], status=check["status"]))
+        details = encode(dict(science_id=plan["science_id"], status=check["status"],
+                              independent=check["independent"], refutes=check["refutes"],
+                              conditions_withheld=True))
     return (
         details
         + " "
         + check["interpretation"]
-        + " 用 memory_recall(section='project') 查条件与依据。"
+        + " 仅据当前获得的条件和依据判断，节选不完整时须先复核。"
     )
 
 
@@ -639,24 +660,26 @@ def briefing(state):
     try:
         plan, recent = _history(state, limit=1)
         rows = []
-        if plan["effective"] and "case_check" in plan:
+        expired = "旧交接已失效。" if plan.get("stale") else ""
+        if "case_check" in plan:
             check = plan["case_check"]
             info = encode({k: check[k] for k in ("status", "independent", "limit")})
             rows.append(
                 dict(
                     id="handoff",
-                    content=info
-                    + " Verify with memory_recall project and research_learning pending.",
+                    content=expired + info + " 先复核当前条件与未决问题。",
+                    contested=bool(plan.get("text_withheld")),
                 )
             )
-        elif plan["effective"] and "evidence_check" in plan:
-            rows.append(dict(id="handoff", content=_numerical_brief(plan)))
+        elif "evidence_check" in plan:
+            rows.append(dict(id="handoff", content=expired + _numerical_brief(plan),
+                             contested=bool(plan.get("text_withheld"))))
         elif plan["effective"]:
             summary = encode(
                 {k: plan[k] for k in ("decision", "reason", "next_step", "science_id", "revision")}
             )
             if len(summary.encode()) > 820:
-                summary = "交接较长，先用 memory_recall(section='project') 核实后再使用。"
+                summary = "交接较长，未展示全部条件。先核实当前项目交接再使用。"
             rows.append(dict(id="handoff", content="历史计划，仅供复核。" + summary))
         elif plan.get("stale"):
             rows.append(dict(id="handoff", content="旧交接已失效，请重查当前约定与科学依据。"))

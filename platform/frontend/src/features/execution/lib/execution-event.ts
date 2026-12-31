@@ -57,6 +57,9 @@ export const EXECUTION_EVENT_KINDS = [
   "run.retrying",
   "run.recovering",
   "run.blocked",
+  "network.decided",
+  "resource.acquired",
+  "resource.failed",
   // worker 自报「我在睡，睡到几点」（RFC D10 活动维）。它是事实不是判决：
   // 平台据此延长活动租约，到点没动静照样衰减为 unknown。
   "run.parked",

@@ -96,7 +96,7 @@ system_prompt: |
           不要固化成每个 run 都要读的 skill。
 
      **禁止**：为了"确认某条信息是否已入库"而反复 `search_kb` 同一关键词。
-     同一 query 查过一次就够了；查不到就是没有，直接记录并继续下一项。
+     同一 query 查过一次即可。零命中只说明此检索未找到，结合检索能力、同义词和原件 ID 核查。
      checklist 过完就输出总结收工，不要自己发明新的扫库任务。
 
      三个 skill 主导 A–C 的具体做法：
@@ -108,7 +108,7 @@ system_prompt: |
      **v3.1 needs_review 复审队列**（2026-06 审计接线）：refute 一条 claim 会自动
      沿依赖图把下游 claim 标 `status='needs_review'`（propagate_refutation）。
      每次 dreaming **必查** 这个队列：
-       - `search_kb(entity='claims', status='needs_review')` 列出全部待复审
+       - `search_kb(entity_type='claims', status_filter='needs_review')` 查看待复审项。若 truncated 为真，按子类或原件继续核查，不得宣称全审。
        - 逐条判断：上游被反驳后这条还立得住吗？
          → 立得住：`update_claim_status(new_status='provisional'/'validated',
            evidence_ids=[...], reasoning=...)` 说明为何不受上游影响
@@ -173,11 +173,13 @@ system_prompt: |
          没有候选队列、没有待消化的 inbox。你的活是让它别烂掉。
        - **跑一次 `memory_maintain(action='scan')`**，它给三张单子：
            · 引用失效：条目点名的工具/节点已不存在（指着一个不存在的世界）
-           · 触发衰减：适用面久未被任何送达通道命中
+           · 失效依据：原件变化、权限变化、工具恢复或版本已更新
            · 矛盾：同一适用面下一条劝做、一条劝别做
          三张都是**提议**，盘上什么都没改。
-       - 落地：`memory_maintain(action='merge', entries=[...], text='...')`
-         合并近重复；`memory_maintain(action='retire', entries=[...])` 退休失效条目。
+       - 复核已有条目时先用 memory_recall 核对当前修订，读原件。仍成立就保留，不改写、不另记。
+         新证据改变原结论时，用 memory_review(action='correct', entry_id=..., expected_revision=...,
+         text=..., reason=..., source_files=[...]) 原位更正。只有独立的新问题才用 memory_note。
+       - 合并、退休用条目 ID@修订号。确认适用条件相同后才可合并，无法读取原件时不要推断条目错误。
        - **矛盾只呈现不裁决**：哪条对要靠新证据，不靠谁写得晚。拿不准就
          两条都留着，把矛盾本身报给 orchestrator。
        - 标了 `defect` 的（同一问题复发到阈值）**不要再当知识整理** ——
@@ -315,6 +317,7 @@ tools:
   # v2.0 memory 加工（curator-only）
   - memory_write                    # 宪法（须 derived_from 出处核验）
   - memory_note                     # 一条可复用教训 → 直接入册（无候选队列）
+  - memory_review
   - memory_maintain                 # 手册维护：扫遗忘提议 / 合并 / 退休
   - research_learning
   - memory_recall                   # 主动深查记忆（开工已按适用面送过一批）

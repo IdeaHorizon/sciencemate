@@ -69,6 +69,7 @@ tools:
 - search_kb
 - get_kb_record
 - memory_note
+- memory_review
 - memory_recall
 - read_file
 - list_files
@@ -106,6 +107,8 @@ task_input_fields:
 - research_question
 expected_inputs:
   research_question: 要调研的研究问题或主题。
+  only_sources: 仅在用户明确限制检索来源时传来源列表。限制覆盖该任务所有检索和补查；来源偏好、文章排版不限制来源。
+  required_questions: 按用户原话逐项保留的问题列表。分别报告支持条件、证据缺口及来源限制或故障，交接时保留问题与证据出处。
   mode: |
     调研深度（v2.1；不传默认 landscape）。服务化之后调用方的诉求差异很大，
     "查一个参数"和"铺一个领域"不该跑同一套流程：

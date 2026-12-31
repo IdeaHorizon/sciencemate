@@ -13,7 +13,7 @@ import { say, useLanguage, useT, type Language, type Phrase } from "@/shared/i18
 import type { ChatMessage } from "../types";
 import type { ChatActivity } from "../types";
 import { authoritativeReplyText } from "../lib/authoritative-reply";
-import { reconcileInterjection } from "../lib/message-run";
+import { reconcileInputReceipt } from "../lib/message-run";
 import {
   presentChatFailure,
   presentStructuredChatFailure,
@@ -124,8 +124,7 @@ export function useChat({
       // 沉默从此不是一种写法选项。
       const text = answerBubbleText(answer);
       // A targeted input gets a receipt, never ownership of the running stream.
-      const queueRequest = target?.mode === "next" || target?.mode === "after_stop";
-      const secondary = sending || queueRequest || target?.mode === "steer";
+      const secondary = sending || (target != null && target.mode !== "continue");
       const userMsg: ChatMessage = { id: nanoid(), role: "user", text };
       const assistantId = nanoid();
       // Even an untargeted submission or Continue can queue while a worker exits.
@@ -144,7 +143,8 @@ export function useChat({
         setTerminal(EMPTY_CHAT_TERMINAL);
       }
 
-      const history = messages
+      // A progress check reads the addressed run's committed events only.
+      const history = target?.mode === "progress" ? [] : messages
         .filter((m): m is ChatMessage & { role: "user" | "assistant" } => m.role !== "system")
         .filter((m) => m.id !== "welcome" && !m.id.startsWith("__"))
         .map((m) => ({ role: m.role, content: m.text }));
@@ -261,7 +261,7 @@ export function useChat({
           if (meta.status === "queued" || meta.routed === "queued") {
             onQueued?.(meta, text);
           } else {
-            setMessages(current => reconcileInterjection(
+            setMessages(current => reconcileInputReceipt(
               visible ? current : [...current, userMsg], userMsg.id, assistantId, meta,
             ));
           }

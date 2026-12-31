@@ -195,7 +195,7 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     client, db_session, local_ssh, monkeypatch, tmp_path,
 ):
     pytest.importorskip("tree_sitter_bash", reason="full worker dependencies required")
-    from core import remote_resources, tool_registry
+    from core import pause_driver, remote_resources, tool_registry
     from core.bootstrap import bootstrap
     from core.state import State
     from nodes.experiment.tools import ledger, run_bootstrap
@@ -213,7 +213,12 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     await db_session.commit()
 
     monkeypatch.setattr(remote_resources, "_handler", None)
-    monkeypatch.setattr(dangerous_commands, "bypass_enabled", lambda: True)
+    monkeypatch.setattr(remote_resources, "_bindings", None)
+    # Exercise the worker's actual project authority, with no broader grant.
+    monkeypatch.setattr(dangerous_commands, "BYPASS_ENABLED", False)
+    monkeypatch.setattr(dangerous_commands, "PREAUTHORIZED_CATEGORIES", set())
+    monkeypatch.setattr(pause_driver, "AUTO_APPROVE_ENABLED", True)
+    monkeypatch.setattr(pause_driver, "_APPROVAL_POLICY", "unattended")
     context = {key: getattr(settings, key) for key in (
         "database_url", "platform_data_root", "runtime_tenant_id", "profile", "secret_key",
     )}
@@ -230,8 +235,8 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     script.write_text("from pathlib import Path\nPath('result.txt').write_text('fresh result')\n")
 
     resources = await tool_registry.execute("discover_resources", state, save_artifact=False)
-    available = {row["resource_id"] for row in resources["project_resources"]}
-    assert resource_id in available, resources
+    available = {row["resource_id"]: row for row in resources["project_resources"]}
+    assert available[resource_id]["new_job_approval"] == "project_bound", resources
     result = await tool_registry.execute(
         "submit_job", state, scheduler="ssh", resource_id=resource_id, dry_run=False,
         command=f"python3 produce.py {secret}", output_paths=["result.txt"], foreground_wait_s=5,
@@ -241,6 +246,7 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     path = Path(result["output_collection"]["files"][0]["path"])
     assert path.read_text() == "fresh result"
     intent = next(row for row in ledger.open_ledger(state).records() if row["kind"] == "intent")
+    assert intent["submit_authority"] == "project_bound"
     status = await client.post(f"{prefix}/{resource_id}/ssh", json={
         "action": "status", "job_id": result["job_id"],
     })
@@ -422,3 +428,52 @@ async def test_worker_can_manage_disabled_account_only_at_original_binding(
         with pytest.raises(HTTPException) as error:
             await dispatch(action, **bound, **params)
         assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_failed_connection_belongs_to_one_attempt_and_never_replaces_account(
+    client, db_session, local_ssh, monkeypatch, caplog
+):
+    user, project = await identities(db_session)
+    app.dependency_overrides[get_current_user] = lambda: user
+    endpoint = f"/api/v1/projects/{project.id}/resources/ssh/connect"
+    launch = subprocess.Popen
+    accounts = []
+
+    def connect(argv, *args, **kwargs):
+        if argv[0] == "ssh":
+            account = argv[argv.index("-l") + 1]
+            accounts.append(account)
+            if account == "unavailable":
+                raise FileNotFoundError("ssh")
+            if account == "old":
+                argv = [
+                    sys.executable, "-c",
+                    "import sys; print('private server banner', file=sys.stderr); sys.exit(255)",
+                ]
+        return launch(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", connect)
+
+    async def register(account, **extra):
+        return await client.post(endpoint, json=dict(host="test-host", user_name=account, **extra))
+
+    missing_client = await register("unavailable")
+    no_password = await register("old")
+    password = await register("old", password="attempt-only-secret")
+    assert {r.status_code for r in (missing_client, no_password, password)} == {502}
+    assert len({r.json()["detail"] for r in (missing_client, no_password, password)}) == 3
+    assert "OpenSSH" in missing_client.json()["detail"]
+    for value in ("private server banner", "attempt-only-secret"):
+        assert value not in no_password.text + password.text + caplog.text
+    connected = await register("new", password="new-fixture-secret")
+    assert connected.status_code == 200
+    resource = connected.json()["resource"]
+    assert resource["config"]["ssh"]["user"] == "new"
+    failed_again = await register("old")
+    assert failed_again.status_code == 502
+    from app.models.resource import ProjectResource
+
+    saved = await db_session.get(ProjectResource, resource["id"], populate_existing=True)
+    assert saved.config["ssh"]["user"] == "new"
+    assert accounts == ["unavailable", "old", "old", "new", "old"]

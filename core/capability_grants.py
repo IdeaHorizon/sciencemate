@@ -66,6 +66,7 @@ class NetworkGrant:
     source: str = "person"
     basis: str = ""
     scope: str = "run"
+    review_binding: dict | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +77,7 @@ class NetworkGrant:
             "answer": self.answer,
             "source": self.source,
             "scope": self.scope,
+            **({"review_binding": self.review_binding} if self.review_binding else {}),
             **({"basis": self.basis} if self.basis else {}),
         }
 
@@ -190,11 +192,14 @@ def _in_deployment_allowlist(host: str) -> bool:
 
 def _grants(state: Any) -> dict[str, NetworkGrant]:
     """Run-scoped grants survive a worker restart through its existing snapshot."""
+    from core.network_review import identity
+
     stored = state.hook_state.get("network_grants") or {}
     # Historical dispatch declarations were made from mutable node state.
     # Only a person's decision can be inherited across checkpoint boundaries.
     return {host: NetworkGrant(**record) for host, record in stored.items()
             if record.get("asked_by_run_id") == getattr(state, "run_id", "")
+            and (not record.get("review_binding") or record["review_binding"] == identity(state))
             and (record.get("source", "person") == "person" or (
                 record.get("source") == "dispatch" and str(record.get("basis")).startswith("approved:")))}
 
@@ -217,6 +222,14 @@ def is_granted(state: Any, host_or_url: str) -> bool:
     """
     host = normalize_host(host_or_url)
     return bool(host) and host in granted_hosts(state)
+
+
+def covers_request(state, host_or_url, scope):
+    """A run grant cannot satisfy a request for descendants."""
+    if scope == "run":
+        return is_granted(state, host_or_url)
+    grant = _grants(state).get(normalize_host(host_or_url))
+    return bool(scope == "descendants" and grant and grant.scope == scope)
 
 
 def _offered_grant(state, result):
@@ -285,8 +298,9 @@ def request_network_grant(
                 f"⚠️ 声称是 {origin} 重定向过来的，而 {origin} 既不在部署白名单里、"
                 "本次 run 也没授权过 —— 这不像伴随域，更像在换源。"
             )
+    reach = "本次运行和它派生的子运行" if scope == "descendants" else "本次 run"
     context_lines.append(
-        "批准只在**本次 run** 内有效：随本 run 的恢复断点保存、不含子域。"
+        f"批准只在**{reach}** 内有效：随本 run 的恢复断点保存、不含子域。"
         "要长期放行请改部署配置。"
     )
     result = {
@@ -306,6 +320,7 @@ def request_network_grant(
                 "scope": scope,
                 "host": host,
                 "reason": reason,
+                "what_for": what_for,
                 "redirect_of": normalize_host(redirect_of) if redirect_of else "",
             },
         },
@@ -318,7 +333,7 @@ def grant_from_answer(
     host_or_url: str,
     answer: str | None,
     *,
-    reason: str = "", scope: str = "run",
+    reason: str = "", scope: str = "run", review_binding: dict | None = None,
 ) -> bool:
     """把人的答复落成授权。返回是否批准。
 
@@ -337,7 +352,7 @@ def grant_from_answer(
         reason=reason,
         asked_by_node_type=getattr(state, "node_type", "") or "",
         asked_by_run_id=getattr(state, "run_id", "") or "",
-        answer=str(answer or ""), scope=scope,
+        answer=str(answer or ""), scope=scope, review_binding=review_binding,
     )
     _save_grants(state, grants)
     return True
@@ -365,7 +380,8 @@ def inherit_network_grants(state: Any, parent: Any) -> list[str]:
             continue
         grants[host] = NetworkGrant(host=host, reason=grant.reason, source="dispatch",
                                     asked_by_node_type=state.node_type, asked_by_run_id=state.run_id,
-                                    scope="descendants", basis=grant.basis or f"approved:{parent.run_id}")
+                                    scope="descendants", review_binding=grant.review_binding,
+                                    basis=grant.basis or f"approved:{parent.run_id}")
         inherited.append(host)
     if inherited:
         _save_grants(state, grants)
@@ -395,8 +411,10 @@ def prior_egress_denial(state: Any, metadata: dict[str, Any]) -> dict | None:
     return None
 
 
-def record_not_granted(state: Any, metadata: dict[str, Any]) -> dict[str, Any] | None:
-    """连续档替人按推荐项拒掉了一张授权卡 → 这个 run 缺一个前提，记成 blocker。
+def record_not_granted(
+    state: Any, metadata: dict[str, Any], *, operation_id: str = ""
+) -> dict[str, Any] | None:
+    """无人值守时没有人批准一张授权卡 → 这个 run 缺一个前提，记成 blocker。
 
     人亲手点「拒绝」**不**走这里：那是一个决定，模型可以换路。这里记的是「没有人在，
     所以没批」—— 不记的话 run 照样 completed，谁也不知道它其实少了一样东西
@@ -425,20 +443,31 @@ def record_not_granted(state: Any, metadata: dict[str, Any]) -> dict[str, Any] |
             declared = (subject in hosts) if basis.get("bound") else None
         except Exception:
             declared = None
+    review = {}
+    if capability == "network_egress" and operation_id:
+        review = {
+            "operation_id": operation_id,
+            "reason": str(metadata.get("reason") or "")[:2000],
+            "what_for": str(metadata.get("what_for") or "")[:1000],
+            "redirect_of": metadata.get("redirect_of", ""),
+            "task_instance_uuid": getattr(state, "task_instance_uuid", None),
+            "task_contract_digest": getattr(state, "task_contract_digest", None),
+        }
     blocker = record_blocker(
         state,
-        summary=(f"无人值守，没有人批准这个 run 使用 {subject}（{kind}）；授权卡按推荐项被自动拒绝。"
+        summary=(f"无人值守，没有人批准这个 run 使用 {subject}（{kind}），系统自动拒绝。"
                  f"用到它的那一步没有做。"),
         category="permission",
         requested_action=(
-            "需要访问该主机时，通过网络访问授权卡批准实际主机与使用范围。"),
+            "在原会话核对材料和在途作业。若仍缺材料，请申请复核并回答新的授权卡。"
+            if review else "请核对所需能力并在新的申请中明确授权。"),
         retryable_after_change=True,
         reported_by="framework:capability_grants",
         facts={"kind": "capability_not_granted", "capability": kind, "subject": subject,
                "declared_in_prereg": declared, "scope": metadata.get("scope", "run"),
                "denied_run_id": getattr(state, "run_id", None),
                "attempt_id": getattr(state, "platform_attempt_id", None),
-               "execution_target": current().spec},
+               "execution_target": current().spec, **review},
     )
     return blocker
 

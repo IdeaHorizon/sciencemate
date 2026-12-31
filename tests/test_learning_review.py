@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -107,6 +108,26 @@ async def test_worker_refuses_unknown_and_never_spends_with_zero_budget(setup, c
         }[case]
     )
     assert m.calls == int(case not in ("budget", "oversize"))
+
+
+def test_missing_tenant_actor_skips_question_review_but_keeps_frozen_ledger(monkeypatch, tmp_path):
+    from tests.test_small_delegation_inputs import parent
+
+    monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HARNESS_FRAMEWORK_USER_ID", raising=False)
+    monkeypatch.setenv("HARNESS_LEARNING_REVIEW", "1")
+    monkeypatch.setenv("HARNESS_LEARNING_TOKENS_PER_DAY", "0")
+    state = State.new(
+        "analysis", tmp_path / "runs", project_id="short-inputs",
+        tenant_id="personal", project_worktree=parent(tmp_path).project_worktree,
+    )
+    book = Notebook(state)
+    record = state.save_artifact("analysis_report", "evidence", "interval=2")
+    state.mark_frozen(record["id"])
+    assert c.queue_questions(state, book) == 0
+    c.kick(state, Model(), {"artifacts": state.list_artifacts(own_only=True)})
+    job = c.lease(book, daily_tokens=c._RESERVE, now=time.time())
+    assert job and job["payload"] == [c.artifact(state, record["id"])]
 
 
 @pytest.mark.asyncio

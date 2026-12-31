@@ -7,7 +7,10 @@ dict 且读取假定 dict —— 换入口续连直接 `'list' object has no att
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from core.conversation_store import (
     conversation_path,
@@ -162,3 +165,89 @@ def test_cancel_retires_only_the_owning_job_observer_even_without_a_tool_call(tm
         assert job_wait.load(state)["identity"] == identity
         retire_cancelled_dispatches(state, [], {"stopped"})
         assert job_wait.load(state) is None
+
+
+def test_checkpoints_reuse_unchanged_history_and_recheck_edits(tmp_path, monkeypatch):
+    from core import secrets
+    from core.agent_loop import _persist_messages_checkpoint
+    from core.conversation_store import checkpoint_path, msg_to_jsonable
+
+    state = _make_state(tmp_path)
+    marker = "credential-registered-later"
+    args = {"name": "fetch", "arguments": '{"password":"never-store"}'}
+    messages = [
+        LLMMessage("user", [{"type": "text", "text": "原文"}]),
+        LLMMessage("assistant", tool_calls=[{"id": "a", "function": args}]),
+        LLMMessage("tool", marker, tool_call_id="a"),
+        *[LLMMessage("user", f"history-{n}") for n in range(256)],
+    ]
+    visited = []
+    walk = secrets._walk
+
+    def observe(value, credentials):
+        if isinstance(value, str) and value.startswith("history-"):
+            visited.append(value)
+        return walk(value, credentials)
+
+    monkeypatch.setattr(secrets, "_walk", observe)
+
+    def save(turn):
+        visited.clear()
+        _persist_messages_checkpoint(state, messages, turn=turn)
+        seen = visited.copy()
+        saved = json.loads(checkpoint_path(state).read_bytes())
+        assert saved["messages"] == secrets.redact([msg_to_jsonable(m) for m in messages])
+        assert saved["turn"] == turn and saved["scratchpad"] == state.scratchpad
+        assert "never-store" not in str(saved)
+        return seen
+
+    assert len(save(1)) == 256
+    state.scratchpad = "new state"
+    messages.append(LLMMessage("user", "follow up"))
+    assert "history-0" not in save(2)
+    messages[0].content[0]["text"] = "修改"
+    args["arguments"] = '{"query":"different"}'
+    messages[-3].content = "edited"
+    save(3)
+    monkeypatch.setenv("TEST_CHECKPOINT_API_KEY", marker)
+    save(4)
+    assert marker not in checkpoint_path(state).read_text()
+    del messages[2:]
+    save(5)
+    messages.clear()
+    save(6)
+
+
+def test_checkpoint_write_failure_preserves_last_commit_and_retry(tmp_path, monkeypatch):
+    from core.agent_loop import _persist_messages_checkpoint, load_messages_checkpoint
+    from core.conversation_store import checkpoint_path
+
+    state = _make_state(tmp_path)
+    messages = [LLMMessage("user", "prior")]
+    _persist_messages_checkpoint(state, messages, turn=1)
+    saved = checkpoint_path(state).read_bytes()
+    messages.append(LLMMessage("user", "next"))
+
+    def fail_sync(fd):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="disk full"):
+            _persist_messages_checkpoint(state, messages, turn=2)
+    assert checkpoint_path(state).read_bytes() == saved
+    _persist_messages_checkpoint(state, messages, turn=2)
+    assert load_messages_checkpoint(state) == (messages, 2)
+
+
+def test_large_uncached_blocks_still_round_trip(tmp_path, monkeypatch):
+    from core.conversation_store import CheckpointHistory, write_snapshot
+
+    history = CheckpointHistory()
+    monkeypatch.setattr(history, "_CACHE_BYTES", 1024)
+    payload = {"messages": [{"content": "🧪" * 2048}] + [{"content": "text"}] * 128}
+    path = tmp_path / "history.json"
+    for _ in range(2):
+        write_snapshot(path, payload, history=history)
+        assert json.loads(path.read_bytes()) == payload
+        assert all("🧪" not in block for block in history._blocks.values())

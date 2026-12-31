@@ -4585,6 +4585,10 @@ def _submission_attempt_marker_refusal(
     """
     if state is None:
         return None
+    from core.task_constraints import submission_refusal
+    if refusal := submission_refusal(state):
+        return {**refusal, "submission_boundary_crossed": False, "payload_spawned": False,
+                "scheduler": scheduler, "submission_nonce": nonce}
     try:
         from .ledger import try_record, v3_active
     except ImportError:  # pragma: no cover
@@ -7096,6 +7100,9 @@ def _route_project_ssh(native_submit):
         from core.research_deadline import closing
         supplied = contract.bind(state, command, scheduler, *args, **kwargs).arguments
         if not supplied.get("dry_run", True):
+            from core.task_constraints import submission_refusal
+            if refusal := submission_refusal(state):
+                return refusal
             if closing(state):
                 return {"status": "incomplete", "reason": "research_deadline",
                         "job_submitted": False}

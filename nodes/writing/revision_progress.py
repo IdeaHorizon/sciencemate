@@ -11,7 +11,7 @@ from pathlib import Path
 
 from core import read_progress, supervision, work_progress
 from core.llm import framework_notice
-from core.secrets import is_sensitive_path
+from core.secrets import is_sensitive_path, redact
 from core.side_effect_contract import promised_read_only
 from core.tool_call_cache import cached_receipt
 from shared.lib.external_content import frame_payload
@@ -77,15 +77,18 @@ def _target(state, spec, name):
     return None
 
 
-def _text(path):
+def _read_source(path):
+    """Read the text and its exact byte revision together, including a possible BOM."""
+    import os
+    from shared.lib.filesystem import open_regular_input
+
     if not path or not path.is_file() or path.stat().st_size > _MAX_FILE:
         return None
-    with path.open("rb") as handle:
+    with os.fdopen(open_regular_input(path), "rb") as handle:
         raw = handle.read(_MAX_FILE + 1)
     if len(raw) > _MAX_FILE:
         return None
-    text = raw.decode("utf-8-sig")
-    return _mask_comments(text) if path.suffix.lower() == ".tex" else text
+    return raw, raw.decode("utf-8-sig")
 
 
 def _literal_anchor(text, fragment):
@@ -96,15 +99,20 @@ def _literal_anchor(text, fragment):
     return _digest(left[-20:] + "\0" + right[:20])
 
 
-def _observe(state, ledger, items, target, *, recheck=False):
-    spec = project_spec(state)
-    if not Path(spec["root"]).resolve().is_relative_to(paper_dir(state).resolve()):
-        return {}, []
+def _entry(state, spec, target):
     main = spec["main_tex"]
     if isinstance(target, str) and target:
         candidate = ((worktree_root(state) or paper_dir(state)) / target).resolve()
         if candidate != Path(spec["root"]) / main and _target(state, spec, str(candidate)):
             main = str(candidate)
+    return main
+
+
+def _observe(state, ledger, items, target, *, recheck=False):
+    spec = project_spec(state)
+    if not Path(spec["root"]).resolve().is_relative_to(paper_dir(state).resolve()):
+        return {}, []
+    main = _entry(state, spec, target)
     requested = {i: item.get("path") or main for i, item in enumerate(items, 1)
                  if not recheck or _literal(item)}
     paths = {i: _target(state, spec, name) for i, name in requested.items()}
@@ -123,10 +131,13 @@ def _observe(state, ledger, items, target, *, recheck=False):
             by_path.setdefault(path, []).append(index)
     for path, indices in by_path.items():
         try:
-            text = _text(path)
-        except (OSError, UnicodeError):
+            source = _read_source(path)
+        except (OSError, ValueError):
             continue
-        if not text or not text.strip():
+        if not source:
+            continue
+        text = _mask_comments(source[1]) if path.suffix.lower() == ".tex" else source[1]
+        if not text.strip():
             continue
         if not recheck:
             current[str(path)] = _digest(str(path) + "\0" + " ".join(text.split()))
@@ -147,8 +158,55 @@ def _literal(item):
             and item["before"].split() != item["after"].split())
 
 
+def _edit_passage(state, item, index, target, *, matched):
+    """Look up one explicit repair on the live copy, never in a previous draft."""
+    fragment = item.get("after" if matched else "before")
+    if not isinstance(fragment, str) or not fragment.strip():
+        return None
+    from .tools.w_claims import _resolve_source
+
+    spec = project_spec(state)
+    name = item.get("path") or _entry(state, spec, target)
+    path = _target(state, spec, name)
+    gap = {"item": index, "status": "reread_target"}
+    try:
+        if not path or _resolve_source(state, str(path)) != path:
+            return gap
+        # The edit target is scoped even if the excerpt is ambiguous. Full
+        # replacements still need an independent version witness in that case.
+        state.hook_state["_edit_file_focus"] = {"path": str(path)}
+        source = _read_source(path)
+    except (ValueError, OSError, RuntimeError):
+        return gap
+    if not source:
+        return gap
+    raw, text = source
+    # edit_file matches the raw text. Mask only the intersecting lines to
+    # exclude a literal in a TeX comment without parsing the whole source again.
+    if len(fragment) > 1800 or text.count(fragment) != 1:
+        return gap
+    at = text.index(fragment)
+    if path.suffix.lower() == ".tex":
+        line = text.rfind("\n", 0, at) + 1
+        if not _mask_comments(text[line:at + len(fragment)]).endswith(fragment):
+            return gap
+    start = max(0, at - 160)
+    stop = min(len(text), at + len(fragment) + 160)
+    excerpt = text[start:stop]
+    if redact(excerpt) != excerpt:
+        return gap
+    digest = hashlib.sha256(raw).hexdigest()
+    path = str(path)
+    state.hook_state["_edit_file_focus"] = {"path": path, "sha256": digest}
+    return {"item": index, "path": path, "sha256": digest,
+            "first_line": text.count("\n", 0, start) + 1, "source_excerpt": excerpt,
+            "match_start_in_excerpt": at - start, "match_chars": len(fragment),
+            "status": "replacement_present" if matched else "current_literal"}
+
+
 def begin(ctx):
     state = ctx.state
+    state.hook_state.pop("_edit_file_focus", None)
     assignment = _assignment(state) if state.node_type == "writing" else None
     if not assignment:
         state.hook_state.pop(_KEY, None)
@@ -207,6 +265,13 @@ def begin(ctx):
                "作者核对与独立审稿分别记录。"
                "逐字匹配只代表当前源码的局部变化。"
                "其余项需独立核实，已反驳或已处理的意见无需重复修改。")
+    if active:
+        index = active[0]
+        passage = _edit_passage(state, items[index - 1], index, target, matched=index in ledger["matched"])
+        from core.loop_hooks import include_supplement
+
+        if passage and include_supplement(ctx.harness, _KEY):
+            data["live_target"] = passage
     if cursors:
         data["historical_source_pages"] = cursors
         message += ("查清单时用 read_tool_result 和下方历史回执，field=content。"
@@ -215,8 +280,11 @@ def begin(ctx):
             or ledger["window"][-2:] == [True, True]):
         message += ("已有多轮读取未观察到新的返修进展。聚焦一项，依据充分就修改并核对，"
                     "否则指明缺哪条证据、为何维持原文或需要委托方解决什么。不要为推进计数而改字。")
-    return framework_notice(message + "\n" + json.dumps(
-        frame_payload(data, via="resources", source="revision observations"), ensure_ascii=False))
+    framed = frame_payload(data, via="resources", source="revision observations")
+    if "live_target" in framed:
+        readers = ("read_file",) if passage["status"] == "reread_target" else ()
+        ctx.require_slot(_KEY, evidence=json.dumps(framed["live_target"], ensure_ascii=False), tools=readers)
+    return framework_notice(message + "\n" + json.dumps(framed, ensure_ascii=False))
 
 
 def _milestones(records):

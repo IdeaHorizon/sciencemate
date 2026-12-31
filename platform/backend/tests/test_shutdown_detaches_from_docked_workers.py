@@ -218,11 +218,13 @@ async def test_a_busy_worker_survives_backend_shutdown(quiet_startup, registry, 
     )
     key = harness_session_manager._key(PROJECT, SESSION)
 
-    started = asyncio.get_running_loop().time()
     async with session.claim():
         async with lifespan(app):
             registry[key] = session
-    elapsed = asyncio.get_running_loop().time() - started
+            # Time shutdown while the RPC still owns its lock. Startup includes
+            # schema checks and does not wait for this worker to detach.
+            started = asyncio.get_running_loop().time()
+        elapsed = asyncio.get_running_loop().time() - started
 
     assert _process_is_a_runtime_worker(proc.pid), "后端收摊把正在干活的 worker 杀了"
     assert "terminated" not in event_types(state_root)
@@ -554,7 +556,10 @@ async def test_startup_adopts_a_live_worker_through_the_real_entry(
 
 
 @pytest.mark.asyncio
-async def test_a_compatible_idle_worker_is_adopted_without_spawning_over_it(registry, worker_paths, monkeypatch):
+@pytest.mark.parametrize("stale_handle", [False, True])
+async def test_a_compatible_idle_worker_is_adopted_without_spawning_over_it(
+    registry, worker_paths, monkeypatch, stale_handle,
+):
     """Adopt a compatible idle worker; selecting models never requires replacing it."""
     from app.models.model_backend import ModelBackendConfig
     from app.models.user import User
@@ -569,6 +574,10 @@ async def test_a_compatible_idle_worker_is_adopted_without_spawning_over_it(regi
         return object()
 
     monkeypatch.setattr(harness_session_manager, "_new_session", fake_new_session)
+    if stale_handle:
+        from types import SimpleNamespace
+
+        registry[harness_session_manager._key(PROJECT, SESSION)] = SimpleNamespace(alive=False)
     try:
         declare_activity(state_root, pid=proc.pid, spawn_token="tok-idle", state="idle")
         user = User(

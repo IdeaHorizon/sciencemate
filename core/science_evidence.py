@@ -284,6 +284,16 @@ def _review(view, paper, meta, result):
         snapshot.get("evidence_revision"),
         result["plan"],
     ]
+    from core import manuscript_evidence, research_target
+    if research_target.required(state):
+        permit = manuscript_evidence._current_review(state, manuscript_evidence.session_evidence(state))
+        proof = (state.hook_state.get(manuscript_evidence._REVIEW) or {}).get("research_target")
+        if not permit or not proof:
+            gaps.append("整稿缺少覆盖当前研究目标与原件的有效成文复核。")
+        else:
+            binding.extend([permit, proof])
+            if missing := research_target.checked_claims(proof, permit, opinion.get("final_claim_checks") or []):
+                gaps.append("整稿独审的已支持主张缺少核心检验的确认材料引用 " + "、".join(missing))
     result["binding"] = sha256_text(json.dumps(binding, sort_keys=True))
     coverage = opinion.get("final_claim_coverage") or {}
     revision = opinion.get("revision_review") or {}
@@ -379,10 +389,7 @@ def _review(view, paper, meta, result):
     return lines
 
 
-def _inspect(view, ordered, manuscript_id, result, expected):
-    state = view.state
-    gaps = result["gaps"]
-    paper = None
+def _manuscripts(state, ordered, manuscript_id=""):
     for head in ordered:
         scope = head.metadata.get("manuscript_scope") or {}
         if (
@@ -396,8 +403,47 @@ def _inspect(view, ordered, manuscript_id, result, expected):
                 else scope.get("session_id") == state.session_id
             )
         ):
-            paper = head
-            break
+            yield head
+
+
+def uncompiled_article(state):
+    """A single intact source-only submission can identify an existing author project."""
+    if not (getattr(state, "project_id", None) and state.session_id and state.project_worktree):
+        return None
+    root = Path(state.project_worktree)
+    try:
+        with indexed_ledger_reads():
+            store = workspace_store(root)
+            papers = list(_manuscripts(state, store.heads().values()))
+            if len(papers) != 1:
+                return None
+            paper = papers[0]
+            record = store.record(paper.artifact_id)
+            meta = delivery_metadata(record)
+            if meta.get("delivery_format") != "source_only":
+                return None
+            status = submission_status(record, root)
+            author = paper.produced_by_run_id
+            directory = meta["manuscript_scope"]["manuscript_path"]
+            if (status["registered"] and status["submitted_by_run_id"] == author
+                    and status["working_copy_matches"] and _whole_article(state, author, meta)
+                    and not Path(directory).is_absolute() and ".." not in Path(directory).parts
+                    and directory == meta["manuscript_project"]["working_root"]
+                    and (root / directory).resolve().is_relative_to(root.resolve())
+                    and (root / directory).is_dir()):
+                from shared.lib.pdf_toolchain import describe_failure
+
+                return dict(manuscript=_pin(paper), author=author, edit_target=directory,
+                            sources=[meta.get("source_path"), meta.get("source_bundle_path")],
+                            diagnosis=describe_failure(meta.get("render_failure")))
+    except _INVALID:
+        return None
+
+
+def _inspect(view, ordered, manuscript_id, result, expected):
+    state = view.state
+    gaps = result["gaps"]
+    paper = next(_manuscripts(state, ordered, manuscript_id), None)
     if not paper:
         gaps.append("未找到指定整稿" if manuscript_id else "尚无本会话的整稿交付")
         return []
@@ -414,6 +460,10 @@ def _inspect(view, ordered, manuscript_id, result, expected):
         gaps.append("交付范围不是完整科研论文")
         return []
     result["manuscript_id"] = paper.artifact_id
+    if meta.get("delivery_format") == "source_only":
+        from shared.lib.pdf_toolchain import describe_failure
+        if note := describe_failure(meta.get("render_failure")):
+            result["pdf_diagnosis"] = note
     if (
         meta.get("delivery_format") != "pdf"
         or not meta.get("build_id")
@@ -488,6 +538,8 @@ def manuscript_evidence(state, author, record, pin):
                    checks_complete=facts["ready"], gaps=facts["gaps"], plan=facts["plan"])
     for check in ("pdf_verified", "rebuild_verified"):
         receipt[check] = facts.get(check, False)
+    if facts.get("pdf_diagnosis"):
+        receipt["pdf_diagnosis"] = facts["pdf_diagnosis"]
     if facts["binding"]:
         receipt.update(binding=facts["binding"], fingerprint=facts["fingerprint"])
     return receipt

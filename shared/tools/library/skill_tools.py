@@ -575,20 +575,18 @@ async def _propose_skill_from_memory(
     """
     from core import memory as _M
 
-
-    ids = [i for i in (source_entries or []) if i]
+    ids = list(dict.fromkeys(source_entries or []))
     evidence_verified = bool(getattr(state, "project_worktree", None))
     max_rec = 0
     if ids and evidence_verified:
-        # 定位判据与 memory_forget 同一把尺：唯一匹配，不是长度（调它，别再实现一遍）。
-        from core.memory_forget import _resolve as _resolve_entries
-        found, missing, ambiguous = _resolve_entries(_M.manual_entries(state), ids)
-        if missing or ambiguous:
-            return {"status": "error",
-                    "error": (f"手册里定位不到这些条目（正文前缀须唯一指向一条）："
-                              f"找不到 {missing}；有歧义 {ambiguous}")}
+        found, error = _M.resolve_manual_references(
+            _M.manual_entries(state), ids, for_edit=False,
+        )
+        if error:
+            return error
+        ids = [f"{entry.entry_id}@{entry.revision}" for entry in found]
         max_rec = max(int(e.seen or 1) for e in found)
-    strength = _evidence_strength(len(set(ids)), max_rec)
+    strength = _evidence_strength(len(ids), max_rec)
     unknown = _referenced_unknown_tools(body_markdown)
 
     from shared.tools.library.proposals import _propose
@@ -613,7 +611,7 @@ async def _propose_skill_from_memory(
             "source_entries": ids,
             "evidence_strength": strength,
             "evidence_verified": evidence_verified,
-            "recurrence_evidence": {"n_candidates": len(set(ids)),
+            "recurrence_evidence": {"n_candidates": len(ids),
                                      "max_recurrence_count": max_rec},
             "unknown_tools": unknown,
         },
@@ -662,7 +660,7 @@ register_tool(
                                    "description": "非空：触发条件 / 步骤 / 失败信号"},
                 "source_entries": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "支撑它的手册条目正文前缀（唯一匹配即可，不看长度）；"
+                    "description": "支撑它的手册条目 ID@修订号或唯一正文前缀，按实际版本去重。"
                                    "有几条、复发几次会算成 evidence_strength 钉在提案上"},
                 "applies_to_nodes": {"type": "array", "items": {"type": "string"}},
                 "contract": {"type": "object", "description": "可复用的 intent、inputs、outputs、checks"},

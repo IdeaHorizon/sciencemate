@@ -47,7 +47,7 @@ def _job_scope(kind: str, resource_id: str, binding_sha256: str | None) -> dict[
     return {"kind": kind, "scheduler": SCHEDULER, "target": f"{resource_id}@{binding_sha256}"}
 
 
-def _new_job_approval(state: Any, resource: dict) -> str:
+def _new_job_approval(state: Any, resource: dict, bound: tuple[str, ...]) -> str:
     """Explain Core's current gate, never authorize execution from a preview.
 
     Only fresh submissions have this gate. Recovery uses the original intent.
@@ -59,6 +59,8 @@ def _new_job_approval(state: Any, resource: dict) -> str:
 
     if dangerous_commands.bypass_enabled():
         return "bypass_enabled"
+    if resource["resource_id"] in bound:
+        return "project_bound"
     category = rm._managed_job_confirmation_category(action="submit", scheduler=SCHEDULER)
     if dangerous_commands.preauthorized(category):
         return "category_preauthorized"
@@ -73,11 +75,31 @@ async def discover(state: Any, resource_id: str | None = None) -> dict:
     resources = result["project_resources"]
     if resources:
         read_only = promised_read_only(state) is not None
+        bound = () if read_only else await remote_resources.bound_resources(state)
         for resource in resources:
             resource["new_job_approval"] = (
-                "read_only" if read_only else _new_job_approval(state, resource)
+                "read_only" if read_only else _new_job_approval(state, resource, bound)
             )
     return result
+
+
+def _already_challenged(state: Any) -> bool:
+    """A prior decision for this exact dispatch still belongs to Core.
+
+    A resource ID can become bound or change accounts while an offer is open.
+    Never turn that offer (or its denial) into a fresh project submission.
+    """
+    from core import approvals
+
+    operation = approvals.current_operation(state)
+    if operation is None:
+        return False
+    operation_id = approvals.invocation_arguments_digest(operation)
+    try:
+        approvals._path(state, operation_id).stat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 async def _list_resources(state: Any, resource_id: str | None, *, cleanup=False) -> dict:
@@ -800,7 +822,7 @@ async def submit(
             "dry_run": True,
             "job_submitted": False,
             "resource_id": resource_id,
-            "new_job_approval": _new_job_approval(state, resources[0]),
+            "new_job_approval": _new_job_approval(state, resources[0], await remote_resources.bound_resources(state)),
             "workdir": request["cwd"],
             "output_paths": paths,
             "timeout": timeout,
@@ -830,6 +852,7 @@ async def _submit_intent(
     foreground_wait_s: int | None,
     script: shell_plan.TargetScript | None = None,
 ) -> dict:
+    from core.task_constraints import submission_refusal
     from . import resource_manager as rm
 
     led = ledger.open_ledger(state, write=True)
@@ -897,6 +920,8 @@ async def _submit_intent(
         # the supervisor's durable lock prevents a second accepted execution.
         if staged and (blocked := await _job_binding_block(state, old_intent)):
             return blocked
+        if refusal := submission_refusal(state):
+            return {**refusal, "submission_nonce": nonce}
         return await _launch(state, led, old_intent, foreground_wait_s)
     input_observation: dict = {}
     if blocked := check_consumed_input(
@@ -932,7 +957,14 @@ async def _submit_intent(
                 problem, "SSH resource changed during preflight. Check the target before submitting.",
                 job_submitted=False,
             )
-    if not previous and not dangerous_commands.bypass_enabled():
+    # Resolve authority after the live probe, before reserving budget or staging.
+    # The platform still verifies the exact binding on every remote operation.
+    project_bound = (
+        not previous
+        and request["resource_id"] in await remote_resources.bound_resources(state)
+        and not _already_challenged(state)
+    )
+    if not previous and not project_bound and not dangerous_commands.bypass_enabled():
         approval = _json(
             {
                 **confirmation,
@@ -958,7 +990,7 @@ async def _submit_intent(
                 ),
             )
     if script and not previous:
-        # Only after the resource probe and exact approval. No remote script
+        # Only after the resource probe and authorization. No remote script
         # bytes in the response. A changed file is checked again at launch.
         observation = await remote_resources.call(
             state, "exec", resource_id=request["resource_id"], cwd=request["cwd"],
@@ -987,6 +1019,7 @@ async def _submit_intent(
         if _exhausted is not None:
             return _exhausted
         budget_reserved = True
+    refusal = None
     try:
         context = capture_context(
             state,
@@ -1016,6 +1049,7 @@ async def _submit_intent(
             output_root=request["cwd"],
             ssh_request=request,
             resource_binding_sha256=binding_sha256,
+            **({"submit_authority": "project_bound"} if project_bound else {}),
             stage_in=staged,
             requested_resources={"walltime_seconds": request["timeout"]},
             execution_context=context,
@@ -1024,6 +1058,10 @@ async def _submit_intent(
         await _stage(state, intent)
         if staged or request["output_paths"]:
             await _check_transfer_binding(state, intent)
+        # A user may have withdrawn the launch while awaiting staging. Use the
+        # normal pre-launch cleanup, before recording any submission attempt.
+        if refusal := submission_refusal(state):
+            raise PermissionError(refusal["error"])
         led.append_once(
             "submission_attempted",
             f"ssh-job-attempted:{nonce}",
@@ -1050,6 +1088,8 @@ async def _submit_intent(
             from core import resource_budget as _resource_budget
 
             _resource_budget.release(state, job_key=nonce, aborted=True)
+        if refusal:
+            return {**refusal, "submission_nonce": nonce}
         return _error(
             "ssh_pre_launch_failed", str(exc), job_submitted=False, submission_nonce=nonce
         )

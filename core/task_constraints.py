@@ -232,12 +232,15 @@ def _restore(state: Any, data: dict) -> TaskConstraints:
     return TaskConstraints.from_dict(data)
 
 
-def load(state: Any) -> TaskConstraints:
+def load(state: Any, *, refresh: bool = False) -> TaskConstraints:
     if state is None:
         return TaskConstraints()
     hook_state = getattr(state, "hook_state", None)
+    cached = None
     if isinstance(hook_state, dict) and isinstance(hook_state.get(_HOOK_KEY), dict):
-        return _restore(state, hook_state[_HOOK_KEY])
+        cached = _restore(state, hook_state[_HOOK_KEY])
+        if not refresh:
+            return cached
     path = _constraints_path(state)
     if path is not None:
         try:
@@ -247,7 +250,11 @@ def load(state: Any) -> TaskConstraints:
             if not isinstance(data, dict) or not all(isinstance(data.get(k), bool) for k in flags):
                 raise ValueError("invalid saved task constraints")
             tc = _restore(state, data)
-            if isinstance(hook_state, dict):
+            if cached is not None and cached != tc:
+                tc = narrow(cached, tc)
+            # A final check can run in a scheduler thread. It must never
+            # overwrite a newer restriction published by the session owner.
+            if not refresh and isinstance(hook_state, dict):
                 hook_state[_HOOK_KEY] = tc.to_dict()
             return tc
         except FileNotFoundError:
@@ -257,12 +264,46 @@ def load(state: Any) -> TaskConstraints:
             return TaskConstraints(external_retrieval=False, external_download=False,
                                    new_experiment_execution=False, allowed_callees=(),
                                    source="unreadable", reason="Cannot verify saved task constraints.")
-    return TaskConstraints()
+    return cached or TaskConstraints()
+
+
+def restore_limits(state: Any, snapshot: dict) -> None:
+    """A message checkpoint is not authority to undo a later control change."""
+    raw = snapshot.pop(_HOOK_KEY, None)
+    if not isinstance(raw, dict):
+        return
+    restored = _restore(state, raw)
+    current = load(state, refresh=True)
+    state.hook_state[_HOOK_KEY] = narrow(restored, current).to_dict()
+
+
+def submission_refusal(state: Any) -> dict | None:
+    """Check an actual new launch, never status, cancellation or recovery."""
+    from core.session_inbox import awaiting_direction
+
+    owner = state
+    while owner is not None:
+        if not load(owner, refresh=True).new_experiment_execution:
+            reason = "new_experiment_execution_disabled"
+            detail = "当前任务不允许新提交。保留已有作业，可查状态及核对现有结果。"
+        elif getattr(getattr(owner, "execution", None), "signal", None):
+            reason = "execution_cancelled"
+            detail = "当前执行已收到停止请求，未提交本次作业。"
+        elif owner is state and awaiting_direction(owner):
+            reason = "direction_refresh_required"
+            detail = "用户有新输入。请先核对最新要求及已有作业状态。"
+        else:
+            parent = getattr(getattr(owner, "execution", None), "parent", None)
+            owner = getattr(parent, "owner_state", None)
+            continue
+        return dict(status="error", error_code=reason, reason=reason, error=detail,
+                    job_submitted=False, executed=False)
+    return None
 
 
 def save(state: Any, constraints: TaskConstraints) -> TaskConstraints:
     """Persist constraints (monotonically narrowing any existing state constraints)."""
-    existing = load(state)
+    existing = load(state, refresh=True)
     merged = narrow(existing, constraints)
     payload = merged.to_dict()
     path = _constraints_path(state)

@@ -24,6 +24,7 @@ from pathlib import Path
 
 from core.pause import active_children, belongs_to, find_child_state
 from core.tool_registry import ToolDefinition, register_tool
+from core.research_target import SCHEMA as TARGET_SCHEMA
 
 # ── "找不到 child_run_id" 要说清是哪一种找不到 ───────────────────────────
 # registry 是**进程内**的：平台一重启，在跑的 run 全部从 registry 消失，但它们
@@ -85,26 +86,38 @@ def _missing_child_error(state, child_run_id: str) -> dict:
 
 async def _inject_into_node(
     *, state, child_run_id: str, content: str,
-    source: str = "orchestrator_relay", **_,
+    source: str = "orchestrator_relay", task_constraints: dict | None = None, **_,
 ) -> dict:
     # child_run_id / content 的必填由 dispatcher `_runtime_control` 一处查；
     # 本函数只经它到达。
     child_state = find_child_state(child_run_id)
     if child_state is None:
         return _missing_child_error(state, child_run_id)
-    if child_state is not state and not belongs_to(state, child_state):
+    if child_state is not state and (
+            not belongs_to(state, child_state) or child_state.tenant_id != state.tenant_id):
         return dict(status="error", error="Requested child is outside this execution.")
 
-    from core.session_inbox import current_interjection
-    origin = current_interjection.get()
-    human = {}
-    if origin and origin[0] is state:
-        if child_state.session_id != state.session_id:
-            return {"status": "error", "error": "This child belongs to a different session."}
-        human = {"user_message_id": origin[1], "user_text": origin[2]}
+    from core.session_inbox import interjection_source
+    human = interjection_source(state)
+    if task_constraints is not None:
+        # Authority only flows from an actual caller to its suspended/running
+        # child, and this interface can only remove the named capability.
+        if (not human or child_state is state or not isinstance(task_constraints, dict)
+                or set(task_constraints) != {"new_experiment_execution"}
+                or task_constraints["new_experiment_execution"] is not False):
+            return dict(status="error", executed=False, error_code="invalid_task_restriction",
+                        error="仅在处理用户新输入时，可对当前子任务单向关闭新实验提交。")
+        from core import task_constraints as constraints
+        constraints.save(child_state, constraints.TaskConstraints(
+            new_experiment_execution=False, source="runtime_control.inject"))
+        child_state.append_transcript("task_constraints_narrowed",
+                                      dispatch_id=child_state.parent_dispatch_id,
+                                      user_message_id=human["user_message_id"],
+                                      new_experiment_execution=False)
     queue = child_state.hook_state.setdefault("injected_messages", [])
     notice = {
         **human,
+        "target_dispatch_id": child_state.parent_dispatch_id,
         "content": content.strip(),
         "source": source,
         "injected_at": datetime.now(UTC).isoformat(),
@@ -113,7 +126,7 @@ async def _inject_into_node(
     }
     if human:
         from core.research_intake import record_forwarded_question
-        record_forwarded_question(state, origin[1], origin[2], child_state.node_type)
+        record_forwarded_question(state, human["user_message_id"], human["user_text"], child_state.node_type)
         child_state.append_transcript("research_message_forwarded", dispatch_id=child_state.parent_dispatch_id,
                                       notice=notice)
     queue.append(notice)
@@ -127,10 +140,8 @@ async def _inject_into_node(
         "status": "success",
         "child_run_id": child_run_id,
         "injected_queue_depth": len(queue),
-        "note": (
-            "下一轮 child agent_loop turn_start 会消费 injected_messages，"
-            "作 system message append 进 child messages 流"
-        ),
+        **({"task_constraints": task_constraints} if task_constraints is not None else {}),
+        "note": "已排入子任务下一轮输入。约束收紧立即生效，已提交的作业仍需单独查询。",
     }
 
 # ── cancel_node ──────────────────────────────────────────────────────────────
@@ -387,7 +398,7 @@ def _workspace_activity(child_state, top: int = 8) -> list[dict]:
 
 
 
-_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research", "research_blocked")
+_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research", "research_blocked", "bind_research_target")
 
 
 async def _runtime_control(
@@ -398,10 +409,12 @@ async def _runtime_control(
     content: str = "",
     reasoning: str = "",
     source: str = "orchestrator_relay",
+    task_constraints: dict | None = None,
     n: int = 12,
     include_done: bool = False,
     check_in_seconds: float | None = None,
     attempted_routes: list[str] | None = None,
+    target: dict | None = None,
     external: bool = False,
     offer_id: str = "",
     choice_id: str = "",
@@ -423,6 +436,12 @@ async def _runtime_control(
     这里查**一次**——内层 _inject_into_node / _cancel_node / _peek_child_progress
     不再各自重查。
     """
+    if task_constraints is not None and action != "inject":
+        return dict(status="error", executed=False, error_code="invalid_task_restriction",
+                    error="如需收紧现有子任务，请使用 inject。")
+    if action == "bind_research_target":
+        from core.research_target import bind
+        return bind(state, target, reasoning)
     if action == "research_blocked":
         from core.continuous_research import report_blocker
         return report_blocker(state, reasoning, attempted_routes, content)
@@ -487,7 +506,7 @@ async def _runtime_control(
     if action == "inject":
         return await _inject_into_node(
             state=state, child_run_id=child_run_id,
-            content=content, source=source,
+            content=content, source=source, task_constraints=task_constraints,
         )
 
     if action == "cancel":
@@ -508,6 +527,9 @@ register_tool(
             "到期后的续轮核查，期间继续独立工作。\n"
             "  - `research_blocked`：持续科研中记录当前方向的失败依据 reasoning，随即启动新一轮文献调研与选题。"
             "可附 attempted_routes（尝试过的方法）和 content（重启旧路线的条件）。此操作不会停止项目。\n"
+            "  - `bind_research_target`：确认实验前固定原委托的核心检验。必填 target 和同级 reasoning。"
+            "按当前 source 提交，required_all 只填假设编号，required_issues 仅填必要的 critical 缺口编号，无则省略。"
+            "先核对绑定成功，再派确认实验。\n"
             "  - `resolve_research`：仅对待处理的研究取舍用 child_run_id、reasoning 记录已做的替代行动或停止依据。不会批准科研结论。\n"
             "  - `inject`：注入 system message 到 child 的 message 流。child 下轮\n"
             "    LLM 看到，自调整方向。必填 child_run_id + content。\n"
@@ -540,6 +562,7 @@ register_tool(
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": list(_RC_ACTIONS)},
+                "target": TARGET_SCHEMA,
                 "attempted_routes": {
                     "type": "array", "items": {"type": "string"},
                     "description": "research_blocked：已尝试的方法及失败证据，供新方案避开已知问题。",
@@ -565,7 +588,14 @@ register_tool(
                 },
                 "reasoning": {
                     "type": "string", "minLength": 1,
-                    "description": "cancel 必填：非空，说清为什么 cancel（高影响操作）",
+                    "description": "bind_research_target 必填，在此简述选中命题怎样检验原目标。cancel、research_blocked、resolve_research 也须说明依据。",
+                },
+                "task_constraints": {
+                    "type": "object", "additionalProperties": False,
+                    "properties": {"new_experiment_execution": {"type": "boolean", "enum": [False]}},
+                    "required": ["new_experiment_execution"],
+                    "description": "仅在用户明确要求子任务只看已有结果、禁止新提交时随 inject 传入。"
+                                   "本次子任务不可重新开放，查询和已运行的作业不受影响。",
                 },
                 "source": {
                     "type": "string", "default": "orchestrator_relay",

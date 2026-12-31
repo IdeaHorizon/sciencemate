@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 
 def root(state):
     execution = getattr(state, "execution", None)
@@ -25,9 +27,10 @@ _FILES = {"write_file", "edit_file"}
 _LOCAL = {"run_bash", "execute_python", "save_artifact", "import_artifact", "freeze_artifact"}
 # A restricted operation may be re-observed, never resubmitted by this module.
 NOTICE = (
-    "已隔离结果未确认的原操作。框架按原编号和执行记录自动复查。"
-    "只读核查原作业和输出，不改名重投，不覆盖可能仍在使用的文件，不把未知结果当证据。"
-    "立即推进独立的文献调研、解析推导、对照检验或其他资源上的计算，另存独立结果。"
+    "已隔离结果未确认的原操作。请按原运行和调用编号只读核对作业记录和输出。"
+    "续跑时框架会复查原回执。证据不足时用 report_blocker 报告原编号和缺失的证据。"
+    "原记录未变化时不要重复尝试、改名重投、覆盖相关文件或把未知结果当证据。"
+    "可以继续不依赖该操作的调研和计算。"
 )
 
 
@@ -166,67 +169,182 @@ def _owners(state):
         pending.extend(child.owner_state for child in getattr(execution, "children", ()))
 
 
-def _restrictions(state):
+def restored_dispatch(state, saved, messages):
+    """Only a settled, identity-matched child checkpoint proves a safe handoff."""
+    from core.conversation_store import unresolved_tool_calls
+
+    dispatch = saved.get("settled_parent_dispatch_id")
+    if not dispatch or dispatch != state.parent_dispatch_id or not messages:
+        return None
+    identity = ("run_id", "node_type", "tenant_id", "project_id", "session_id")
+    if any(saved.get(k) != getattr(state, k) for k in identity):
+        return None
+    pending = ("tool_dispatch", "tool_dispatches", "child_dispatches", "research_holds")
+    if any(saved.get(k) for k in pending) or state.hook_state.get("_unconfirmed_tool_calls"):
+        return None
+    return None if unresolved_tool_calls(messages) else dispatch
+
+
+def _own_recovery(state, owner, key, held):
+    """A synchronous parent waiting for this exact child is not a competing writer."""
+    dispatch = getattr(state, "_restored_dispatch", None)
+    if not dispatch or getattr(owner, "_recovering_child_call", None) != key:
+        return False
+    if (state.execution.parent is not owner.execution or state.execution.owner_state is not state
+            or getattr(state, "parent_run_id", None) != owner.run_id
+            or any(getattr(state, k) != getattr(owner, k)
+                   for k in ("tenant_id", "project_id", "session_id"))):
+        return False
+    if (dispatch != state.parent_dispatch_id or held.get("dispatch_ids") != [dispatch]
+            or held["scopes"] != [{}] or held["call"].get("id") != key
+            or held["call"]["function"]["name"] != "run_node"):
+        return False
+    record = getattr(owner, "_child_dispatches", {}).get(dispatch) or {}
+    return (record.get("dispatch_id") == dispatch and record.get("call_id") == key
+            and record.get("child_run_id") == state.run_id
+            and record.get("node_type") == state.node_type
+            and record.get("owner_tool") == "run_node" and record.get("slot") is None
+            and not record.get("background")
+            and not record.get("unconfirmed") and not record.get("finished"))
+
+
+@dataclass(frozen=True)
+class _Restriction:
+    """Keep provenance attached to the scopes used for the actual decision."""
+
+    owner: object
+    call_id: str
+    tool: str
+    scopes: list[dict]
+    dispatch_id: str | None = None
+
+    def describe(self):
+        from core.tool_registry import get_tool
+
+        definition = get_tool(self.tool)
+        recovery = "receipt_only"
+        if definition and callable(definition.interrupted_recovery):
+            recovery = "adapter"
+        elif definition and definition.replayable_read is True:
+            recovery = "replayable_read"
+        # Never expose arguments, paths, remote hosts or the owner's private state.
+        return {
+            "run_id": getattr(self.owner, "run_id", None),
+            "node_type": getattr(self.owner, "node_type", None),
+            "tool_call_id": self.call_id,
+            "tool_name": self.tool,
+            "recovery": recovery,
+            **({"dispatch_id": self.dispatch_id} if self.dispatch_id else {}),
+        }
+
+
+def _restrictions(state, *, dispatching=False):
     for owner in _owners(state):
         holds = getattr(owner, "_research_holds", {})
-        for item in holds.values():
-            yield from item["scopes"]
+        for key, item in holds.items():
+            # Keep the parent's receipt pending, including for siblings and
+            # duplicate dispatch checks. Only its bound continuation can work.
+            if not dispatching and _own_recovery(state, owner, key, item):
+                continue
+            yield _Restriction(owner, key, item["call"]["function"]["name"], item["scopes"])
         records = getattr(owner, "_child_dispatches", {})
-        for key in owner.hook_state.get("_unconfirmed_tool_calls") or ():
+        pending = owner.hook_state.get("_unconfirmed_tool_calls") or {}
+        for key, tool in pending.items():
             if key in holds:
                 continue
             if key.startswith("background:") and (record := records.get(key.partition(":")[2])):
-                yield from _child_scopes(owner, record)
+                yield _Restriction(
+                    owner, record.get("call_id") or key, record.get("owner_tool") or tool,
+                    _child_scopes(owner, record), key.partition(":")[2],
+                )
             else:
-                yield {}
+                yield _Restriction(owner, key, tool, [{}])
 
 
-def _safe_dispatch(state, args):
-    if not isinstance(args, dict) or args.get("resume_run_id") not in (None, "", "fresh"):
-        return False
+def _dispatch_conflicts(state, jobs, restrictions):
+    if not isinstance(jobs, list) or any(
+        not isinstance(job, dict) or job.get("resume_run_id") not in (None, "", "fresh")
+        for job in jobs
+    ):
+        return restrictions
+    conflicts = []
     for owner in _owners(state):
         pending = owner.hook_state.get("_unconfirmed_tool_calls") or {}
         for key, record in getattr(owner, "_child_dispatches", {}).items():
+            call_id = record.get("call_id")
             if not (
-                record.get("unconfirmed")
-                or record.get("call_id") in pending
-                or "background:" + key in pending
+                record.get("unconfirmed") or call_id in pending or "background:" + key in pending
             ):
                 continue
-            if record.get("node_type") == args.get("node_type"):
-                execution = record.get("execution") or {}
-                if (
-                    args.get("task_id")
-                    and args["task_id"] == record.get("task_id")
-                    or (args.get("node_inputs") or {}) == (execution.get("node_inputs") or {})
-                ):
-                    return False
-    return True
+            execution = record.get("execution") or {}
+            if any(
+                record.get("node_type") == job.get("node_type")
+                and (
+                    job.get("task_id") and job["task_id"] == record.get("task_id")
+                    or (job.get("node_inputs") or {}) == (execution.get("node_inputs") or {})
+                )
+                for job in jobs
+            ):
+                conflicts.append(_Restriction(
+                    owner, call_id or "background:" + key,
+                    record.get("owner_tool") or pending.get(call_id) or "run_node", [{}], key,
+                ))
+    return conflicts
 
 
-def blocked(state, name, args):
+def _overlaps(scope, candidate, hosts):
+    if not scope or not candidate:
+        return True
+    if ("external_scheduler" in scope or "external_scheduler" in candidate) and (
+        "workspace" not in candidate or "external_scheduler" in candidate
+    ):
+        return True
+    if "resource" in scope:
+        source, target = scope["resource"], candidate.get("resource")
+        if source == target:
+            return True
+        if hosts is not None:
+            # Different names cannot establish isolation without verified host identities.
+            return (not hosts.get(target) or not hosts.get(source)
+                    or not hosts[source].isdisjoint(hosts[target]))
+    if "workspace" in scope and "workspace" in candidate:
+        left, right = scope["workspace"], candidate["workspace"]
+        if not left or not right or not all(left) or not all(right):
+            return True
+        from pathlib import Path
+
+        return any(Path(a).is_relative_to(b) or Path(b).is_relative_to(a)
+                   for a in left for b in right)
+    return False
+
+
+def blocking_calls(state, name, args, *, hosts=None):
     """Additional restrictions only. Ordinary grant, sandbox and budget checks still run."""
     from core.tool_registry import is_read_only
 
     if not active(state):
         pending = getattr(state, "hook_state", {}).get("_unconfirmed_tool_calls")
-        return bool(pending) and not is_read_only(name, args)
+        if not pending or is_read_only(name, args):
+            return []
+        return [_Restriction(state, key, tool, [{}]) for key, tool in pending.items()]
     if is_read_only(name, args):
-        return False
-    scopes = list(_restrictions(state))
-    if not scopes:
-        return False
-    if name in {"web_search", "web_fetch", "write_scratchpad", "consult_other_model"}:
-        return False
+        return []
+    # report_blocker only records the current run's problem for its parent.
+    if name in {"web_search", "web_fetch", "write_scratchpad", "consult_other_model",
+                "report_blocker"}:
+        return []
     if name == "runtime_control" and args.get("action") in {
         "observe_later",
         "research_blocked",
         "resolve_research",
     }:
-        return False
+        return []
+    restrictions = list(_restrictions(state, dispatching=name in _DISPATCH))
+    if not restrictions:
+        return []
     if name in _DISPATCH:
         jobs = args.get("jobs") if name == "run_nodes_parallel" else [args]
-        return not isinstance(jobs, list) or not all(_safe_dispatch(state, job) for job in jobs)
+        return _dispatch_conflicts(state, jobs, restrictions)
     if name in {"run_bash", "execute_python"} and not any(
         key in args for key in ("workspace", "requirements", "managed")
     ):
@@ -235,48 +353,37 @@ def blocked(state, name, args):
 
         if current().is_local and sandbox.shell_is_read_only(state):
             # This process can only write private, ephemeral scratch.
-            return False
+            return []
     candidate = _scope(state, name, args)
-    for scope in scopes:
-        if not scope or not candidate:
-            return True
-        if ("external_scheduler" in scope or "external_scheduler" in candidate) and (
-            "workspace" not in candidate or "external_scheduler" in candidate
-        ):
-            return True
-        if "resource" in scope and scope.get("resource") == candidate.get("resource"):
-            return True
-        if "workspace" in scope and "workspace" in candidate:
-            left, right = scope["workspace"], candidate["workspace"]
-            if not left or not right or not all(left) or not all(right):
-                return True
-            from pathlib import Path
-
-            if any(Path(a).is_relative_to(b) or Path(b).is_relative_to(a)
-                   for a in left for b in right):
-                return True
-    return False
+    return [
+        item for item in restrictions
+        if any(_overlaps(scope, candidate, hosts) for scope in item.scopes)
+    ]
 
 
-async def remote_alias_conflict(state, name, args):
-    """Two project resources can point at the same remote account under different names."""
+def blocked(state, name, args):
+    return bool(blocking_calls(state, name, args))
+
+
+async def remote_hosts(state, name, args):
+    """Fetch alias evidence only. Re-evaluate live restrictions after this await."""
     if name not in _REMOTE and name != "submit_job":
-        return False
+        return None
     from core.tool_registry import is_read_only
 
     if not active(state) or is_read_only(name, args):
-        return False
-    protected = {s["resource"] for s in _restrictions(state) if "resource" in s}
-    if not protected:
-        return False
+        return None
+    if not any("resource" in scope for item in _restrictions(state) for scope in item.scopes):
+        return None
     import asyncio
 
     from core.remote_resources import call
 
-    target = str(args.get("resource_id") or "").strip().casefold()
     try:
         async with asyncio.timeout(5):
             listing = await call(state, "list")
+        if listing.get("status") != "success":
+            return {}
         hosts = {}
         for row in listing.get("resources", ()):
             if row.get("provider") != "ssh" or str(row.get("project_id")) != str(state.project_id):
@@ -286,15 +393,9 @@ async def remote_alias_conflict(state, name, args):
             observed = (config.get("observation") or {}).get("hostname")
             if host and observed:
                 hosts[row["id"].casefold()] = {v.casefold().rstrip(".") for v in (host, observed)}
-        return (
-            listing.get("status") != "success"
-            or not hosts.get(target)
-            or any(
-                not hosts.get(key) or not hosts[key].isdisjoint(hosts[target]) for key in protected
-            )
-        )
+        return hosts
     except (TimeoutError, TypeError, AttributeError, KeyError):
-        return True
+        return {}
 
 
 def restore_pending(state, messages, *, turn):

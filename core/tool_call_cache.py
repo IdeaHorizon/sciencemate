@@ -112,6 +112,10 @@ def _compact(value: Any, *, str_cap: int = 400, list_cap: int = 3, depth: int = 
     if depth > 3:
         return "…"
     if isinstance(value, dict):
+        if depth == 0:
+            from .manual_receipts import tool_facts
+
+            value = tool_facts(value)
         return {k: _compact(v, str_cap=str_cap, list_cap=list_cap, depth=depth + 1)
                 for k, v in list(value.items())[:20]}
     if isinstance(value, list | tuple):

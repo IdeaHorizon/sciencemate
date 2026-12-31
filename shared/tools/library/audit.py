@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any
 
 from core.curator_audit import (
-    get_curator_run, list_curator_runs, revert_curator_run,
+    get_curator_run, learning_status, list_curator_runs, revert_curator_run,
 )
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
@@ -45,7 +45,7 @@ async def _curator_audit(
                         "error": f"curator_run {run_id!r} not found"}
             return {"status": "success", "run": rec}
         runs = list_curator_runs(state, limit=limit)
-        return {"status": "success", "count": len(runs), "runs": runs}
+        return {"status": "success", "count": len(runs), "runs": runs, "learning": learning_status(state)}
 
     if action == "revert":
         if not run_id:

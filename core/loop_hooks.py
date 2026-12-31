@@ -30,6 +30,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .decision_context import MissingContext, Requirement
 from .harness import NodeHarness
 from .llm import LLMMessage, LLMResponse, framework_notice, is_framework_notice
 from .state import State
@@ -46,6 +47,11 @@ class HookContext:
     turn: int
     tool_call_records: list[dict] = field(default_factory=list)  # 当前 turn 的工具调用记录
     delivered_reads: tuple[LLMMessage, ...] = ()  # accepted view before new tool responses
+    requirements: list[Requirement] = field(default_factory=list)
+
+    def require_slot(self, slot: str, *, evidence: str = "", tools: tuple[str, ...] = ()) -> None:
+        """Declare a non-optional owner view for this turn and any alternative readers."""
+        self.requirements.append(Requirement(slot, evidence, tuple(tools)))
 
 
 @dataclass
@@ -90,6 +96,9 @@ class LoopHook:
     # Position continuously refreshed reference material before the most recent
     # complete tool exchange. Caller messages and ordinary event notices keep their order.
     background_snapshot: bool = False
+    # Replace-on-write notification cursors owned solely by this rendered view.
+    # Do not register permissions or evidence that can change independently.
+    render_state: tuple[str, ...] = ()
 
 
 _HOOKS: dict[str, LoopHook] = {}
@@ -118,6 +127,12 @@ def list_hooks(names: list[str]) -> list[LoopHook]:
             continue
         out.append(h)
     return out
+
+
+def include_supplement(harness: NodeHarness, name: str) -> bool:
+    """A node can omit optional material without disabling its owner or execution checks."""
+    config = getattr(harness, "hook_config", {}).get(name, {})
+    return config.get("include_supplement") is not False
 
 
 def all_hook_names() -> list[str]:
@@ -160,9 +175,12 @@ async def run_on_turn_start(hooks: list[LoopHook], ctx: HookContext) -> list[LLM
             continue
         try:
             result = await _maybe_await(h.on_turn_start(ctx))
+        except MissingContext:
+            raise
         except Exception as e:
             log.warning("Hook %r on_turn_start 失败：%s", h.name, e)
-            continue
+            # Failure cannot extend the validity of a previous snapshot.
+            result = None
         new = result if isinstance(result, list) else [result] if isinstance(result, LLMMessage) else []
         if h.context_slot:
             from .conversation_store import render_context_change
@@ -214,7 +232,7 @@ def project_final_request(hooks: list[LoopHook], ctx: HookContext) -> list[LLMMe
         try:
             # A callback cannot accidentally edit the original message objects
             # or nested tool arguments while examining the final request.
-            isolated = replace(ctx, messages=deepcopy(projected), tool_call_records=[])
+            isolated = replace(ctx, messages=deepcopy(projected), tool_call_records=[], requirements=[])
             result = callback(isolated, isolated.messages[index])
             if asyncio.iscoroutine(result):
                 result.close()
